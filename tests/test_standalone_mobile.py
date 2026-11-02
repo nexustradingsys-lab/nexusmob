@@ -413,6 +413,39 @@ def test_nse_client_retries_and_returns_raw_payload():
     assert not session.responses
 
 
+def test_nse_client_continues_when_homepage_is_denied_but_api_is_available():
+    class Response:
+        def __init__(self, status, payload=None):
+            self.status_code = status
+            self.payload = payload
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+        def json(self):
+            return self.payload
+
+    class Session:
+        def __init__(self):
+            self.headers = {}
+            self.cookies = SimpleNamespace(clear=lambda: None)
+            self.responses = [Response(403), Response(200, {"data": [{"index": "NIFTY 50"}]})]
+            self.urls = []
+        def get(self, url, timeout):
+            self.urls.append(url)
+            return self.responses.pop(0)
+
+    session = Session()
+    client = NseRawClient(timeout_seconds=1, retries=0, session=session)
+    with patch("app.acquisition.nse.time.sleep"):
+        result = client.get_all_indices()
+
+    assert result == {"data": [{"index": "NIFTY 50"}]}
+    assert session.urls == [
+        "https://www.nseindia.com",
+        "https://www.nseindia.com/api/allIndices",
+    ]
+
+
 def test_nse_client_matches_original_request_headers_and_stage0_retries(monkeypatch):
     client = NseRawClient(timeout_seconds=10, retries=2, session=FakeNseClient().session)
     assert client.session.headers["User-Agent"] == (

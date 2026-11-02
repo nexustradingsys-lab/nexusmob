@@ -27,6 +27,10 @@ class NseRawClient:
 
     def _initialize_session(self) -> None:
         response = self.session.get(self.BASE_URL, timeout=self.timeout)
+        if response.status_code == 403:
+            logger.warning("NSE homepage returned HTTP 403; continuing without homepage cookies")
+            self.cookies_initialized = True
+            return
         response.raise_for_status()
         self.cookies_initialized = True
         time.sleep(1.0)
