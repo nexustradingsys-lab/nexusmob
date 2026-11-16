@@ -51,6 +51,9 @@ Supported variables:
 
 - `kite_api_key` (injected via Docker Compose secret `secrets/kite_api_key.txt` or `KITE_API_KEY` env var)
 - `kite_api_secret` (injected via Docker Compose secret `secrets/kite_api_secret.txt` or `KITE_API_SECRET` env var)
+- `openai_api_key` (injected via Docker Compose secret `secrets/openai_api_key.txt`, mounted at `/run/secrets/openai_api_key`; the host file path can be changed with `OPENAI_API_KEY_FILE`)
+
+The OpenAI key is read from the mounted secret file at application startup and is never read from an environment variable. Until the Phase 2 API integration is implemented, a missing or unreadable key produces a generic startup warning; no OpenAI API calls are made.
 
 Production runtime does NOT depend on a static `KITE_ACCESS_TOKEN` or any Google/Gemini cloud variables. Access tokens are generated via Zerodha login and stored in the persistent volume at `/var/lib/nexus-mobile/auth/zerodha_session.json`.
 
@@ -72,6 +75,8 @@ chmod 600 secrets/kite_api_key.txt secrets/kite_api_secret.txt
 docker compose build
 docker compose up -d
 ```
+
+Create `secrets/openai_api_key.txt` with a protected local editor if preparing for Phase 2. Keep the key out of `.env`, source code, documentation, logs, and Git. `.env.example` contains only the host-side path reference.
 
 Compose binds the service to `127.0.0.1:8000` only. There is no public host port binding, and authentication routes reject non-private source addresses. Stage 1 archives, Mobile Kite state, and analysis runs use separate Docker-managed volumes: `nexus-mobile-stage1-archives`, `nexus-mobile-kite-auth`, and `nexus-mobile-analysis-runs`. They survive container recreation. The auth volume is mounted only at `/var/lib/nexus-mobile/auth` and is not populated from any Original Nexus path. The image includes the versioned active SOP resources needed to create analysis run records.
 

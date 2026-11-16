@@ -37,6 +37,11 @@ async def lifespan(app: FastAPI):
                 logger.error("Kite initialization failed category=%s", type(exc).__name__)
     else:
         logger.warning("Kite API credentials are not configured")
+    if not settings.openai_api_key_configured:
+        logger.warning(
+            "OpenAI API key secret is missing or unreadable; "
+            "provide secrets/openai_api_key.txt for Docker Compose"
+        )
     yield
     app.state.kite_provider = None
     app.state.run_manager = None

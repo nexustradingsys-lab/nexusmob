@@ -1,5 +1,6 @@
 import json
 import hashlib
+import logging
 import os
 import subprocess
 import sys
@@ -352,9 +353,20 @@ def test_auth_adapter_injects_configured_token(monkeypatch, tmp_path):
 
 def test_safe_error_redacts_injected_secrets(monkeypatch):
     from app import security
-    monkeypatch.setattr(security, "settings", SimpleNamespace(kite_api_key="key-value", kite_api_secret="secret-value", kite_access_token="token-value"))
-    message = safe_error(RuntimeError("failed key-value secret-value token-value"))
-    assert message == "failed [REDACTED] [REDACTED] [REDACTED]"
+    monkeypatch.setattr(
+        security,
+        "settings",
+        SimpleNamespace(
+            kite_api_key="key-value",
+            kite_api_secret="secret-value",
+            kite_access_token="token-value",
+            openai_api_key="openai-secret",
+        ),
+    )
+    message = safe_error(
+        RuntimeError("failed key-value secret-value token-value openai-secret")
+    )
+    assert message == "failed [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
 
 
 def test_settings_read_required_environment(monkeypatch, tmp_path):
@@ -383,6 +395,55 @@ def test_settings_read_secret_from_docker_secrets(monkeypatch, tmp_path):
     assert config.kite_api_key == "file-api-key"
     assert config.kite_api_secret == "file-api-secret"
     assert config.kite_credentials_configured is True
+
+
+def test_settings_read_openai_key_from_docker_secret_file(monkeypatch, tmp_path):
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "openai_api_key").write_text("openai-file-key\n", encoding="utf-8")
+    monkeypatch.setenv("SECRETS_DIR", str(secrets_dir))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    config = Settings.from_env()
+
+    assert config.openai_api_key == "openai-file-key"
+    assert config.openai_api_key_configured is True
+    assert "openai-file-key" not in repr(config)
+
+
+def test_settings_report_missing_openai_secret(monkeypatch, tmp_path):
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path / "missing-secrets"))
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-read")
+
+    config = Settings.from_env()
+
+    assert config.openai_api_key == ""
+    assert config.openai_api_key_configured is False
+
+
+def test_missing_openai_secret_is_reported_without_contents(monkeypatch, caplog):
+    from dataclasses import replace
+
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        replace(
+            Settings.from_env(),
+            kite_api_key="",
+            kite_api_secret="",
+            kite_access_token="",
+            openai_api_key="",
+        ),
+    )
+    monkeypatch.setattr(main_module, "RunManager", lambda _path: object())
+    monkeypatch.setattr(main_module, "KiteAuthSession", lambda _settings: object())
+
+    with caplog.at_level(logging.WARNING, logger="nexus_mobile.request"):
+        with TestClient(app):
+            pass
+
+    assert "OpenAI API key secret is missing or unreadable" in caplog.text
+    assert "must-not-be-read" not in caplog.text
 
 
 def test_nse_client_retries_and_returns_raw_payload():

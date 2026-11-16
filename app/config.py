@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 
@@ -7,8 +7,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-def _read_secret(env_name: str, secret_name: str) -> str:
-    env_val = os.getenv(env_name, "").strip()
+def _read_secret(env_name: str | None, secret_name: str) -> str:
+    env_val = os.getenv(env_name, "").strip() if env_name else ""
     if env_val:
         return env_val
     secrets_dir = Path(os.getenv("SECRETS_DIR", "/run/secrets"))
@@ -19,6 +19,10 @@ def _read_secret(env_name: str, secret_name: str) -> str:
         except OSError:
             pass
     return ""
+
+
+def _read_secret_file(secret_name: str) -> str:
+    return _read_secret(None, secret_name)
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,7 @@ class Settings:
     nse_retries: int
     auth_session_path: Path = Path("data/auth/zerodha_session.json")
     analysis_runs_path: Path = Path("data/analysis/runs")
+    openai_api_key: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -53,6 +58,7 @@ class Settings:
             analysis_runs_path=Path(
                 os.getenv("ANALYSIS_RUNS_PATH", "data/analysis/runs")
             ).resolve(),
+            openai_api_key=_read_secret_file("openai_api_key"),
         )
 
     @property
@@ -62,6 +68,10 @@ class Settings:
     @property
     def kite_credentials_configured(self) -> bool:
         return bool(self.kite_api_key and self.kite_api_secret)
+
+    @property
+    def openai_api_key_configured(self) -> bool:
+        return bool(self.openai_api_key)
 
 
 settings = Settings.from_env()
