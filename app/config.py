@@ -33,6 +33,7 @@ class Settings:
     request_timeout_seconds: int
     nse_retries: int
     auth_session_path: Path = Path("data/auth/zerodha_session.json")
+    analysis_runs_path: Path = Path("data/analysis/runs")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -48,6 +49,9 @@ class Settings:
             nse_retries=int(os.getenv("NSE_RETRIES", "2")),
             auth_session_path=Path(
                 os.getenv("MOBILE_AUTH_SESSION_PATH", "data/auth/zerodha_session.json")
+            ).resolve(),
+            analysis_runs_path=Path(
+                os.getenv("ANALYSIS_RUNS_PATH", "data/analysis/runs")
             ).resolve(),
         )
 

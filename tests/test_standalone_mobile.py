@@ -319,7 +319,7 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
     monkeypatch.setattr(mobile, "Stage2Acquisition", lambda provider: SimpleNamespace(acquire=lambda symbols: {"schema_version": "mobile_raw_v2", "stage": 2, "symbols_requested": symbols, "symbols": [], "market_context": {"nifty": {}, "segment_indices": {}}}))
     with TestClient(app) as client:
         paths = {route.path for route in app.routes if hasattr(route, "methods")}
-        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout"}
+        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/health"}
         assert client.get("/mobile").status_code == 200
         assert client.post("/mobile/stage0/raw").json()["schema_version"] == "mobile_raw_v2"
         assert client.post("/mobile/stage1/raw").json()["schema_version"] == "mobile_raw_v2"

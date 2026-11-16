@@ -6,9 +6,11 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 
 from app.acquisition.kite import ZerodhaMarketDataProvider
+from app.automation.run_manager import RunManager
 from app.auth.zerodha import KiteAuthSession
 from app.config import settings
 from app.logging_config import configure_logging
+from app.routes.automation import router as automation_router
 from app.routes.mobile import router
 
 configure_logging()
@@ -17,6 +19,7 @@ logger = logging.getLogger("nexus_mobile.request")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.run_manager = RunManager(settings.analysis_runs_path)
     app.state.kite_provider = None
     auth_session = KiteAuthSession(settings)
     app.state.kite_auth = auth_session
@@ -36,6 +39,7 @@ async def lifespan(app: FastAPI):
         logger.warning("Kite API credentials are not configured")
     yield
     app.state.kite_provider = None
+    app.state.run_manager = None
 
 
 app = FastAPI(
@@ -46,6 +50,7 @@ app = FastAPI(
     openapi_url=None,
 )
 app.include_router(router)
+app.include_router(automation_router)
 
 
 @app.middleware("http")

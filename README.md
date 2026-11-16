@@ -8,8 +8,13 @@ Standalone FastAPI acquisition service for mobile raw evidence. It contains no S
 - `POST /mobile/stage0/raw`
 - `POST /mobile/stage1/raw`
 - `POST /mobile/stage2/raw`
+- `POST /automation/runs`
+- `GET /automation/runs`
+- `GET /automation/runs/{run_id}`
+- `GET /automation/runs/{run_id}/artifacts`
+- `GET /automation/health`
 
-No production trading routes or Zerodha callback/login routes are registered. The API is intended to be reachable only through a private network such as Tailscale.
+The automation endpoints create and inspect run records only. They do not execute acquisitions, OpenAI analysis, Telegram notifications, or trading actions. Zerodha authentication routes are registered separately; no order-execution routes exist. The API is intended to be reachable only through a private network such as Tailscale.
 
 ## Local Development
 
@@ -33,6 +38,7 @@ Supported variables:
 
 - `MOBILE_AUTH_SESSION_PATH` (default `data/auth/zerodha_session.json` locally; Compose uses `/var/lib/nexus-mobile/auth/zerodha_session.json`)
 - `STAGE1_ARCHIVE_PATH` (default `data/stage1/runs` locally; container path `/var/lib/nexus-mobile/stage1/runs`)
+- `ANALYSIS_RUNS_PATH` (default `data/analysis/runs` locally; container path `/var/lib/nexus-mobile/analysis/runs`)
 - `LOG_LEVEL` (default `INFO`)
 - `HOST` (default `0.0.0.0`)
 - `PORT` (default `8000`)
@@ -67,14 +73,18 @@ docker compose build
 docker compose up -d
 ```
 
-Compose binds the service to `127.0.0.1:8000` only. There is no public host port binding, and authentication routes reject non-private source addresses. Stage 1 archives and Mobile Kite state use separate Docker-managed volumes: `nexus-mobile-stage1-archives` and `nexus-mobile-kite-auth`. Both survive container recreation. The auth volume is mounted only at `/var/lib/nexus-mobile/auth` and is not populated from any Original Nexus path.
+Compose binds the service to `127.0.0.1:8000` only. There is no public host port binding, and authentication routes reject non-private source addresses. Stage 1 archives, Mobile Kite state, and analysis runs use separate Docker-managed volumes: `nexus-mobile-stage1-archives`, `nexus-mobile-kite-auth`, and `nexus-mobile-analysis-runs`. They survive container recreation. The auth volume is mounted only at `/var/lib/nexus-mobile/auth` and is not populated from any Original Nexus path. The image includes the versioned active SOP resources needed to create analysis run records.
+
+Run IDs use the Asia/Kolkata date and a persistent per-day sequence (`NX-YYYYMMDD-NNN`). Allocation is protected by a filesystem lock and an atomically replaced counter on the analysis volume. Per-run status updates and execution locks also use filesystem locks. This is suitable for the single-container deployment; do not share the volume across independent hosts or container replicas and expect distributed-lock guarantees. Creating a run verifies and copies the committed active SOP v6.0 resources. Stage directories are initialized empty, and no placeholder acquisition or analysis artifacts are created.
+
+The Compose deployment fixes `ANALYSIS_RUNS_PATH` to the mounted `/var/lib/nexus-mobile/analysis/runs`. For a custom container path, update both the environment value and persistent volume mount and ensure the mounted directory is writable by UID 10001. Local development defaults to `data/analysis/runs` without requiring Docker.
 
 ## Linux VPS and Tailscale
 
 1. Install Docker Engine and the Docker Compose plugin on a supported Ubuntu VPS.
 2. Install and authenticate Tailscale on the VPS and Android phone into the same tailnet. Apply least-privilege ACLs so only approved devices/users can reach this host.
 3. Do not open port 8000 in the VPS firewall or cloud security group. Allow only the required Tailscale transport and outbound HTTPS for Kite/NSE.
-4. Deploy this directory independently, create a protected `.env`, then start Compose. Compose creates persistent named archive and Kite-auth volumes automatically.
+4. Deploy this directory independently, create a protected `.env`, then start Compose. Compose creates persistent named archive, Kite-auth, and analysis-run volumes automatically.
 5. Publish the private mobile UI through Tailscale Serve, forwarding to localhost:
 
 ```bash
@@ -85,7 +95,7 @@ Use the HTTPS Tailscale hostname shown by `tailscale serve status` from the phon
 
 ## Health, Logs, and Operations
 
-The container health probe requests `GET /mobile`; no extra HTTP route is registered. It performs no market-data request and exposes no configuration values.
+The container health probe requests `GET /mobile`. `GET /automation/health` separately reports run-storage readiness and active SOP checksum validity without exposing filesystem paths. Neither health check performs market-data requests or exposes configuration values.
 
 ```bash
 docker compose ps
@@ -94,7 +104,7 @@ docker compose restart nexus-mobile
 docker compose down
 ```
 
-Do not use `docker compose down -v` unless archive and Kite-session deletion is explicitly intended.
+Do not use `docker compose down -v` unless deletion of archives, Kite session data, and analysis runs is explicitly intended.
 
 Request logs include request ID, path, HTTP status, and duration. They do not include payloads, cookies, headers, or secrets. Application errors are summarized by exception category.
 
@@ -104,7 +114,7 @@ Request logs include request ID, path, HTTP status, and duration. They do not in
 python -m pytest -q
 ```
 
-The tests cover route inventory, raw serialization, valid empty NSE datasets, archives, exact NSE equity identity, mapping/alias contracts, Stage 2 context behavior, and an import-isolation check that verifies the application modules are loaded from this project.
+The tests cover route inventory, raw serialization, valid empty NSE datasets, archives, exact NSE equity identity, mapping/alias contracts, Stage 2 context behavior, automation run persistence and locking, SOP integrity, and an import-isolation check that verifies the application modules are loaded from this project.
 
 ## Troubleshooting
 

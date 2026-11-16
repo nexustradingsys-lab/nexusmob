@@ -12,6 +12,7 @@ services:
       PORT: ${PORT:-8000}
       STAGE1_ARCHIVE_PATH: /var/lib/nexus-mobile/stage1/runs
       MOBILE_AUTH_SESSION_PATH: /var/lib/nexus-mobile/auth/zerodha_session.json
+      ANALYSIS_RUNS_PATH: /var/lib/nexus-mobile/analysis/runs
     secrets:
       - kite_api_key
       - kite_api_secret
@@ -20,6 +21,7 @@ services:
     volumes:
       - stage1-archives:/var/lib/nexus-mobile/stage1/runs
       - kite-auth:/var/lib/nexus-mobile/auth
+      - analysis-runs:/var/lib/nexus-mobile/analysis/runs
     read_only: true
     tmpfs:
       - /tmp:size=32m,mode=1777
@@ -45,3 +47,5 @@ volumes:
     name: nexus-mobile-stage1-archives
   kite-auth:
     name: nexus-mobile-kite-auth
+  analysis-runs:
+    name: nexus-mobile-analysis-runs
