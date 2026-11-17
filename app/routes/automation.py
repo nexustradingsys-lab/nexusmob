@@ -1,6 +1,8 @@
+from ipaddress import ip_address
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import ValidationError
 
 from app.automation.run_manager import (
     InvalidRunIdError,
@@ -16,6 +18,8 @@ from app.automation.schemas import (
     RunMetadata,
     RunStatus,
 )
+from app.automation.stage0_preflight import SessionContext, Stage0PreflightReport
+from app.automation.stage0_runner import run_stage0_preflight
 
 
 router = APIRouter(prefix="/automation", tags=["automation"])
@@ -40,12 +44,66 @@ def _raise_http_error(error: RunManagerError) -> None:
     raise HTTPException(status_code=500, detail="Automation operation failed.") from error
 
 
+def _private_automation_client(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    try:
+        address = ip_address(host)
+    except ValueError:
+        raise HTTPException(
+            status_code=403,
+            detail="Automation execution is available only to local/private clients.",
+        ) from None
+    if not (address.is_loopback or address.is_private or address.is_link_local):
+        raise HTTPException(
+            status_code=403,
+            detail="Automation execution is available only to local/private clients.",
+        )
+
+
 @router.post("/runs", response_model=RunMetadata, status_code=status.HTTP_201_CREATED)
 def create_run(request: Request):
     try:
         return _manager(request).create_run()
     except RunManagerError as exc:
         _raise_http_error(exc)
+
+
+@router.post(
+    "/runs/{run_id}/stage0/preflight",
+    response_model=Stage0PreflightReport,
+)
+def stage0_preflight(
+    run_id: str,
+    request: Request,
+    _: None = Depends(_private_automation_client),
+):
+    manager = _manager(request)
+    auth_session = getattr(request.app.state, "kite_auth", None)
+    if auth_session is None:
+        raise HTTPException(status_code=503, detail="Kite authentication is unavailable.")
+    context_value = getattr(request.app.state, "stage0_session_context", None)
+    try:
+        session = (
+            SessionContext.model_validate(context_value)
+            if context_value is not None
+            else None
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Trusted trading-session calendar context is invalid.",
+        ) from exc
+    try:
+        return run_stage0_preflight(
+            manager,
+            run_id,
+            auth_session,
+            session=session,
+        )
+    except (RunManagerError, ValueError) as exc:
+        if isinstance(exc, RunManagerError):
+            _raise_http_error(exc)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/runs", response_model=list[RunListing])

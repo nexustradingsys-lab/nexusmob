@@ -4,6 +4,23 @@ from typing import Any, Dict, List, Optional
 from kiteconnect import KiteConnect
 
 
+def _verified_source_timestamp(payload: Dict[str, Any]) -> Optional[str]:
+    for field in ("exchange_timestamp", "last_trade_time", "timestamp"):
+        value = payload.get(field)
+        if isinstance(value, datetime):
+            parsed = value
+        elif isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+        else:
+            continue
+        if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+            return parsed.isoformat()
+    return None
+
+
 def normalize_symbol(value: Any) -> str:
     return "".join(str(value or "").lower().replace("_", " ").split())
 
@@ -72,6 +89,7 @@ class ZerodhaMarketDataProvider:
             "high": (instrument.get("ohlc") or {}).get("high"),
             "low": (instrument.get("ohlc") or {}).get("low"),
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "source_timestamp": _verified_source_timestamp(payload),
             "source": "Kite Connect",
             "data_freshness_status": "FRESH",
         }
