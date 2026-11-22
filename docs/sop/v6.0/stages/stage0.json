@@ -1,0 +1,64 @@
+{
+  "schema_version": "nexus_sop_context_v1",
+  "context_id": "stage0_market_regime",
+  "context_version": "1.0.0",
+  "stage": "STAGE_0",
+  "source_sop": {
+    "sop_id": "nexus_institutional_equity_trading_desk",
+    "version": "6.0",
+    "sha256": "792D7A1766AFBD512732AFF7C470D83DA98F716840747BF0B557ADFA52E8EC05"
+  },
+  "references": [
+    {
+      "section": "4. DAILY WORKFLOW",
+      "pdf_pages": [3]
+    },
+    {
+      "section": "5. STAGE 0 INPUTS",
+      "pdf_pages": [3, 4]
+    },
+    {
+      "section": "6. STAGE 0 — DIRECTIONAL SCORING",
+      "pdf_pages": [4, 5]
+    },
+    {
+      "section": "7. BUYER DAY SCORE",
+      "pdf_pages": [5, 6]
+    },
+    {
+      "section": "8. SELLER DAY SCORE",
+      "pdf_pages": [6, 7]
+    },
+    {
+      "section": "9. DOWNSIDE ACCEPTANCE — SELLER-DAY QUALITY FILTER",
+      "pdf_pages": [8]
+    },
+    {
+      "section": "10. UPSIDE ACCEPTANCE — BUYER-DAY QUALITY FILTER",
+      "pdf_pages": [8, 9]
+    },
+    {
+      "section": "11. STAGE 0 REGIME DECISION",
+      "pdf_pages": [9]
+    },
+    {
+      "section": "12. MARKET SCORE COMPATIBILITY",
+      "pdf_pages": [9, 10]
+    },
+    {
+      "section": "13. STAGE 0 OUTPUT TEMPLATE",
+      "pdf_pages": [10, 11, 12]
+    },
+    {
+      "section": "38. AUTOMATION CONTRACT — Stage 0 automation",
+      "pdf_pages": [32]
+    },
+    {
+      "section": "40. DIRECTIONAL ENFORCEMENT",
+      "pdf_pages": [35]
+    }
+  ],
+  "instructions": "STAGE 0 — MARKET REGIME ASSESSMENT\n\nObjective\nDetermine:\nBUYER DAY\nSELLER DAY\nNEUTRAL\nCONFLICTED\n\nStage 0 does not select stocks.\nStage 0 does not generate trades.\nStage 0 answers only:\nWhat market regime are we operating in today?\n\n5. STAGE 0 INPUTS\nRequired live inputs:\n\nNifty\nSpot\nPrevious close\nOpen\nHigh\nLow\nCurrent\n15-minute structure\nDaily structure\n\nBankNifty\nSpot\nPrevious close\nOpen\nHigh\nLow\nCurrent\n15-minute structure\nDaily structure\n\nAdditional market data\nFinNifty\nIndia VIX\nNifty Advance/Decline\nSector participation\nOpening gap\nOpening-range behaviour\nIntraday price acceptance\n\nAll mandatory data must be available before Stage 0 is scored.\nMissing data = DATA INSUFFICIENT → STOP.\nNo fake, neutral or placeholder values may be substituted.\n\n6. STAGE 0 — DIRECTIONAL SCORING\nStage 0 maintains two independent scores:\nBuyer Score\nMaximum 5\nSeller Score\nMaximum 5\n\nThe five dimensions remain:\nPrice / Opening Structure\nBreadth\nVIX Confirmation\nBankNifty Confirmation\nSector Participation\n\n7. BUYER DAY SCORE\n7.1 Upside Price / Opening Structure — +1\nPASS when there is evidence of:\nGap-up followed by upside continuation, OR\nFlat/slightly positive open followed by sustained upside, OR\nPrice holding above the opening range/key intraday reference, OR\nClear upside acceptance after the opening phase.\nA gap alone is insufficient.\n\n7.2 Positive Breadth — +1\nPASS when:\nAdvances materially exceed declines.\nParticipation is broad.\nStrength is not limited to a few heavyweight stocks.\n\n7.3 VIX Confirmation — +1\nPASS when:\nVIX is stable-to-falling during upside movement, AND\nthere is no abnormal volatility expansion against the bullish move.\nVIX falling/stable is supportive.\nVIX rising sharply against an attempted upside move is a warning.\n\n7.4 BankNifty Confirmation — +1\nPASS when:\nBankNifty confirms Nifty's upside direction.\nBankNifty is not materially underperforming Nifty.\nBankNifty structure supports the bullish regime.\n\n7.5 Sector Participation — +1\nPASS when:\nMultiple major sectors participate on the upside.\nLeadership is broad.\nThe move is not dependent on one isolated sector.\n\n8. SELLER DAY SCORE\n8.1 Downside Price / Opening Structure — +1\nPASS when:\nGap-down is followed by downside continuation, OR\nFlat/slightly negative open is followed by sustained downside, OR\nPrice remains below opening-range/key intraday reference, OR\nOpening-range breakdown holds.\n\nCritical rule\nGap-down alone does NOT equal Seller Day.\nThere must be evidence of downside continuation or acceptance.\n\n8.2 Negative Breadth — +1\nPASS when:\nDeclines materially exceed advances.\nNegative breadth is broad.\nWeakness is not isolated to a few index constituents.\n\n8.3 Bearish VIX Confirmation — +1\nPASS when:\nVIX expands with market weakness, AND\nthe expansion is consistent with risk-off behaviour.\nDo NOT use:\nVIX rising = automatically bearish.\nThe correct interpretation is:\nVIX expansion + price weakness = bearish confirmation.\n\n8.4 BankNifty Confirmation — +1\nPASS when:\nBankNifty confirms downside.\nBankNifty is below important intraday structure.\nBankNifty is not materially stronger than Nifty.\n\n8.5 Sector Participation — +1\nPASS when:\nMultiple major sectors participate on the downside.\nFinancials/IT/Auto/Pharma/Metal/Oil/FMCG or other relevant major sectors show broad weakness.\nSelling is broad rather than isolated.\n\n9. DOWNSIDE ACCEPTANCE — SELLER-DAY QUALITY FILTER\nA market being red is not sufficient.\nA stronger Seller Day demonstrates:\nDownside → attempted recovery → failed recovery → renewed downside\nEvidence may include:\nNifty remains below VWAP.\nRecovery attempts fail near VWAP.\nLower highs form.\nOpening-range breakdown holds.\nBankNifty confirms weakness.\nBreadth remains negative.\nMajor sectors remain weak.\nThis is a quality filter, not an additional score.\nThe purpose is to distinguish:\nRed Market\nfrom:\nSeller Regime\n\n10. UPSIDE ACCEPTANCE — BUYER-DAY QUALITY FILTER\nSimilarly, a green market is not sufficient.\nA stronger Buyer Day demonstrates:\nUpside → pullback → successful hold → renewed upside\nEvidence may include:\nNifty holds above VWAP.\nPullbacks hold above opening range.\nHigher highs/higher lows form.\nBankNifty confirms.\nBreadth remains positive.\nMultiple sectors participate.\n\n11. STAGE 0 REGIME DECISION\nBuyer Score | Seller Score | Regime | Stage 0\n≥3 | <3 | BUYER DAY | PASS\n<3 | ≥3 | SELLER DAY | PASS\n<3 | <3 | NEUTRAL | FAIL\n≥3 | ≥3 | CONFLICTED | FAIL\n\nAdditional mandatory rule\nBuyer Day requires evidence of upside price acceptance.\nSeller Day requires evidence of downside price acceptance.\nA score cannot be produced purely from breadth, sectors and BankNifty.\n\n12. MARKET SCORE COMPATIBILITY\nFor automation compatibility with the existing system:\nThe Market Score field represents the score of the selected directional regime.\nBuyer Score: 4/5\nSeller Score: 1/5\nMarket Type: BUYER DAY\nMarket Score: 4/5\n\nBuyer Score: 1/5\nSeller Score: 4/5\nMarket Type: SELLER DAY\nMarket Score: 4/5\n\nIf the regime is Neutral or Conflicted:\nMarket Score: N/A\nDecision: STOP\n\n13. STAGE 0 OUTPUT TEMPLATE\nSTAGE 0 — MARKET REGIME\nMarket Type:\nBUYER DAY / SELLER DAY / NEUTRAL / CONFLICTED\nBuyer Score:\nX / 5\nSeller Score:\nX / 5\nMarket Score:\nX / 5\n\n1. Price / Opening Structure\nBuyer: PASS / FAIL\nSeller: PASS / FAIL\nExplanation:\n2. Breadth\nBuyer: PASS / FAIL\nSeller: PASS / FAIL\nExplanation:\n3. VIX Confirmation\nBuyer: PASS / FAIL\nSeller: PASS / FAIL\nExplanation:\n4. BankNifty Confirmation\nBuyer: PASS / FAIL\nSeller: PASS / FAIL\nExplanation:\n5. Sector Participation\nBuyer: PASS / FAIL\nSeller: PASS / FAIL\nExplanation:\nPrice Acceptance:\nUpside / Downside / None\nMarket Summary:\n1.\n2.\n3.\n4.\n5.\nDECISION:\nPROCEED TO STAGE 1\nor\nSTOP — DO NOT PROCEED\n\n38. AUTOMATION CONTRACT — Stage 0 automation\nInput:\nLive market data.\nOutput:\nBuyer Score\nSeller Score\nMarket Score\nMarket Type\nFive-factor explanations\nPrice acceptance\nPASS/FAIL\nStage 1 direction\n\n40. DIRECTIONAL ENFORCEMENT\nIf Stage 0 is:\nBUYER DAY\nOnly bullish Stage 1 candidates are prioritized.\nSELLER DAY\nOnly bearish Stage 1 candidates are prioritized.\nNEUTRAL\nNo directional trade search.\nCONFLICTED\nNo directional trade search.\nThe system must never manufacture a directional bias.",
+  "source_gaps": [],
+  "implementation_guardrails": []
+}

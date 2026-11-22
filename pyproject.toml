@@ -11,6 +11,8 @@ dependencies = [
   "fastapi==0.115.12",
   "uvicorn[standard]==0.34.0",
   "kiteconnect==5.2.1",
+  "numpy==2.2.6",
+  "pandas==2.2.3",
   "requests==2.34.2",
   "urllib3==2.7.0",
   "charset-normalizer==3.4.9",
@@ -27,7 +29,10 @@ test = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["app*"]
+include = ["app*", "kite_scanner*"]
+
+[tool.setuptools.package-data]
+kite_scanner = ["stocks.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

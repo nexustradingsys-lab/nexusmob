@@ -22,6 +22,7 @@ from app.automation.stage0_preflight import (
     SessionContext,
     ValidationStatus,
     evaluate_stage0_preflight,
+    infer_stage0_session_context,
 )
 from app.automation import stage0_runner
 from app.config import settings
@@ -156,6 +157,30 @@ def _report(acquisition=None, session=SESSION):
     )
 
 
+def test_session_context_is_inferred_from_matching_exchange_and_candle_dates():
+    inferred = infer_stage0_session_context(
+        _acquisition(),
+        evaluation_time=EVALUATED_AT,
+    )
+
+    assert inferred == SESSION
+
+
+def test_session_context_is_not_inferred_when_index_sessions_disagree():
+    acquisition = _acquisition()
+    acquisition["raw_inputs"]["banknifty"]["data"]["daily_candles"] = [
+        _candle("2026-11-12T10:00:00+05:30")
+    ]
+
+    assert (
+        infer_stage0_session_context(
+            acquisition,
+            evaluation_time=EVALUATED_AT,
+        )
+        is None
+    )
+
+
 def _remove_path(payload, path):
     parts = path.split(".")
     current = payload
@@ -164,7 +189,7 @@ def _remove_path(payload, path):
     current.pop(parts[-1], None)
 
 
-def test_synthetic_acquisition_maps_every_input_and_fails_closed_on_unsupported_rules():
+def test_synthetic_acquisition_maps_inputs_and_defers_candle_interpretation_to_reasoning():
     report = _report()
     inputs = {item.label: item for item in report.inputs}
 
@@ -189,8 +214,16 @@ def test_synthetic_acquisition_maps_every_input_and_fails_closed_on_unsupported_
     assert inputs["Opening gap"].status == ValidationStatus.MISSING
     assert inputs["Opening-range behaviour"].status == ValidationStatus.MISSING
     assert inputs["Intraday price acceptance"].status == ValidationStatus.MISSING
-    assert report.outcome == PreflightOutcome.DATA_INSUFFICIENT
-    assert not report.reasoning_allowed
+    assert all(
+        not inputs[label].blocks_reasoning
+        for label in (
+            "Opening gap",
+            "Opening-range behaviour",
+            "Intraday price acceptance",
+        )
+    )
+    assert report.outcome == PreflightOutcome.READY_FOR_REASONING
+    assert report.reasoning_allowed
 
 
 @pytest.mark.parametrize(
@@ -524,14 +557,15 @@ def test_stage0_preserves_verified_finnifty_source_timestamp_separately():
     assert finnifty["data"]["market_timestamp_origin"] == "LOCAL_ACQUISITION"
 
 
-def test_missing_vwap_and_opening_range_are_explicitly_reported():
+def test_opening_range_and_acceptance_require_model_assessment():
     report = _report()
     by_label = {item.label: item for item in report.inputs}
 
     assert by_label["Opening-range behaviour"].expected_json_path is None
     assert by_label["Intraday price acceptance"].expected_json_path is None
     assert by_label["Intraday price acceptance"].status == ValidationStatus.MISSING
-    assert "VWAP" in by_label["Intraday price acceptance"].reason
+    assert not by_label["Intraday price acceptance"].blocks_reasoning
+    assert "supplied candles" in by_label["Intraday price acceptance"].reason
 
 
 def test_source_exception_is_technical_but_unavailable_record_is_data_insufficient():
@@ -649,11 +683,22 @@ def test_data_insufficient_run_persists_immutable_artifacts_and_skips_later_stag
     tmp_path, monkeypatch
 ):
     manager, run = _manager(tmp_path)
+    acquisition = _acquisition()
+    acquisition["raw_inputs"]["finnifty"]["data"] = None
+    acquisition["raw_inputs"]["finnifty"]["status"] = "UNAVAILABLE"
+    acquisition["status"] = "ERROR"
+    acquisition["audit"]["source_diagnostics"] = [
+        {
+            "source": "finnifty.dataset",
+            "classification": "UNAVAILABLE",
+            "code": "dataset_unavailable",
+        }
+    ]
     monkeypatch.setattr(stage0_runner, "ZerodhaMarketDataProvider", _FakeProvider)
     monkeypatch.setattr(
         stage0_runner,
         "Stage0Acquisition",
-        lambda provider: SimpleNamespace(acquire=_acquisition),
+        lambda provider: SimpleNamespace(acquire=lambda: acquisition),
     )
 
     report = stage0_runner.run_stage0_preflight(manager, run.run_id, _FakeAuth())
@@ -665,7 +710,7 @@ def test_data_insufficient_run_persists_immutable_artifacts_and_skips_later_stag
     assert updated.stage_status.STAGE_0 == StageStatus.COMPLETED
     assert updated.stage_status.STAGE_1 == StageStatus.SKIPPED
     assert updated.stage_status.STAGE_2 == StageStatus.SKIPPED
-    assert json.loads((run_directory / "Stage_0/acquisition.json").read_text())["status"] == "SUCCESS"
+    assert json.loads((run_directory / "Stage_0/acquisition.json").read_text())["status"] == "ERROR"
     assert json.loads((run_directory / "Stage_0/preflight.json").read_text())["outcome"] == "DATA_INSUFFICIENT"
     decision = json.loads((run_directory / "Stage_0/decision.json").read_text())
     assert decision["reasoning_performed"] is False
@@ -760,10 +805,21 @@ def test_preflight_route_runs_only_for_private_clients_and_uses_run_manager(
     )
     monkeypatch.setattr("app.main.settings", test_settings)
     monkeypatch.setattr(stage0_runner, "ZerodhaMarketDataProvider", _FakeProvider)
+    acquisition = _acquisition()
+    acquisition["raw_inputs"]["finnifty"]["data"] = None
+    acquisition["raw_inputs"]["finnifty"]["status"] = "UNAVAILABLE"
+    acquisition["status"] = "ERROR"
+    acquisition["audit"]["source_diagnostics"] = [
+        {
+            "source": "finnifty.dataset",
+            "classification": "UNAVAILABLE",
+            "code": "dataset_unavailable",
+        }
+    ]
     monkeypatch.setattr(
         stage0_runner,
         "Stage0Acquisition",
-        lambda provider: SimpleNamespace(acquire=_acquisition),
+        lambda provider: SimpleNamespace(acquire=lambda: acquisition),
     )
 
     with TestClient(app, client=("127.0.0.1", 12345)) as client:
@@ -775,7 +831,7 @@ def test_preflight_route_runs_only_for_private_clients_and_uses_run_manager(
         status_response = client.get(f"/automation/runs/{run_id}")
 
     assert response.status_code == 200
-    assert response.json()["outcome"] == "DATA_INSUFFICIENT"
+    assert response.json()["preflight"]["outcome"] == "DATA_INSUFFICIENT"
     assert status_response.status_code == 200
 
 
@@ -838,6 +894,45 @@ def test_existing_stage0_acquisition_keeps_contract_and_adds_diagnostics():
         item["classification"] == "UNAVAILABLE"
         for item in result["audit"]["source_diagnostics"]
     )
+
+
+def test_stage0_candle_timestamps_are_json_safe():
+    timestamp = datetime(2026, 11, 16, 9, 15, tzinfo=timezone.utc)
+    naive_timestamp = datetime(2026, 11, 16, 9, 30)
+    provider = SimpleNamespace(
+        get_quote=lambda symbol: None,
+        get_historical_candles=lambda *args: [
+            {
+                "open": 100,
+                "high": 102,
+                "low": 99,
+                "close": 101,
+                "volume": 0,
+                "timestamp": timestamp,
+            },
+            {
+                "open": 101,
+                "high": 103,
+                "low": 100,
+                "close": 102,
+                "volume": 0,
+                "timestamp": naive_timestamp,
+            },
+        ],
+    )
+    nse = SimpleNamespace(get_all_indices=lambda: {"data": [], "timestamp": LIVE_TIMESTAMP})
+
+    result = Stage0Acquisition(provider, nse).acquire()
+
+    assert (
+        result["raw_inputs"]["nifty"]["data"]["daily_candles"][0]["timestamp"]
+        == timestamp.isoformat()
+    )
+    assert (
+        result["raw_inputs"]["nifty"]["data"]["daily_candles"][1]["timestamp"]
+        == "2026-11-16T09:30:00+05:30"
+    )
+    json.dumps(result, allow_nan=False)
 
 
 def test_throwing_nse_client_reports_sanitized_source_exception_without_missing_records(

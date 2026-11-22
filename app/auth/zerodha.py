@@ -1,19 +1,33 @@
 import csv
 import hashlib
+import hmac
 import json
 import os
+import secrets
+import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from threading import RLock
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from kiteconnect import KiteConnect
 
 from app.config import Settings, settings
 
+
+LOGIN_STATE_TTL_SECONDS = 300
+LOGIN_SESSION_COOKIE_NAME = "nexus_zerodha_login_session"
+
+
 class KiteAuthenticationError(RuntimeError):
+    pass
+
+
+class KiteLoginStateError(KiteAuthenticationError):
     pass
 
 
@@ -75,10 +89,110 @@ class KiteSessionStore:
         self.replace({"version": 1, "logged_out": True})
 
 
+class KiteLoginStateStore:
+    def __init__(self, session_store: KiteSessionStore, clock=None):
+        self.session_store = session_store
+        self.path = session_store.path.with_name("zerodha_login_states.sqlite3")
+        self.clock = clock or time.time
+
+    @staticmethod
+    def _digest(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def valid_session_id(value: Optional[str]) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 43
+            and all(char.isascii() and (char.isalnum() or char in "-_") for char in value)
+        )
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.session_store._protect_directory()
+        connection = sqlite3.connect(self.path, timeout=10)
+        try:
+            connection.execute("PRAGMA busy_timeout=10000")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS login_states (
+                    state_hash TEXT PRIMARY KEY,
+                    session_hash TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                )
+                """
+            )
+            if os.name != "nt":
+                os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
+            return connection
+        except (OSError, sqlite3.Error):
+            connection.close()
+            raise
+
+    def issue(self, session_id: str) -> str:
+        if not self.valid_session_id(session_id):
+            raise KiteLoginStateError("A valid browser login session is required.")
+        state = secrets.token_urlsafe(32)
+        now = self.clock()
+        connection: Optional[sqlite3.Connection] = None
+        try:
+            connection = self._connect()
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM login_states WHERE expires_at <= ?", (now,))
+            connection.execute(
+                "INSERT INTO login_states (state_hash, session_hash, expires_at) VALUES (?, ?, ?)",
+                (
+                    self._digest(state),
+                    self._digest(session_id),
+                    now + LOGIN_STATE_TTL_SECONDS,
+                )
+            )
+            connection.commit()
+            return state
+        except (OSError, sqlite3.Error):
+            raise KiteLoginStateError("Secure Kite login could not be initialized.") from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def consume(self, state: Optional[str], session_id: Optional[str]) -> bool:
+        if (
+            not isinstance(state, str)
+            or not state
+            or len(state) > 256
+            or not self.valid_session_id(session_id)
+        ):
+            return False
+        now = self.clock()
+        state_hash = self._digest(state)
+        session_hash = self._digest(session_id)
+        connection: Optional[sqlite3.Connection] = None
+        try:
+            connection = self._connect()
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM login_states WHERE expires_at <= ?", (now,))
+            stored = connection.execute(
+                "SELECT session_hash FROM login_states WHERE state_hash = ?",
+                (state_hash,),
+            ).fetchone()
+            if stored is None or not hmac.compare_digest(stored[0], session_hash):
+                connection.commit()
+                return False
+            connection.execute("DELETE FROM login_states WHERE state_hash = ?", (state_hash,))
+            connection.commit()
+            return True
+        except (OSError, sqlite3.Error):
+            raise KiteLoginStateError("Kite login state could not be validated.") from None
+        finally:
+            if connection is not None:
+                connection.close()
+
+
 class KiteAuthSession:
     def __init__(self, config: Settings = settings):
         self.config = config
         self.store = KiteSessionStore(config.auth_session_path)
+        self.login_states = KiteLoginStateStore(self.store)
         self._lock = RLock()
         self._client: Optional[KiteConnect] = None
         self._authenticated = False
@@ -121,11 +235,31 @@ class KiteAuthSession:
     def get_access_token(self) -> Optional[str]:
         return self._token_and_source()[0]
 
-    def get_login_url(self) -> str:
+    @staticmethod
+    def new_login_session_id() -> str:
+        return secrets.token_urlsafe(32)
+
+    @staticmethod
+    def valid_login_session_id(value: Optional[str]) -> bool:
+        return KiteLoginStateStore.valid_session_id(value)
+
+    def consume_login_state(self, state: Optional[str], session_id: Optional[str]) -> bool:
+        return self.login_states.consume(state, session_id)
+
+    def get_login_url(self, session_id: str) -> str:
         config = self._effective_config()
         if not config.kite_api_key:
             raise KiteAuthenticationError("KITE_API_KEY is required to build the Kite login URL.")
-        return KiteConnect(api_key=config.kite_api_key, timeout=config.request_timeout_seconds).login_url()
+        state = self.login_states.issue(session_id)
+        login_url = KiteConnect(
+            api_key=config.kite_api_key,
+            timeout=config.request_timeout_seconds,
+        ).login_url()
+        parts = urlsplit(login_url)
+        redirect_params = urlencode({"state": state})
+        additional_query = urlencode({"redirect_params": redirect_params})
+        query = f"{parts.query}&{additional_query}" if parts.query else additional_query
+        return urlunsplit(parts._replace(query=query))
 
     def authenticate(self, request_token: str) -> Dict[str, Any]:
         if not request_token:
@@ -208,8 +342,6 @@ class KiteAuthSession:
             "session_valid": authenticated,
             "action_required": "READY" if authenticated else self._action_required,
             "token_present": bool(token),
-            "token_length": len(token) if token else 0,
-            "token_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest() if token else None,
             "session_source": source,
         }
 
@@ -229,8 +361,8 @@ def _effective_config(config: Settings = settings) -> Settings:
     return _auth_session(config)._effective_config()
 
 
-def get_kite_login_url(config: Settings = settings) -> str:
-    return _auth_session(config).get_login_url()
+def get_kite_login_url(config: Settings = settings, *, session_id: str) -> str:
+    return _auth_session(config).get_login_url(session_id)
 
 
 def authenticate_request_token(request_token: str, config: Settings = settings) -> Dict[str, Any]:

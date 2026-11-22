@@ -1,6 +1,9 @@
 services:
   nexus-mobile:
-    build: .
+    build:
+      context: .
+      additional_contexts:
+        kite_scanner: ${KITE_SCANNER_BUILD_CONTEXT:-../kite-scanner/kite_scanner}
     image: nexus-mobile:local
     container_name: nexus-mobile
     restart: unless-stopped
@@ -16,7 +19,6 @@ services:
     secrets:
       - kite_api_key
       - kite_api_secret
-      - openai_api_key
     ports:
       - "${NEXUS_BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-8000}:${PORT:-8000}"
     volumes:
@@ -42,9 +44,6 @@ secrets:
     file: ${KITE_API_KEY_FILE:-secrets/kite_api_key.txt}
   kite_api_secret:
     file: ${KITE_API_SECRET_FILE:-secrets/kite_api_secret.txt}
-  openai_api_key:
-    file: ${OPENAI_API_KEY_FILE:-secrets/openai_api_key.txt}
-
 volumes:
   stage1-archives:
     name: nexus-mobile-stage1-archives

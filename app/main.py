@@ -7,10 +7,14 @@ from fastapi import FastAPI, Request
 
 from app.acquisition.kite import ZerodhaMarketDataProvider
 from app.automation.run_manager import RunManager
+from app.automation.sop_context import SopContextProvider
 from app.auth.zerodha import KiteAuthSession
 from app.config import settings
+from app.intraday_scanner.service import ScannerService
+from app.intraday_scanner.settings import ScannerPaths
 from app.logging_config import configure_logging
 from app.routes.automation import router as automation_router
+from app.routes.intraday_scanner import router as intraday_scanner_router
 from app.routes.mobile import router
 
 configure_logging()
@@ -20,6 +24,10 @@ logger = logging.getLogger("nexus_mobile.request")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.run_manager = RunManager(settings.analysis_runs_path)
+    app.state.intraday_scanner_service = ScannerService(
+        ScannerPaths.from_env(settings.analysis_runs_path)
+    )
+    app.state.sop_context_provider = SopContextProvider()
     app.state.kite_provider = None
     auth_session = KiteAuthSession(settings)
     app.state.kite_auth = auth_session
@@ -39,12 +47,13 @@ async def lifespan(app: FastAPI):
         logger.warning("Kite API credentials are not configured")
     if not settings.openai_api_key_configured:
         logger.warning(
-            "OpenAI API key secret is missing or unreadable; "
-            "provide secrets/openai_api_key.txt for Docker Compose"
+            "OpenAI API key is unavailable; Stage 0 reasoning is disabled"
         )
     yield
     app.state.kite_provider = None
     app.state.run_manager = None
+    app.state.intraday_scanner_service = None
+    app.state.sop_context_provider = None
 
 
 app = FastAPI(
@@ -56,6 +65,7 @@ app = FastAPI(
 )
 app.include_router(router)
 app.include_router(automation_router)
+app.include_router(intraday_scanner_router)
 
 
 @app.middleware("http")

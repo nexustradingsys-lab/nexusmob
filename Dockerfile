@@ -10,8 +10,10 @@ WORKDIR /opt/nexus-mobile
 COPY pyproject.toml ./
 COPY requirements.lock ./
 COPY app ./app
+COPY --from=kite_scanner . ./kite_scanner
 COPY docs/sop/v6.0 ./docs/sop/v6.0
-RUN pip install --no-cache-dir -r requirements.lock \
+RUN --mount=type=cache,id=nexus-pip,target=/root/.cache/pip \
+    pip install --retries 5 --timeout 120 -r requirements.lock \
   && pip install --no-cache-dir --no-deps .
 
 RUN mkdir -p /var/lib/nexus-mobile/stage1/runs \

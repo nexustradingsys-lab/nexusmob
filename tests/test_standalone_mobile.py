@@ -8,7 +8,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.acquisition.kite import ZerodhaMarketDataProvider
@@ -16,9 +18,11 @@ from app.acquisition.stage0 import Stage0Acquisition
 from app.acquisition.stage1 import REQUIRED_FIELDS, Stage1Acquisition, _data_rows, validate_dataset
 from app.acquisition.stage2 import INDEX_ALIASES, MAPPINGS, Stage2Acquisition, exact_nse_equity
 from app.acquisition.nse import NseRawClient
+from app.automation import stage0_reasoning
 from app.auth import zerodha
 from app import main as main_module
 from app.config import Settings
+from app.routes import mobile
 from app.security import safe_error
 from app.main import app
 
@@ -305,7 +309,6 @@ def test_stage2_keeps_stock_when_mapped_index_is_unavailable():
 
 
 def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
-    from app.routes import mobile
     class NoAuthSession:
         def __init__(self, config):
             pass
@@ -320,14 +323,128 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
     monkeypatch.setattr(mobile, "Stage2Acquisition", lambda provider: SimpleNamespace(acquire=lambda symbols: {"schema_version": "mobile_raw_v2", "stage": 2, "symbols_requested": symbols, "symbols": [], "market_context": {"nifty": {}, "segment_indices": {}}}))
     with TestClient(app) as client:
         paths = {route.path for route in app.routes if hasattr(route, "methods")}
-        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/runs/{run_id}/stage0/preflight", "/automation/health"}
+        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/runs/{run_id}/stage0/preflight", "/automation/runs/{run_id}/stage0/analyze", "/automation/health", "/api/intraday-scanner/run", "/api/intraday-scanner/status", "/api/intraday-scanner/latest", "/api/intraday-scanner/history", "/api/intraday-scanner/history/{run_id}"}
         assert client.get("/mobile").status_code == 200
+        mobile_html = client.get("/mobile").text
+        assert (
+            'id="stage0-raw" data-stage="stage0">Fetch Stage 0 Raw JSON</button>'
+            in mobile_html
+        )
+        assert 'id="stage0-analysis">Run Stage 0 LLM Analysis</button>' in mobile_html
+        assert "acquire('/mobile/stage0/raw',{},'base-status','stage0-raw-result')" in mobile_html
+        assert (
+            "document.getElementById('stage0-raw').addEventListener('click',"
+            "()=>acquire('/mobile/stage0/raw',{},'base-status','stage0-raw-result'))"
+        ) in mobile_html
+        assert "fetch('/automation/runs',{method:'POST'})" in mobile_html
+        assert (
+            "'/automation/runs/'+encodeURIComponent(created.run_id)"
+            "+'/stage0/analyze'"
+        ) in mobile_html
+        assert (
+            "document.getElementById('stage0-analysis').addEventListener"
+            "('click',runStage0Analysis)"
+        ) in mobile_html
+        assert mobile_html.index("fetch('/automation/runs'") < mobile_html.index(
+            "'/stage0/analyze'"
+        )
         assert client.post("/mobile/stage0/raw").json()["schema_version"] == "mobile_raw_v2"
         assert client.post("/mobile/stage1/raw").json()["schema_version"] == "mobile_raw_v2"
         response = client.post("/mobile/stage2/raw", json={"symbols": "COALINDIA,HDFCBANK"})
         assert response.status_code == 200
         assert response.json()["symbols_requested"] == ["COALINDIA", "HDFCBANK"]
         assert response.headers["X-Acquisition-Status"] == "ERROR"
+
+
+def _stage0_raw_isolation_app(monkeypatch):
+    test_app = FastAPI()
+    test_app.include_router(mobile.router)
+    test_app.state.kite_provider = object()
+
+    class RunManagerProbe:
+        create_calls = 0
+
+        def create_run(self):
+            self.create_calls += 1
+            raise AssertionError("Raw Stage 0 acquisition must not create an automation run.")
+
+    test_app.state.run_manager = RunManagerProbe()
+    payload = {
+        "schema_version": "mobile_raw_v2",
+        "execution": {
+            "execution_id": "raw-stage0-test",
+            "timestamp": "2026-11-21T04:00:00+05:30",
+            "timezone": "Asia/Kolkata",
+        },
+        "stage": 0,
+        "status": "SUCCESS",
+        "raw_inputs": {"nifty": {"status": "AVAILABLE", "data": {"ltp": 100}}},
+    }
+    monkeypatch.setattr(
+        mobile,
+        "Stage0Acquisition",
+        lambda provider: SimpleNamespace(acquire=lambda: payload),
+    )
+    monkeypatch.setattr(
+        mobile,
+        "settings",
+        Settings("", "", "", Path("archive"), "INFO", "127.0.0.1", 8000, 5, 0),
+    )
+    return test_app, payload
+
+
+def test_stage0_raw_succeeds_without_openai_key_and_without_automation(monkeypatch):
+    test_app, expected = _stage0_raw_isolation_app(monkeypatch)
+    assert mobile.settings.openai_api_key == ""
+    llm_calls = []
+
+    def forbidden_llm_call(*args, **kwargs):
+        llm_calls.append((args, kwargs))
+        raise AssertionError("Raw acquisition must not call the Stage 0 LLM.")
+
+    monkeypatch.setattr(
+        stage0_reasoning.Stage0OpenAIClient,
+        "create_response",
+        forbidden_llm_call,
+    )
+    with TestClient(test_app) as client:
+        response = client.post("/mobile/stage0/raw")
+
+    assert response.status_code == 200
+    assert response.json() == expected
+    assert response.headers["X-Execution-ID"] == "raw-stage0-test"
+    assert "nexus_stage0_raw_" in response.headers["Content-Disposition"]
+    assert test_app.state.run_manager.create_calls == 0
+    assert llm_calls == []
+
+
+def test_stage0_raw_succeeds_when_openai_api_is_unavailable(monkeypatch):
+    test_app, expected = _stage0_raw_isolation_app(monkeypatch)
+    api_calls = []
+    llm_calls = []
+
+    def unavailable_openai(*args, **kwargs):
+        api_calls.append((args, kwargs))
+        raise ConnectionError("OpenAI API unavailable")
+
+    def forbidden_llm_call(*args, **kwargs):
+        llm_calls.append((args, kwargs))
+        raise AssertionError("Raw acquisition must not call the Stage 0 LLM.")
+
+    monkeypatch.setattr(stage0_reasoning.requests, "post", unavailable_openai)
+    monkeypatch.setattr(
+        stage0_reasoning.Stage0OpenAIClient,
+        "create_response",
+        forbidden_llm_call,
+    )
+    with TestClient(test_app) as client:
+        response = client.post("/mobile/stage0/raw")
+
+    assert response.status_code == 200
+    assert response.json() == expected
+    assert api_calls == []
+    assert llm_calls == []
+    assert test_app.state.run_manager.create_calls == 0
 
 
 def test_auth_adapter_injects_configured_token(monkeypatch, tmp_path):
@@ -375,10 +492,14 @@ def test_settings_read_required_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("KITE_ACCESS_TOKEN", "test-token")
     monkeypatch.setenv("STAGE1_ARCHIVE_PATH", str(tmp_path))
     monkeypatch.setenv("REQUEST_TIMEOUT_SECONDS", "17")
+    monkeypatch.setenv("OPENAI_MODEL", "test-reasoning-model")
+    monkeypatch.setenv("OPENAI_TIMEOUT_SECONDS", "23")
     config = Settings.from_env()
     assert config.kite_configured
     assert config.archive_path == tmp_path.resolve()
     assert config.request_timeout_seconds == 17
+    assert config.openai_model == "test-reasoning-model"
+    assert config.openai_timeout_seconds == 23
 
 
 def test_settings_read_secret_from_docker_secrets(monkeypatch, tmp_path):
@@ -442,7 +563,7 @@ def test_missing_openai_secret_is_reported_without_contents(monkeypatch, caplog)
         with TestClient(app):
             pass
 
-    assert "OpenAI API key secret is missing or unreadable" in caplog.text
+    assert "OpenAI API key is unavailable; Stage 0 reasoning is disabled" in caplog.text
     assert "must-not-be-read" not in caplog.text
 
 
@@ -561,8 +682,16 @@ def test_auth_login_url_and_callback_exchange_match_original_kite_flow(monkeypat
     monkeypatch.setattr(zerodha, "KiteConnect", FakeKite)
     config = Settings("test-key", "test-secret", "", Path("archive"), "INFO", "127.0.0.1", 8000, 5, 1, tmp_path / "session.json")
 
-    login_url = zerodha.get_kite_login_url(config)
-    assert login_url == "https://kite.zerodha.com/connect/login?api_key=test-key&v=3"
+    session_id = zerodha.KiteAuthSession.new_login_session_id()
+    login_url = zerodha.get_kite_login_url(config, session_id=session_id)
+    query = parse_qs(urlsplit(login_url).query)
+    assert urlsplit(login_url).scheme == "https"
+    assert urlsplit(login_url).netloc == "kite.zerodha.com"
+    assert query["api_key"] == ["test-key"]
+    assert query["v"] == ["3"]
+    assert "state=" in query["redirect_params"][0]
+    state = parse_qs(query["redirect_params"][0])["state"][0]
+    assert zerodha.KiteAuthSession(config).consume_login_state(state, session_id) is True
 
     result = zerodha.authenticate_request_token("req-123", config)
     assert result["authenticated"] is True

@@ -1,0 +1,20 @@
+{
+  "schema_version": "nexus_sop_context_v1",
+  "context_id": "global_safety",
+  "context_version": "1.0.0",
+  "stage": "GLOBAL",
+  "source_sop": {
+    "sop_id": "nexus_institutional_equity_trading_desk",
+    "version": "6.0",
+    "sha256": "792D7A1766AFBD512732AFF7C470D83DA98F716840747BF0B557ADFA52E8EC05"
+  },
+  "references": [
+    {
+      "section": "1. CORE OBJECTIVE — Absolute principles",
+      "pdf_pages": [1]
+    }
+  ],
+  "instructions": "The objective is NOT to find trades.\nThe objective is to eliminate low-probability trades.\nA NO TRADE day is considered a successful professional decision.\nThe process is more important than the outcome.\n\nAbsolute principles\nNo stage may be skipped.\nNo stage may be bypassed.\nNo discretionary override.\nEvidence overrides opinion.\nMissing a profitable trade is acceptable.\nTaking a poor-quality trade is failure.\nProcess over outcome.",
+  "source_gaps": [],
+  "implementation_guardrails": []
+}

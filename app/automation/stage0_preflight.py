@@ -135,16 +135,19 @@ def _at_path(value: Any, path: str) -> Any:
 
 
 def _parse_timestamp(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
         try:
-            parsed = datetime.strptime(value, "%d-%b-%Y %H:%M")
+            parsed = datetime.fromisoformat(value)
         except ValueError:
-            return None
-        parsed = parsed.replace(tzinfo=IST)
+            try:
+                parsed = datetime.strptime(value, "%d-%b-%Y %H:%M")
+            except ValueError:
+                return None
+            parsed = parsed.replace(tzinfo=IST)
+    else:
+        return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
     return parsed.astimezone(timezone.utc)
@@ -153,6 +156,62 @@ def _parse_timestamp(value: Any) -> Optional[datetime]:
 def _date_of(value: Any) -> Optional[date]:
     parsed = _parse_timestamp(value)
     return parsed.astimezone(IST).date() if parsed else None
+
+
+def infer_stage0_session_context(
+    acquisition: Any,
+    *,
+    evaluation_time: Optional[datetime] = None,
+) -> Optional[SessionContext]:
+    if not isinstance(acquisition, dict):
+        return None
+    evaluated_at = evaluation_time or datetime.now(timezone.utc)
+    if evaluated_at.tzinfo is None or evaluated_at.utcoffset() is None:
+        return None
+    current_date = evaluated_at.astimezone(IST).date()
+    raw_inputs = acquisition.get("raw_inputs")
+    if not isinstance(raw_inputs, dict):
+        return None
+
+    previous_dates = []
+    for symbol in ("nifty", "banknifty"):
+        source = raw_inputs.get(symbol)
+        data = source.get("data") if isinstance(source, dict) else None
+        if not isinstance(data, dict):
+            return None
+        source_date = _date_of(data.get("market_timestamp"))
+        if source_date != current_date:
+            return None
+
+        intraday = data.get("fifteen_minute_candles")
+        if not isinstance(intraday, list) or not any(
+            _date_of(candle.get("timestamp")) == current_date
+            for candle in intraday
+            if isinstance(candle, dict)
+        ):
+            return None
+
+        daily = data.get("daily_candles")
+        if not isinstance(daily, list):
+            return None
+        prior_dates = [
+            candle_date
+            for candle in daily
+            if isinstance(candle, dict)
+            and (candle_date := _date_of(candle.get("timestamp"))) is not None
+            and candle_date < current_date
+        ]
+        if not prior_dates:
+            return None
+        previous_dates.append(max(prior_dates))
+
+    if previous_dates[0] != previous_dates[1]:
+        return None
+    return SessionContext(
+        trading_date=current_date,
+        previous_trading_date=previous_dates[0],
+        market_phase=MarketPhase.INTRADAY,
+    )
 
 
 def _finite_number(value: Any) -> bool:
@@ -401,9 +460,9 @@ def _input_assessment(
 
     if kind == "unsupported":
         explanations = {
-            "Opening gap": "No explicit opening-gap field exists; open-minus-close derivation is not approved.",
-            "Opening-range behaviour": "No opening-range interval or identified opening-range result is supplied.",
-            "Intraday price acceptance": "No price-acceptance result or VWAP field is supplied; candles alone do not establish the SOP filter.",
+            "Opening gap": "No precomputed opening-gap field is supplied; the raw session candles are available to reasoning when present.",
+            "Opening-range behaviour": "No precomputed opening-range result is supplied; assess only what the SOP and supplied candles support.",
+            "Intraday price acceptance": "No precomputed price-acceptance result is supplied; assess only what the SOP and supplied candles support.",
         }
         return _make_input(
             label=label,
@@ -411,7 +470,8 @@ def _input_assessment(
             value=None,
             status=ValidationStatus.MISSING,
             reason=explanations[label],
-            safe_summary="No corresponding field is supplied by mobile_raw_v2.",
+            safe_summary="Not precomputed; supplied raw market data is included for Stage 0 reasoning.",
+            blocks=False,
         )
 
     if kind in {"daily_candles", "intraday_candles"}:

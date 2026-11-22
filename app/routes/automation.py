@@ -18,8 +18,9 @@ from app.automation.schemas import (
     RunMetadata,
     RunStatus,
 )
-from app.automation.stage0_preflight import SessionContext, Stage0PreflightReport
-from app.automation.stage0_runner import run_stage0_preflight
+from app.automation.stage0_preflight import SessionContext
+from app.automation.stage0_reasoning import Stage0AnalysisResult
+from app.automation.stage0_runner import run_stage0_analysis
 
 
 router = APIRouter(prefix="/automation", tags=["automation"])
@@ -69,10 +70,15 @@ def create_run(request: Request):
 
 
 @router.post(
-    "/runs/{run_id}/stage0/preflight",
-    response_model=Stage0PreflightReport,
+    "/runs/{run_id}/stage0/analyze",
+    response_model=Stage0AnalysisResult,
 )
-def stage0_preflight(
+@router.post(
+    "/runs/{run_id}/stage0/preflight",
+    response_model=Stage0AnalysisResult,
+    deprecated=True,
+)
+def stage0_analysis(
     run_id: str,
     request: Request,
     _: None = Depends(_private_automation_client),
@@ -81,6 +87,9 @@ def stage0_preflight(
     auth_session = getattr(request.app.state, "kite_auth", None)
     if auth_session is None:
         raise HTTPException(status_code=503, detail="Kite authentication is unavailable.")
+    context_provider = getattr(request.app.state, "sop_context_provider", None)
+    if context_provider is None:
+        raise HTTPException(status_code=503, detail="SOP context is unavailable.")
     context_value = getattr(request.app.state, "stage0_session_context", None)
     try:
         session = (
@@ -94,11 +103,12 @@ def stage0_preflight(
             detail="Trusted trading-session calendar context is invalid.",
         ) from exc
     try:
-        return run_stage0_preflight(
+        return run_stage0_analysis(
             manager,
             run_id,
             auth_session,
             session=session,
+            context_provider=context_provider,
         )
     except (RunManagerError, ValueError) as exc:
         if isinstance(exc, RunManagerError):

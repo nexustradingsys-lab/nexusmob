@@ -1,0 +1,52 @@
+{
+  "schema_version": "nexus_sop_context_v1",
+  "context_id": "stage1_institutional_screening",
+  "context_version": "1.0.0",
+  "stage": "STAGE_1",
+  "source_sop": {
+    "sop_id": "nexus_institutional_equity_trading_desk",
+    "version": "6.0",
+    "sha256": "792D7A1766AFBD512732AFF7C470D83DA98F716840747BF0B557ADFA52E8EC05"
+  },
+  "references": [
+    {
+      "section": "11. STAGE 0 REGIME DECISION",
+      "pdf_pages": [9]
+    },
+    {
+      "section": "13. STAGE 0 OUTPUT TEMPLATE",
+      "pdf_pages": [10, 11, 12]
+    },
+    {
+      "section": "14. STAGE 1 INPUTS",
+      "pdf_pages": [12]
+    },
+    {
+      "section": "15. STAGE 1 DIRECTIONAL LOGIC",
+      "pdf_pages": [12, 13]
+    },
+    {
+      "section": "16. STAGE 1 RANKING",
+      "pdf_pages": [13]
+    },
+    {
+      "section": "17. STAGE 1 OUTPUT TEMPLATE",
+      "pdf_pages": [14, 15]
+    },
+    {
+      "section": "38. AUTOMATION CONTRACT — Stage 1 automation",
+      "pdf_pages": [32, 33]
+    },
+    {
+      "section": "40. DIRECTIONAL ENFORCEMENT",
+      "pdf_pages": [35]
+    },
+    {
+      "section": "41. NO-TRADE CONDITIONS",
+      "pdf_pages": [36]
+    }
+  ],
+  "instructions": "STAGE 1 — INSTITUTIONAL MARKET SCREENING\n\nObjective\nIdentify where institutional activity is occurring in the direction permitted by Stage 0.\nStage 1 does not generate entries.\nStage 1 does not generate trades.\n\nStage 0 dependency\nIf Stage 0 = BUYER DAY, only bullish Stage 1 candidates are prioritized.\nIf Stage 0 = SELLER DAY, only bearish Stage 1 candidates are prioritized.\nIf Stage 0 = NEUTRAL / CONFLICTED:\nSTOP\nNo directional Stage 1 screening.\nNO TRADE.\nThe system must never manufacture a directional bias.\n\n14. STAGE 1 INPUTS\nOI Spurts\nLong Build-up\nShort Build-up\nShort Covering\nLong Unwinding\nVolume Shockers\nMost Active Contracts\nTop F&O Gainers\nRelevant institutional activity data\n\n15. STAGE 1 DIRECTIONAL LOGIC\nIf Stage 0 = BUYER DAY\nPrioritize:\nLong Build-up\nShort Covering\nBullish OI spurts\nUpside volume shockers\nStrong F&O gainers\nBullish institutional activity\nDo not prioritize bearish candidates merely because they appear in the raw data.\n\nIf Stage 0 = SELLER DAY\nPrioritize:\nShort Build-up\nLong Unwinding\nBearish OI spurts\nDownside volume shockers\nWeak F&O candidates\nBearish institutional activity\nThis is the key short-side addition.\nThe system should now actively search for institutionally supported short candidates rather than merely allowing shorts if a stock happens to look weak.\n\n16. STAGE 1 RANKING\nRank exactly the Top 5 candidates.\nEach candidate receives:\nStock\nDirection\nInstitutional evidence\nConfidence score\nReason for ranking\n\n17. STAGE 1 OUTPUT TEMPLATE\nSTAGE 1\nMarket Type:\nBUYER / SELLER\nScreening Direction:\nLONG / SHORT\nTop 5:\n1. STOCK\nDirection:\nInstitutional Evidence:\nConfidence:\n2. STOCK\nDirection:\nInstitutional Evidence:\nConfidence:\n3. STOCK\nDirection:\nInstitutional Evidence:\nConfidence:\n4. STOCK\nDirection:\nInstitutional Evidence:\nConfidence:\n5. STOCK\nDirection:\nInstitutional Evidence:\nConfidence:\nSTATUS:\nPASS\n\nProhibited at Stage 1\nNo charts\nNo entry\nNo stop-loss\nNo targets\nNo strikes\nNo trade recommendation\n\n38. AUTOMATION CONTRACT — Stage 1 automation\nInput:\nInstitutional market data.\nOutput:\nDirectional screening\nTop 5\nConfidence\nInstitutional evidence\n\n41. NO-TRADE CONDITIONS — applicable Stage 1 conditions\nStage 1 has no institutional candidate.\nAny mandatory data is unavailable.",
+  "source_gaps": [],
+  "implementation_guardrails": []
+}

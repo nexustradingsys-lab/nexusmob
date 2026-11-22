@@ -39,6 +39,8 @@ class Settings:
     auth_session_path: Path = Path("data/auth/zerodha_session.json")
     analysis_runs_path: Path = Path("data/analysis/runs")
     openai_api_key: str = field(default="", repr=False)
+    openai_model: str = "gpt-4.1-mini"
+    openai_timeout_seconds: int = 60
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -59,6 +61,8 @@ class Settings:
                 os.getenv("ANALYSIS_RUNS_PATH", "data/analysis/runs")
             ).resolve(),
             openai_api_key=_read_secret_file("openai_api_key"),
+            openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip(),
+            openai_timeout_seconds=int(os.getenv("OPENAI_TIMEOUT_SECONDS", "60")),
         )
 
     @property

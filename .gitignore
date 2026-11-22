@@ -9,4 +9,4 @@ build/
 dist/
 data/auth/**
 data/stage1/runs/**
-
+data/

@@ -1,7 +1,10 @@
 import json
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
@@ -42,10 +45,66 @@ class FakeKite:
         return []
 
 
+def state_from_login_url(login_url: str) -> str:
+    outer_query = parse_qs(urlsplit(login_url).query)
+    redirect_params = parse_qs(outer_query["redirect_params"][0])
+    return redirect_params["state"][0]
+
+
 def test_login_url_generation(monkeypatch, tmp_path):
     monkeypatch.setattr(zerodha, "KiteConnect", FakeKite)
     auth = zerodha.KiteAuthSession(settings_for(tmp_path / "session.json"))
-    assert auth.get_login_url() == "https://kite.zerodha.com/connect/login?api_key=masked&v=3"
+    session_id = auth.new_login_session_id()
+    login_url = auth.get_login_url(session_id)
+    query = parse_qs(urlsplit(login_url).query)
+
+    assert urlsplit(login_url).scheme == "https"
+    assert urlsplit(login_url).netloc == "kite.zerodha.com"
+    assert query["api_key"] == ["masked"]
+    assert query["v"] == ["3"]
+    assert auth.consume_login_state(state_from_login_url(login_url), session_id) is True
+
+
+def test_login_state_is_browser_bound_single_use_and_expires(tmp_path):
+    now = [1_000.0]
+    state_store = zerodha.KiteLoginStateStore(
+        zerodha.KiteSessionStore(tmp_path / "auth" / "session.json"),
+        clock=lambda: now[0],
+    )
+    browser_session = zerodha.KiteAuthSession.new_login_session_id()
+    other_browser_session = zerodha.KiteAuthSession.new_login_session_id()
+
+    state = state_store.issue(browser_session)
+    assert state_store.consume(state, other_browser_session) is False
+    assert state_store.consume(state, browser_session) is True
+    assert state_store.consume(state, browser_session) is False
+
+    expired_state = state_store.issue(browser_session)
+    now[0] += zerodha.LOGIN_STATE_TTL_SECONDS
+    assert state_store.consume(expired_state, browser_session) is False
+
+
+def test_concurrent_login_attempts_are_independent_and_state_is_consumed_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(zerodha, "KiteConnect", FakeKite)
+    auth = zerodha.KiteAuthSession(settings_for(tmp_path / "session.json"))
+    session_id = auth.new_login_session_id()
+
+    first_state = state_from_login_url(auth.get_login_url(session_id))
+    second_state = state_from_login_url(auth.get_login_url(session_id))
+    assert first_state != second_state
+    assert auth.consume_login_state(first_state, session_id) is True
+    assert auth.consume_login_state(second_state, session_id) is True
+
+    replay_state = state_from_login_url(auth.get_login_url(session_id))
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(
+            executor.map(
+                lambda _: auth.consume_login_state(replay_state, session_id),
+                range(8),
+            )
+        )
+    assert results.count(True) == 1
+    assert results.count(False) == 7
 
 
 def test_callback_exchange_persists_mobile_session_and_safe_metadata(monkeypatch, tmp_path):
@@ -63,8 +122,10 @@ def test_callback_exchange_persists_mobile_session_and_safe_metadata(monkeypatch
         "user_id": "u-100",
         "login_time": "2026-10-04T00:00:00+00:00",
     }
-    assert auth.status()["token_length"] == len("session-access-token")
+    assert "token_length" not in auth.status()
     assert "session-access-token" not in str(result)
+    assert "token_sha256" not in auth.status()
+    assert "session-access-token" not in str(auth.status())
     assert "request-token-value" not in path.read_text(encoding="utf-8")
 
 
@@ -155,24 +216,77 @@ def test_auth_routes_complete_private_login_callback_and_logout(monkeypatch, tmp
         assert status["configured"] is True
         assert status["authenticated"] is False
         assert status["token_present"] is False
-        assert client.get("/auth/zerodha/login").json()["login_url"].startswith("https://kite.zerodha.com/")
+        login_response = client.get("/auth/zerodha/login")
+        login_url = login_response.json()["login_url"]
+        login_state = state_from_login_url(login_url)
+        assert login_url.startswith("https://kite.zerodha.com/")
+        assert zerodha.LOGIN_SESSION_COOKIE_NAME in login_response.cookies
+        assert "api-secret-value" not in login_url
+        assert "session-access-token" not in login_url
+        cookie_header = login_response.headers["set-cookie"].lower()
+        assert "httponly" in cookie_header
+        assert "samesite=lax" in cookie_header
+        assert client.get(
+            "/api/callback",
+            params={"request_token": "request-token-value"},
+            follow_redirects=False,
+        ).status_code == 400
+        assert client.get(
+            "/api/callback",
+            params={"state": "not-the-issued-state", "request_token": "request-token-value"},
+            follow_redirects=False,
+        ).status_code == 400
         with caplog.at_level(logging.INFO):
             callback = client.get(
                 "/api/callback",
-                params={"request_token": "request-token-value"},
+                params={"state": login_state, "request_token": "request-token-value"},
                 follow_redirects=False,
             )
         assert callback.status_code == 303
         assert callback.headers["location"] == "/mobile?auth=success"
+        assert client.get(
+            "/api/callback",
+            params={"state": login_state, "request_token": "request-token-value"},
+            follow_redirects=False,
+        ).status_code == 400
         status = client.get("/auth/zerodha/status").json()
         assert status["authenticated"] is True
         assert status["token_present"] is True
-        assert status["token_length"] == len("session-access-token")
+        assert not {
+            "token_sha256",
+            "token_length",
+            "access_token",
+            "api_secret",
+            "request_token",
+            "session",
+        } & status.keys()
+        assert "session-access-token" not in str(status)
+        assert "api-secret-value" not in str(status)
+        assert "request-token-value" not in str(status)
         app_logs = "\n".join(record.getMessage() for record in caplog.records if record.name.startswith("nexus_mobile"))
         assert "request-token-value" not in app_logs
         assert "api-secret" not in app_logs
         assert client.post("/auth/zerodha/logout").json()["authenticated"] is False
         assert client.get("/auth/zerodha/status").json()["token_present"] is False
+
+
+def test_callback_rejects_expired_state_before_authentication(monkeypatch, tmp_path):
+    monkeypatch.setattr(zerodha, "KiteConnect", FakeKite)
+    monkeypatch.setattr(main, "settings", settings_for(tmp_path / "session.json"))
+    with TestClient(main.app, client=("127.0.0.1", 50000)) as client:
+        login_response = client.get("/auth/zerodha/login")
+        state = state_from_login_url(login_response.json()["login_url"])
+        auth_session = client.app.state.kite_auth
+        auth_session.login_states.clock = lambda: time.time() + zerodha.LOGIN_STATE_TTL_SECONDS + 1
+
+        callback = client.get(
+            "/api/callback",
+            params={"state": state, "request_token": "request-token-value"},
+            follow_redirects=False,
+        )
+
+        assert callback.status_code == 400
+        assert not auth_session.store.path.exists()
 
 
 def test_auth_routes_reject_public_source_addresses(monkeypatch):

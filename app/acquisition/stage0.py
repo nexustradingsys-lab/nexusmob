@@ -78,7 +78,13 @@ class Stage0Acquisition:
             end = now.astimezone(timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None)
             for field, interval, days in (("daily_candles", "day", 30), ("fifteen_minute_candles", "15minute", 7)):
                 try:
-                    candles[key][field] = self.provider.get_historical_candles(symbol, interval, end - timedelta(days=days), end) if self.provider else None
+                    result = self.provider.get_historical_candles(
+                        symbol,
+                        interval,
+                        end - timedelta(days=days),
+                        end,
+                    ) if self.provider else None
+                    candles[key][field] = _json_safe_candles(result)
                 except Exception as exc:
                     candles[key][field] = None
                     source_errors[f"{key}.{field}"] = safe_error(exc)
@@ -202,6 +208,28 @@ def _last_candle_time(candles):
         return None
     value = candles[-1].get("timestamp") if isinstance(candles[-1], dict) else None
     return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def _json_safe_candles(candles):
+    if not isinstance(candles, list):
+        return candles
+    return [
+        {
+            **candle,
+            "timestamp": _json_safe_candle_timestamp(candle.get("timestamp")),
+        }
+        if isinstance(candle, dict)
+        else candle
+        for candle in candles
+    ]
+
+
+def _json_safe_candle_timestamp(value):
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    return value.isoformat()
 
 
 def _select_breadth(row):

@@ -9,8 +9,15 @@ from app.acquisition.kite import ZerodhaMarketDataProvider
 from app.acquisition.stage0 import Stage0Acquisition
 from app.acquisition.stage1 import Stage1Acquisition
 from app.acquisition.stage2 import Stage2Acquisition
-from app.auth.zerodha import KiteAuthSession, KiteAuthenticationError
+from app.auth.zerodha import (
+    LOGIN_SESSION_COOKIE_NAME,
+    LOGIN_STATE_TTL_SECONDS,
+    KiteAuthSession,
+    KiteAuthenticationError,
+    KiteLoginStateError,
+)
 from app.config import settings
+from app.routes.intraday_scanner_ui import INTRADAY_SCANNER_HTML
 from app.security import safe_error
 
 router = APIRouter()
@@ -121,17 +128,53 @@ def mobile_stage2_raw(body: Stage2Request, request: Request):
 
 @router.get("/auth/zerodha/login")
 def auth_zerodha_login(request: Request, _: None = Depends(_private_auth_client)):
+    auth_session = _auth_session(request)
+    session_id = request.cookies.get(LOGIN_SESSION_COOKIE_NAME)
+    if not auth_session.valid_login_session_id(session_id):
+        session_id = auth_session.new_login_session_id()
     try:
-        return {"login_url": _auth_session(request).get_login_url()}
+        login_url = auth_session.get_login_url(session_id)
+    except KiteLoginStateError:
+        raise HTTPException(status_code=503, detail="Unable to start secure Kite login.") from None
     except KiteAuthenticationError:
         raise HTTPException(status_code=503, detail="Kite login is not configured.") from None
+    response = JSONResponse({"login_url": login_url})
+    response.set_cookie(
+        LOGIN_SESSION_COOKIE_NAME,
+        session_id,
+        max_age=LOGIN_STATE_TTL_SECONDS,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/",
+    )
+    return response
 
 
 @router.get("/api/callback")
-def auth_callback(request: Request, action: Optional[str] = None, status: Optional[str] = None, request_token: Optional[str] = None, _: None = Depends(_private_auth_client)):
+def auth_callback(
+    request: Request,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    request_token: Optional[str] = None,
+    state: Optional[str] = None,
+    _: None = Depends(_private_auth_client),
+):
+    auth_session = _auth_session(request)
+    try:
+        valid_state = auth_session.consume_login_state(
+            state,
+            request.cookies.get(LOGIN_SESSION_COOKIE_NAME),
+        )
+    except KiteLoginStateError:
+        raise HTTPException(status_code=503, detail="Kite login state could not be validated.") from None
+    if not valid_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Kite login state is missing, invalid, expired, or already used; start a new login.",
+        )
     if not request_token:
         raise HTTPException(status_code=400, detail="request_token is required")
-    auth_session = _auth_session(request)
     try:
         result = auth_session.authenticate(request_token)
         provider = ZerodhaMarketDataProvider(auth_session.create_kite_client())
@@ -159,11 +202,14 @@ def auth_zerodha_logout(request: Request, _: None = Depends(_private_auth_client
 MOBILE_HTML = """
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nexus Mobile</title><style>
 body{font-family:system-ui,sans-serif;max-width:680px;margin:0 auto;padding:16px;background:#f4f6f8;color:#18212b}.panel{background:#fff;padding:16px;margin:12px 0;border:1px solid #d7dde3;border-radius:8px}.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}button,input{font:inherit;padding:10px;border:1px solid #8794a1;border-radius:6px}button{background:#174d67;color:white;cursor:pointer}input{flex:1;min-width:180px}.status{min-height:24px;margin-top:8px}</style></head>
-<body><h1>Nexus Mobile</h1><section class="panel"><div class="row"><button id="kite-login">CONNECT ZERODHA</button><button id="kite-logout">DISCONNECT</button></div><div id="kite-status" class="status">Checking Kite session...</div></section><section class="panel"><div class="row"><button data-stage="stage0">RUN STAGE 0</button><button data-stage="stage1">RUN STAGE 1</button></div><div id="base-status" class="status">Ready</div></section><section class="panel"><label for="symbols">Stage 2 symbols</label><div class="row"><input id="symbols" value="HDFCBANK, COALINDIA, BSE"><button id="stage2">GET STAGE 2 DATA</button></div><div id="stage2-status" class="status">Ready</div></section><script>
-async function acquire(path,payload,status){const el=document.getElementById(status);el.textContent='Acquiring...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})});const text=await r.text();if(!r.ok)throw new Error(text);const data=JSON.parse(text);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.download=r.headers.get('X-Download-Filename')||'nexus-mobile.json';a.click();URL.revokeObjectURL(a.href);el.textContent='Complete';}catch(e){el.textContent='Failed: '+e.message;}}
+<body><h1>Nexus Mobile</h1><section class="panel"><div class="row"><button id="kite-login">CONNECT ZERODHA</button><button id="kite-logout">DISCONNECT</button></div><div id="kite-status" class="status">Checking Kite session...</div></section><section class="panel"><div class="row"><button id="stage0-raw" data-stage="stage0">Fetch Stage 0 Raw JSON</button><button data-stage="stage1">RUN STAGE 1</button></div><div id="base-status" class="status">Ready</div><pre id="stage0-raw-result" aria-live="polite"></pre><div class="row"><button id="stage0-analysis">Run Stage 0 LLM Analysis</button></div><div id="stage0-analysis-status" class="status" role="status" aria-live="polite">Ready</div><pre id="stage0-analysis-result" aria-live="polite"></pre></section><section class="panel"><label for="symbols">Stage 2 symbols</label><div class="row"><input id="symbols" value="HDFCBANK, COALINDIA, BSE"><button id="stage2">GET STAGE 2 DATA</button></div><div id="stage2-status" class="status">Ready</div></section><script>
+async function acquire(path,payload,status,resultTarget){const el=document.getElementById(status);el.textContent='Acquiring...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})});const text=await r.text();if(!r.ok)throw new Error(text);const data=JSON.parse(text);if(resultTarget)document.getElementById(resultTarget).textContent=JSON.stringify(data,null,2);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.download=r.headers.get('X-Download-Filename')||'nexus-mobile.json';a.click();URL.revokeObjectURL(a.href);el.textContent='Complete';}catch(e){el.textContent='Failed: '+e.message;}}
+async function runStage0Analysis(){const button=document.getElementById('stage0-analysis');const status=document.getElementById('stage0-analysis-status');const output=document.getElementById('stage0-analysis-result');button.disabled=true;output.textContent='';try{status.textContent='Creating automation run...';const createdResponse=await fetch('/automation/runs',{method:'POST'});const created=await createdResponse.json();if(!createdResponse.ok)throw new Error(created.detail||'Could not create an automation run.');if(!created.run_id)throw new Error('Automation run response did not include a run ID.');status.textContent='Analyzing run '+created.run_id+'...';const analysisResponse=await fetch('/automation/runs/'+encodeURIComponent(created.run_id)+'/stage0/analyze',{method:'POST'});const analysis=await analysisResponse.json();output.textContent=JSON.stringify(analysis,null,2);if(!analysisResponse.ok){status.textContent='Stage 0 analysis failed for run '+created.run_id+'.';return;}status.textContent='Run '+created.run_id+': '+(analysis.run_status||'Analysis complete');}catch(e){status.textContent='Stage 0 LLM analysis failed: '+e.message;}finally{button.disabled=false;}}
 async function refreshKiteStatus(){try{const r=await fetch('/auth/zerodha/status');const state=await r.json();document.getElementById('kite-status').textContent=state.authenticated?'Connected':'Login required';}catch(e){document.getElementById('kite-status').textContent='Kite status unavailable';}}
 document.getElementById('kite-login').addEventListener('click',async()=>{try{const r=await fetch('/auth/zerodha/login');const data=await r.json();if(!r.ok)throw new Error();window.location.assign(data.login_url);}catch(e){document.getElementById('kite-status').textContent='Unable to start Kite login';}});
 document.getElementById('kite-logout').addEventListener('click',async()=>{await fetch('/auth/zerodha/logout',{method:'POST'});await refreshKiteStatus();});
-document.querySelectorAll('[data-stage]').forEach(b=>b.addEventListener('click',()=>acquire('/mobile/'+b.dataset.stage+'/raw',{},'base-status')));document.getElementById('stage2').addEventListener('click',()=>acquire('/mobile/stage2/raw',{symbols:document.getElementById('symbols').value},'stage2-status'));refreshKiteStatus();
-</script></body></html>
+document.getElementById('stage0-raw').addEventListener('click',()=>acquire('/mobile/stage0/raw',{},'base-status','stage0-raw-result'));document.querySelectorAll('[data-stage]:not([data-stage="stage0"])').forEach(b=>b.addEventListener('click',()=>acquire('/mobile/'+b.dataset.stage+'/raw',{},'base-status')));document.getElementById('stage0-analysis').addEventListener('click',runStage0Analysis);document.getElementById('stage2').addEventListener('click',()=>acquire('/mobile/stage2/raw',{symbols:document.getElementById('symbols').value},'stage2-status'));refreshKiteStatus();
+</script>
+""" + INTRADAY_SCANNER_HTML + """
+</body></html>
 """

@@ -1,0 +1,64 @@
+{
+  "schema_version": "nexus_sop_context_v1",
+  "context_id": "stage2_technical_structure",
+  "context_version": "1.0.0",
+  "stage": "STAGE_2",
+  "source_sop": {
+    "sop_id": "nexus_institutional_equity_trading_desk",
+    "version": "6.0",
+    "sha256": "792D7A1766AFBD512732AFF7C470D83DA98F716840747BF0B557ADFA52E8EC05"
+  },
+  "references": [
+    {
+      "section": "3. GENERAL RISK RULES",
+      "pdf_pages": [2]
+    },
+    {
+      "section": "17. STAGE 1 OUTPUT TEMPLATE",
+      "pdf_pages": [14, 15]
+    },
+    {
+      "section": "18. STAGE 2 INPUTS",
+      "pdf_pages": [15]
+    },
+    {
+      "section": "19. DIRECTIONAL TECHNICAL STRUCTURE",
+      "pdf_pages": [15, 16]
+    },
+    {
+      "section": "20. SHORT STRUCTURE",
+      "pdf_pages": [16, 17]
+    },
+    {
+      "section": "21. OPTION CHAIN — CONFIRMATION ONLY",
+      "pdf_pages": [17]
+    },
+    {
+      "section": "22. STAGE 2 OUTPUT",
+      "pdf_pages": [17, 18]
+    },
+    {
+      "section": "23. STAGE 3 QUALIFICATION — handoff only",
+      "pdf_pages": [18]
+    },
+    {
+      "section": "24. LONG QUALIFICATION; 25. SHORT QUALIFICATION; 26. TRADE INVALIDATION CHECKLIST — score threshold only",
+      "pdf_pages": [19, 20]
+    },
+    {
+      "section": "38. AUTOMATION CONTRACT — Stage 2 automation",
+      "pdf_pages": [33]
+    },
+    {
+      "section": "41. NO-TRADE CONDITIONS",
+      "pdf_pages": [36]
+    }
+  ],
+  "instructions": "STAGE 2 — TECHNICAL STRUCTURE\nAnalyse only the Top 5 from Stage 1.\n\n18. STAGE 2 INPUTS\nFor each Top-5 candidate:\nDaily chart\n1-hour chart\n15-minute chart\nCurrent option chain\nSpot\nOpen\nHigh\nLow\nCurrent price\nOption-chain data is confirmation only.\n\n19. DIRECTIONAL TECHNICAL STRUCTURE\nThe same structure framework is used for both directions.\n\nLONG STRUCTURE\nDaily\nEvaluate:\nAbove 20 EMA\nAbove 50 EMA\nHHHL\nNo major resistance nearby\nMinimum:\n2/4\n\n1 Hour\nTrend intact\nHHHL\nVolume supports move\nStructure healthy\n\n15 Minute\nHHHL\nPrice above/holding VWAP\nEMA9 alignment\nHealthy volume\nNo major rejection wick\nHealthy pullback\n\n20. SHORT STRUCTURE\nDaily\nEvaluate:\nBelow 20 EMA\nBelow 50 EMA\nLHLL\nNo major support immediately below\nMinimum:\n2/4\n\n1 Hour\nDowntrend intact\nLHLL\nVolume supports downside\nStructure healthy\n\n15 Minute\nLHLL\nPrice below/holding below VWAP\nEMA9 alignment to downside\nHealthy breakdown volume\nNo major bullish rejection/reversal wick\nFailed recovery / lower-high pullback\n\n21. OPTION CHAIN — CONFIRMATION ONLY\nThe option chain does not determine the trade.\nIt may be used to confirm institutional positioning.\nCheck:\nOI\nOI change\nCall writing\nPut writing\nVolume\nSupport\nResistance\n\nLong confirmation\nLook for evidence that does not materially oppose the long thesis.\n\nShort confirmation\nLook for:\nCall writing above price\nPut unwinding where relevant\nDownside institutional positioning\n\nResistance confirmation\nAbsence of strong support immediately below price\n\nOption-chain evidence can reject a setup when it materially contradicts the stock structure.\nIt cannot independently create a trade.\n\n22. STAGE 2 OUTPUT\nSTAGE 2\nMarket Direction:\nLONG / SHORT\nTop Candidate:\nSTOCK\nStructure Score:\nX / 10\nDaily:\nPASS / FAIL\n1 Hour:\nPASS / FAIL\n15 Minute:\nPASS / FAIL\nInstitutional Confirmation:\nPASS / FAIL\nSummary:\n\nSecond Candidate:\nSTOCK\nStructure Score:\nX / 10\nSummary:\n\nSTATUS:\nPASS\nNo trade yet.\n\n38. AUTOMATION CONTRACT — Stage 2 automation\nInput:\nTop 5 + charts + market data + option-chain confirmation.\nOutput:\nDirectional structure scores\nTop 2\nPASS/FAIL\n\n3. GENERAL RISK RULES\nStructure Score must be ≥8/10.\n\n24. LONG QUALIFICATION; 25. SHORT QUALIFICATION\nStructure ≥8/10.\n\n26. TRADE INVALIDATION CHECKLIST\nStructure Score <8/10.\n\n41. NO-TRADE CONDITIONS\nStage 2 structure <8/10.\nAny mandatory data is unavailable.\n\nStage 3 handoff\nAnalyse only the Top 2 candidates.",
+  "source_gaps": [
+    "SOP v6.0 requests a Stage 2 Structure Score out of 10 but does not define how points are allocated or aggregated across Daily, 1-hour, and 15-minute criteria."
+  ],
+  "implementation_guardrails": [
+    "Until an authoritative SOP addendum defines the Structure Score calculation, do not produce a calculated numeric Stage 2 Structure Score and do not qualify a trade based on an invented score."
+  ]
+}
