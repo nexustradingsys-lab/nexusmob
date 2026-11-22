@@ -6,11 +6,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from app import main
 from app.auth import zerodha
 from app.config import Settings
+from app.routes.mobile import _private_auth_client
 
 
 def settings_for(path: Path, token: str = "") -> Settings:
@@ -293,6 +297,67 @@ def test_auth_routes_reject_public_source_addresses(monkeypatch):
     monkeypatch.setattr(main, "settings", settings_for(Path("session.json")))
     with TestClient(main.app, client=("8.8.8.8", 50000)) as client:
         assert client.get("/auth/zerodha/status").status_code == 403
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "192.168.1.25", "169.254.10.20"])
+def test_auth_routes_allow_existing_local_private_and_link_local_clients(monkeypatch, host):
+    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
+    monkeypatch.setattr(main, "settings", settings_for(Path("session.json")))
+    with TestClient(main.app, client=(host, 50000)) as client:
+        assert client.get("/auth/zerodha/status").status_code == 200
+
+
+def test_auth_routes_allow_exact_configured_tailscale_proxy(monkeypatch):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66")
+    monkeypatch.setattr(main, "settings", settings_for(Path("session.json")))
+    with TestClient(main.app, client=("100.77.238.66", 50000)) as client:
+        assert client.get("/auth/zerodha/status").status_code == 200
+
+
+@pytest.mark.parametrize("host", ["100.77.238.67", "8.8.8.8"])
+def test_auth_routes_reject_unlisted_cgnat_and_public_clients(monkeypatch, host):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66")
+    monkeypatch.setattr(main, "settings", settings_for(Path("session.json")))
+    with TestClient(main.app, client=(host, 50000)) as client:
+        assert client.get("/auth/zerodha/status").status_code == 403
+
+
+def test_auth_routes_reject_malformed_proxy_configuration(monkeypatch):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66,not-an-ip")
+    monkeypatch.setattr(main, "settings", settings_for(Path("session.json")))
+    with TestClient(main.app, client=("127.0.0.1", 50000)) as client:
+        assert client.get("/auth/zerodha/status").status_code == 503
+
+
+def test_auth_guard_rejects_missing_client_address(monkeypatch):
+    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/auth/zerodha/status",
+            "headers": [],
+            "client": None,
+            "server": None,
+            "scheme": "http",
+            "query_string": b"",
+        }
+    )
+    with pytest.raises(HTTPException) as error:
+        _private_auth_client(request)
+    assert error.value.status_code == 403
+
+
+def test_forwarded_headers_cannot_bypass_auth_guard(monkeypatch):
+    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
+    monkeypatch.setattr(main, "settings", settings_for(Path("session.json")))
+    headers = {
+        "X-Forwarded-For": "127.0.0.1",
+        "X-Real-IP": "127.0.0.1",
+        "Forwarded": "for=127.0.0.1",
+    }
+    with TestClient(main.app, client=("8.8.8.8", 50000)) as client:
+        assert client.get("/auth/zerodha/status", headers=headers).status_code == 403
 
 
 def test_app_restart_reloads_persisted_token_and_initializes_kite(monkeypatch, tmp_path):
