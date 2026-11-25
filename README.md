@@ -78,6 +78,8 @@ Kite access tokens are short-lived and are not refreshed automatically by Kite. 
 ## Docker Build and Compose
 
 The image packages the canonical scanner from the Compose `kite_scanner` additional build context. By default this is the sibling `../kite-scanner/kite_scanner` directory; set `KITE_SCANNER_BUILD_CONTEXT` at build time when the canonical package is staged elsewhere. Only that package directory, including `stocks.json`, is sent as the additional context. The scanner source must be supplied by the release build; it is not copied from a Windows absolute path.
+For local development outside Docker, the adapter resolves the sibling `../kite-scanner` checkout. If the checkout is elsewhere, set `KITE_SCANNER_SOURCE_PATH` to the directory containing its `kite_scanner` package.
+
 
 Create the protected secret files and `.env` beside `compose.yaml`:
 

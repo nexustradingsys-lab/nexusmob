@@ -20,8 +20,9 @@ from fastapi.encoders import jsonable_encoder
 from app.auth.zerodha import KiteAuthSession, KiteAuthenticationError
 from app.intraday_scanner.adapter import (
     ScannerAuthenticationError,
-    _load_scanner_package,
+    load_scanner_symbols,
     run_authenticated_intraday_scan,
+    scanner_market_status,
 )
 from app.intraday_scanner.settings import ScannerPaths
 
@@ -237,11 +238,7 @@ class ScannerService:
             return
 
     def _market_status(self, now: datetime) -> dict[str, Any]:
-        import importlib
-
-        _load_scanner_package()
-        scanner = importlib.import_module("kite_scanner.intraday_scanner")
-        return scanner.market_status(now)
+        return scanner_market_status(now)
 
     def start(
         self,
@@ -258,11 +255,7 @@ class ScannerService:
                 "The Nexus Kite session is missing or expired; authenticate through Nexus Mobile."
             ) from None
 
-        import importlib
-
-        _load_scanner_package()
-        scanner = importlib.import_module("kite_scanner.intraday_scanner")
-        symbols = scanner.load_symbols()
+        symbols = load_scanner_symbols()
         run_id = uuid4().hex
         lock = _file_lock(self.lock_path)
         try:

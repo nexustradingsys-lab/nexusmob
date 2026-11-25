@@ -1,5 +1,9 @@
-from pathlib import Path
 from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,7 +15,12 @@ from app.config import Settings
 from app.intraday_scanner.adapter import (
     ScannerAuthenticationError,
     _cached_nse_equities,
+    _load_scanner_implementation,
     run_authenticated_intraday_scan,
+)
+from app.intraday_scanner.service import (
+    ScannerMarketClosedError,
+    ScannerService,
 )
 from app.intraday_scanner.settings import ScannerPaths
 
@@ -40,6 +49,61 @@ def _instrument(symbol, *, exchange="NSE", segment="NSE", instrument_type="EQ"):
         "instrument_type": instrument_type,
         "instrument_token": 123,
     }
+
+
+def test_canonical_scanner_package_loads_in_clean_python_process():
+    project_root = Path(__file__).resolve().parents[1]
+    scanner_root = Path(
+        os.getenv("KITE_SCANNER_SOURCE_PATH")
+        or project_root.parent / "kite-scanner"
+    ).resolve()
+    script = """
+import json
+from pathlib import Path
+from app.intraday_scanner.adapter import _load_scanner_package
+
+_load_scanner_package()
+import kite_scanner.config as config
+import kite_scanner.intraday_scanner as scanner
+
+assert callable(scanner.load_symbols)
+assert callable(scanner.run_intraday_scan)
+assert config.STOCK_FILE.is_file()
+assert config.STOCK_FILE.resolve() == (
+    Path(scanner.__file__).resolve().parent / "stocks.json"
+)
+symbols = scanner.load_symbols()
+assert symbols
+print(json.dumps({
+    "module": str(Path(scanner.__file__).resolve()),
+    "stock_file": str(config.STOCK_FILE.resolve()),
+    "symbol_count": len(symbols),
+}))
+"""
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(project_root)
+    environment["KITE_SCANNER_SOURCE_PATH"] = str(scanner_root)
+    environment.pop("KITE_SCANNER_STOCK_FILE", None)
+    environment.pop("KITE_SCANNER_LOAD_DOTENV", None)
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=project_root,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    output = json.loads(result.stdout)
+
+    assert Path(output["module"]).resolve() == (
+        scanner_root / "kite_scanner" / "intraday_scanner.py"
+    ).resolve()
+    assert Path(output["stock_file"]).resolve() == (
+        scanner_root / "kite_scanner" / "stocks.json"
+    ).resolve()
+    assert output["symbol_count"] > 0
 
 
 def test_cached_instrument_selection_requires_exact_nse_equity():
@@ -91,7 +155,7 @@ def test_scan_reuses_nexus_session_and_cached_master_without_reloading_instrumen
         ]
     })()
     paths = ScannerPaths.from_env(tmp_path / "analysis")
-    package = intraday_scanner.adapter._load_scanner_package()
+    implementation = _load_scanner_implementation()
 
     def fake_scan(kite, **kwargs):
         seen["kite"] = kite
@@ -102,7 +166,12 @@ def test_scan_reuses_nexus_session_and_cached_master_without_reloading_instrumen
             "credentials": None,
         }
 
-    monkeypatch.setattr(package, "run_intraday_scan", fake_scan)
+    monkeypatch.setattr(
+        implementation,
+        "load_symbols",
+        lambda: pytest.fail("The provided symbol list must not be reloaded."),
+    )
+    monkeypatch.setattr(implementation, "run_intraday_scan", fake_scan)
 
     result = run_authenticated_intraday_scan(
         auth,
@@ -128,6 +197,40 @@ def test_scan_reuses_nexus_session_and_cached_master_without_reloading_instrumen
     assert "bootstrap-token" not in sanitized
     assert "persisted-mobile-token" not in repr(result)
     assert "nexus-api-secret" not in repr(result)
+
+
+def test_service_loads_symbols_once_through_the_adapter(tmp_path, monkeypatch):
+    calls = []
+
+    def load_symbols():
+        calls.append(True)
+        return ["AAA"]
+
+    monkeypatch.setattr(
+        "app.intraday_scanner.service.load_scanner_symbols",
+        load_symbols,
+    )
+    monkeypatch.setattr(
+        "app.intraday_scanner.service.scanner_market_status",
+        lambda now: {"open": False, "reason": "test"},
+    )
+
+    class FakeAuth:
+        def create_kite_client(self, *, verify_profile):
+            assert verify_profile is True
+            return object()
+
+    service = ScannerService(
+        ScannerPaths.from_env(tmp_path / "analysis", {}),
+        scan_runner=lambda *args, **kwargs: pytest.fail(
+            "A closed market must not start a scan."
+        ),
+    )
+
+    with pytest.raises(ScannerMarketClosedError):
+        service.start(FakeAuth(), object())
+
+    assert calls == [True]
 
 
 def test_public_package_interface_runs_intraday_scanner_with_cached_inputs(tmp_path):
