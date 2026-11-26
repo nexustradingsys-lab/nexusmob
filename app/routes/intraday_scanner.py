@@ -1,10 +1,8 @@
-import json
-import os
-from ipaddress import ip_address
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from app.auth.private_client import private_auth_client
 from app.auth.zerodha import KiteAuthenticationError
 from app.intraday_scanner.adapter import ScannerAuthenticationError
 from app.intraday_scanner.schemas import ScannerHistory, ScannerRunStart, ScannerStatus
@@ -16,82 +14,10 @@ from app.intraday_scanner.service import (
 )
 
 
-SCANNER_RUN_CAPABILITY = "nexus-mobile.com/scanner-run"
-
-
 router = APIRouter(
     prefix="/api/intraday-scanner",
     tags=["intraday scanner"],
 )
-
-
-def _configured_ip_allowlist(environment_name: str) -> set[str]:
-    values = [
-        value.strip()
-        for value in os.getenv(environment_name, "").split(",")
-        if value.strip()
-    ]
-    try:
-        return {str(ip_address(value)) for value in values}
-    except ValueError:
-        raise HTTPException(
-            status_code=503,
-            detail="Scanner authorization is misconfigured.",
-        ) from None
-
-
-def _tailscale_scanner_operator(request: Request) -> None:
-    host = request.client.host if request.client else ""
-    try:
-        source_address = str(ip_address(host))
-    except ValueError:
-        raise HTTPException(
-            status_code=403,
-            detail="Scanner access is not authorized.",
-        ) from None
-
-    trusted_proxies = _configured_ip_allowlist("TAILSCALE_SERVE_PROXY_IPS")
-    if not trusted_proxies or source_address not in trusted_proxies:
-        raise HTTPException(
-            status_code=403,
-            detail="Scanner access is not authorized.",
-        )
-
-    logins = request.headers.getlist("tailscale-user-login")
-    capabilities = request.headers.getlist("tailscale-app-capabilities")
-    allowed_operators = {
-        value.strip().casefold()
-        for value in os.getenv("SCANNER_OPERATOR_ALLOWLIST", "").split(",")
-        if value.strip()
-    }
-    if len(logins) != 1 or len(capabilities) != 1 or not allowed_operators:
-        raise HTTPException(
-            status_code=403,
-            detail="Scanner access is not authorized.",
-        )
-
-    login = logins[0].strip().casefold()
-    if not login or login not in allowed_operators:
-        raise HTTPException(
-            status_code=403,
-            detail="Scanner access is not authorized.",
-        )
-
-    try:
-        capability_payload = json.loads(capabilities[0])
-    except (TypeError, json.JSONDecodeError):
-        raise HTTPException(
-            status_code=403,
-            detail="Scanner access is not authorized.",
-        ) from None
-    if (
-        not isinstance(capability_payload, dict)
-        or not capability_payload.get(SCANNER_RUN_CAPABILITY)
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Scanner access is not authorized.",
-        )
 
 
 def _service(request: Request) -> ScannerService:
@@ -104,7 +30,7 @@ def _service(request: Request) -> ScannerService:
 @router.post(
     "/run",
     response_model=ScannerRunStart,
-    dependencies=[Depends(_tailscale_scanner_operator)],
+    dependencies=[Depends(private_auth_client)],
 )
 def start_scan(request: Request) -> dict[str, Any]:
     auth_session = getattr(request.app.state, "kite_auth", None)
@@ -132,7 +58,7 @@ def start_scan(request: Request) -> dict[str, Any]:
 @router.get(
     "/status",
     response_model=ScannerStatus,
-    dependencies=[Depends(_tailscale_scanner_operator)],
+    dependencies=[Depends(private_auth_client)],
 )
 def scanner_status(request: Request) -> dict[str, Any]:
     try:
@@ -141,7 +67,7 @@ def scanner_status(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Scanner status is unavailable.") from None
 
 
-@router.get("/latest", dependencies=[Depends(_tailscale_scanner_operator)])
+@router.get("/latest", dependencies=[Depends(private_auth_client)])
 def latest_scan(request: Request) -> dict[str, Any]:
     try:
         return _service(request).latest()
@@ -154,7 +80,7 @@ def latest_scan(request: Request) -> dict[str, Any]:
 @router.get(
     "/history",
     response_model=ScannerHistory,
-    dependencies=[Depends(_tailscale_scanner_operator)],
+    dependencies=[Depends(private_auth_client)],
 )
 def scanner_history(
     request: Request,
@@ -167,7 +93,7 @@ def scanner_history(
         raise HTTPException(status_code=503, detail="Scanner history is unavailable.") from None
 
 
-@router.get("/history/{run_id}", dependencies=[Depends(_tailscale_scanner_operator)])
+@router.get("/history/{run_id}", dependencies=[Depends(private_auth_client)])
 def scanner_run_history(run_id: str, request: Request) -> dict[str, Any]:
     try:
         return _service(request).get_run(run_id)

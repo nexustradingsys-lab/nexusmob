@@ -1,3 +1,4 @@
+import os
 from ipaddress import ip_address
 from typing import Optional
 
@@ -46,15 +47,37 @@ def _raise_http_error(error: RunManagerError) -> None:
 
 
 def _private_automation_client(request: Request) -> None:
-    host = request.client.host if request.client else ""
+    configured_proxy_values = [
+        value.strip()
+        for value in os.getenv("TAILSCALE_SERVE_PROXY_IPS", "").split(",")
+        if value.strip()
+    ]
     try:
-        address = ip_address(host)
+        trusted_proxy_addresses = {
+            ip_address(value) for value in configured_proxy_values
+        }
     except ValueError:
+        raise HTTPException(
+            status_code=503,
+            detail="Automation proxy configuration is invalid.",
+        ) from None
+
+    host = request.client.host if request.client else None
+    try:
+        address = ip_address(host) if host else None
+    except (TypeError, ValueError):
+        address = None
+    if address is None:
         raise HTTPException(
             status_code=403,
             detail="Automation execution is available only to local/private clients.",
         ) from None
-    if not (address.is_loopback or address.is_private or address.is_link_local):
+    if not (
+        address.is_loopback
+        or address.is_private
+        or address.is_link_local
+        or address in trusted_proxy_addresses
+    ):
         raise HTTPException(
             status_code=403,
             detail="Automation execution is available only to local/private clients.",

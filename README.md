@@ -21,7 +21,7 @@ FastAPI service for Mobile raw evidence acquisition and the in-process Stage 0 r
 
 `POST /automation/runs` creates a persistent run record. `POST /automation/runs/{run_id}/stage0/analyze` performs Kite/NSE acquisition, preflight, and Stage 0 reasoning in this Nexus Mobile process. There is no Nexus Orchestrator integration in this checkout. The Stage 0 reasoning call requires the `openai_api_key` secret; without it, reasoning fails safely. `POST /mobile/stage0/raw` is a separate raw acquisition route. Stage 1 and Stage 2 currently expose raw acquisition only. Zerodha authentication routes are registered separately; no order-execution routes exist. The API is intended to be reachable only through a private network such as Tailscale.
 
-The intraday scanner endpoints use the existing Nexus Kite session and cached NSE instrument master. Scanner APIs require a Tailscale Serve proxy source address, an allowlisted `Tailscale-User-Login`, and the `nexus-mobile.com/scanner-run` Tailscale app capability. Both allowlists default to empty, so scanner access is disabled until explicitly configured. The Tailscale administrator must grant the app capability only to approved operators and configure Serve to forward it (Tailscale v1.92+); also verify direct access to the backend is blocked and distinguishable from Serve traffic before setting the trusted-proxy allowlist. Do not rely on identity headers alone. Run records and per-run candle archives are stored beneath `ANALYSIS_RUNS_PATH/kite-scanner/`; archive writes complete before a run is marked completed.
+The intraday scanner endpoints use the existing Nexus Kite session and cached NSE instrument master. Scanner routes reuse the shared `private_auth_client` dependency used by the existing mobile routes. It permits loopback, private and link-local client addresses, plus explicitly configured addresses in `TAILSCALE_SERVE_PROXY_IPS`. Invalid proxy configuration fails closed with HTTP 503; untrusted public client addresses receive HTTP 403. This is network-source access control, not individual Tailscale-user authentication: scanner routes do not validate `Tailscale-User-Login` or Tailscale app-capability headers. Run records and per-run candle archives are stored beneath `ANALYSIS_RUNS_PATH/kite-scanner/`; archive writes complete before a run is marked completed.
 
 Each scanner service UUID has its own `intraday/runs/<uuid>/` directory and persistent state JSON, so same-date runs remain separate. Completed results include a summary, signal pairs, stock summary, and failure CSV. A scan that returns incomplete universe data is persisted as `FAILED` with its available result rows and must be displayed as partial, not as a successful scan. A process-interrupted run is marked `FAILED` with a distinct interruption reason; an archive may be absent if interruption preceded archive finalization. Signal records contain exact setup and confirmation HA OHLC fields. A future dashboard can filter date and UUID from these records using a read-only mount of the shared analysis volume.
 
@@ -56,7 +56,6 @@ Supported variables:
 - `REQUEST_TIMEOUT_SECONDS` (default `10`)
 - `NSE_RETRIES` (default `2`)
 - `TAILSCALE_SERVE_PROXY_IPS` (comma-separated exact source IPs observed and verified for Tailscale Serve; empty disables scanner access)
-- `SCANNER_OPERATOR_ALLOWLIST` (comma-separated Tailscale login names permitted to access scanner APIs; empty disables scanner access)
 - `OPENAI_MODEL` (default `gpt-4.1-mini`)
 - `OPENAI_TIMEOUT_SECONDS` (default `60`)
 
@@ -78,8 +77,8 @@ Kite access tokens are short-lived and are not refreshed automatically by Kite. 
 ## Docker Build and Compose
 
 The image packages the canonical scanner from the Compose `kite_scanner` additional build context. By default this is the sibling `../kite-scanner/kite_scanner` directory; set `KITE_SCANNER_BUILD_CONTEXT` at build time when the canonical package is staged elsewhere. Only that package directory, including `stocks.json`, is sent as the additional context. The scanner source must be supplied by the release build; it is not copied from a Windows absolute path.
-For local development outside Docker, the adapter resolves the sibling `../kite-scanner` checkout. If the checkout is elsewhere, set `KITE_SCANNER_SOURCE_PATH` to the directory containing its `kite_scanner` package.
 
+For local development outside Docker, the adapter resolves the sibling `../kite-scanner` checkout. If the checkout is elsewhere, set `KITE_SCANNER_SOURCE_PATH` to the directory containing its `kite_scanner` package.
 
 Create the protected secret files and `.env` beside `compose.yaml`:
 
@@ -306,16 +305,15 @@ sudo tailscale serve --bg http://127.0.0.1:8000
 
 Use the HTTPS Tailscale hostname shown by `tailscale serve status` from the phone, ending in `/mobile`. Tailscale Serve is private to the tailnet unless explicitly configured otherwise; do not enable Funnel or any public ingress.
 
-The production candidate Compose is different from the generic local binding above: it preserves the existing `100.77.238.66:8000:8000` host binding. This is a tailnet-interface listener, not a localhost-only listener. Before enabling scanner authorization, the Tailscale administrator must verify:
+The production candidate Compose is different from the generic local binding above: it preserves the existing `100.77.238.66:8000:8000` host binding. This is a tailnet-interface listener, not a localhost-only listener. Before relying on the shared private-client authorization for scanner access:
 
-- The tailnet ACL/grants allow the existing HTTPS Serve hostname only to intended users/devices, and separately restrict direct TCP access to host port 8000.
-- The ACL policy is inspected in the actual tailnet and does not permit unintended users/devices to access either route.
-- The installed Tailscale version supports app capabilities (v1.92+), Serve is configured to forward `nexus-mobile.com/scanner-run`, and only approved operators receive that capability.
-- Serve-generated `Tailscale-User-Login` and `Tailscale-App-Capabilities` headers arrive on the backend path; client-supplied values are stripped by Serve.
-- The observed `request.client.host` for genuine Serve traffic is verified from the running deployment. Direct tailnet requests to port 8000 are blocked or demonstrably have a different source address before any `TAILSCALE_SERVE_PROXY_IPS` value is configured.
-- The scanner’s `SCANNER_OPERATOR_ALLOWLIST` contains only explicitly approved Tailscale login names. Leave both scanner allowlists empty unless every preceding check is verified.
+- Configure `TAILSCALE_SERVE_PROXY_IPS` with the observed Tailscale Serve proxy source IP (`100.77.238.66` in the current OCI deployment).
+- Keep the OCI host firewall and tailnet ACL restrictive. Permit intended clients to reach the HTTPS Tailscale Serve hostname, and restrict direct access to backend TCP port 8000 so unauthorized tailnet devices cannot bypass Serve.
+- Verify the backend observes the expected `request.client.host` for genuine Serve traffic. Do not assume the proxy address; confirm it from the running deployment.
+- Do not enable Funnel or public ingress. The shared dependency does not authenticate individual Tailscale users and accepts private source addresses, so network-level restrictions on direct backend access are essential.
+- The scanner's Kite session validation remains in place for `POST /api/intraday-scanner/run`; this change does not execute a scan during deployment.
 
-The application cannot distinguish a spoofed identity header from an authentic Serve header if a direct caller can reach the application from an address placed in the trusted-proxy allowlist. Therefore, the ACL, backend path, and source-address separation are deployment prerequisites; the application checks alone do not prove this boundary.
+The scanner no longer requires `SCANNER_OPERATOR_ALLOWLIST`, `Tailscale-User-Login`, or the `nexus-mobile.com/scanner-run` app capability. These are not part of Option A authorization.
 
 ### Production deployment sequence (approval required; do not skip steps)
 

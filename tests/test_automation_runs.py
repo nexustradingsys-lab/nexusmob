@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from app.automation import run_manager as run_manager_module
 from app.automation.run_manager import (
@@ -23,6 +25,10 @@ from app.automation.run_manager import (
 from app.automation.schemas import RunStatus, StageStatus
 from app.config import settings
 from app.main import app
+from app.routes.automation import (
+    _private_automation_client,
+    router as automation_router,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -446,3 +452,106 @@ def test_automation_api_create_list_get_artifacts_and_health(monkeypatch, tmp_pa
         assert client.get("/automation/runs/NX-20261116-099").status_code == 404
         assert client.get("/automation/runs/not-a-run").status_code == 422
         assert client.get("/automation/runs?limit=101").status_code == 422
+
+
+def _automation_request(client_host=None, headers=None):
+    encoded_headers = [
+        (name.lower().encode("latin-1"), value.encode("latin-1"))
+        for name, value in (headers or {}).items()
+    ]
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/automation/runs/test/stage0/analyze",
+            "headers": encoded_headers,
+            "client": (client_host, 50000) if client_host else None,
+            "server": ("testserver", 80),
+            "scheme": "http",
+            "query_string": b"",
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", "192.168.1.25", "169.254.10.20"],
+)
+def test_automation_authorization_allows_local_private_and_link_local(
+    monkeypatch, host
+):
+    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
+    _private_automation_client(_automation_request(host))
+
+
+def test_automation_authorization_allows_exact_tailscale_proxy(monkeypatch):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66")
+    _private_automation_client(_automation_request("100.77.238.66"))
+
+
+@pytest.mark.parametrize("host", ["100.77.238.67", "8.8.8.8"])
+def test_automation_authorization_rejects_unlisted_cgnat_and_public_ips(
+    monkeypatch, host
+):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66")
+    with pytest.raises(HTTPException) as error:
+        _private_automation_client(_automation_request(host))
+    assert error.value.status_code == 403
+
+
+def test_automation_authorization_rejects_malformed_proxy_configuration(
+    monkeypatch,
+):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66,not-an-ip")
+    with pytest.raises(HTTPException) as error:
+        _private_automation_client(_automation_request("127.0.0.1"))
+    assert error.value.status_code == 503
+
+
+@pytest.mark.parametrize("host", [None, "not-an-ip"])
+def test_automation_authorization_rejects_missing_or_invalid_client_address(
+    monkeypatch, host
+):
+    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
+    with pytest.raises(HTTPException) as error:
+        _private_automation_client(_automation_request(host))
+    assert error.value.status_code == 403
+
+
+def test_automation_authorization_ignores_forwarded_headers(monkeypatch):
+    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
+    request = _automation_request(
+        "8.8.8.8",
+        headers={
+            "X-Forwarded-For": "127.0.0.1",
+            "X-Real-IP": "127.0.0.1",
+            "Forwarded": "for=127.0.0.1",
+        },
+    )
+    with pytest.raises(HTTPException) as error:
+        _private_automation_client(request)
+    assert error.value.status_code == 403
+
+
+def test_stage0_analysis_route_enforces_actual_client_authorization(monkeypatch):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "100.77.238.66")
+    route_app = FastAPI()
+    route_app.include_router(automation_router)
+
+    with TestClient(route_app, client=("100.77.238.66", 50000)) as trusted_client:
+        trusted_response = trusted_client.post(
+            "/automation/runs/NX-20261116-999/stage0/analyze"
+        )
+    assert trusted_response.status_code == 503
+    assert trusted_response.json()["detail"] == "Automation subsystem is unavailable."
+
+    with TestClient(route_app, client=("100.77.238.67", 50000)) as unlisted_client:
+        unlisted_response = unlisted_client.post(
+            "/automation/runs/NX-20261116-999/stage0/analyze",
+            headers={
+                "X-Forwarded-For": "127.0.0.1",
+                "X-Real-IP": "127.0.0.1",
+                "Forwarded": "for=127.0.0.1",
+            },
+        )
+    assert unlisted_response.status_code == 403

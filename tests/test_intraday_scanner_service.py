@@ -367,50 +367,38 @@ def _api_app(service, auth):
     return app
 
 
-def _operator_headers(login="operator@example.com"):
-    return {
-        "Tailscale-User-Login": login,
-        "Tailscale-App-Capabilities": json.dumps({
-            "nexus-mobile.com/scanner-run": [{"role": "operator"}],
-        }),
-    }
-
-
-def _configure_scanner_operator(
+def _configure_private_client(
     monkeypatch,
     *,
-    operators="operator@example.com",
     proxies="127.0.0.1",
 ):
-    monkeypatch.setenv("SCANNER_OPERATOR_ALLOWLIST", operators)
     monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", proxies)
 
 
 def test_api_endpoints_start_status_latest_history_and_detail(tmp_path, monkeypatch):
-    _configure_scanner_operator(monkeypatch)
+    _configure_private_client(monkeypatch)
     service = _service(tmp_path, FakeScannerRunner(candidates=[_candidate()]))
     with TestClient(_api_app(service, FakeAuth()), client=("127.0.0.1", 50000)) as client:
-        headers = _operator_headers()
-        response = client.post("/api/intraday-scanner/run", headers=headers)
+        response = client.post("/api/intraday-scanner/run")
         assert response.status_code == 200
         run_id = response.json()["run_id"]
         _wait_for(service, run_id, "COMPLETED")
 
-        assert client.get("/api/intraday-scanner/status", headers=headers).json()["current_run"]["status"] == "COMPLETED"
-        latest = client.get("/api/intraday-scanner/latest", headers=headers)
+        assert client.get("/api/intraday-scanner/status").json()["current_run"]["status"] == "COMPLETED"
+        latest = client.get("/api/intraday-scanner/latest")
         assert latest.status_code == 200
         assert latest.json()["candle_pairs"][0]["setup_ha_high"] == SETUP_CONFIRMATION["setup_ha_high"]
-        assert client.get("/api/intraday-scanner/history?limit=1", headers=headers).json()["total"] == 1
-        assert client.get(f"/api/intraday-scanner/history/{run_id}", headers=headers).json()["run_id"] == run_id
+        assert client.get("/api/intraday-scanner/history?limit=1").json()["total"] == 1
+        assert client.get(f"/api/intraday-scanner/history/{run_id}").json()["run_id"] == run_id
 
 
 def test_api_auth_expiry_market_closed_and_remote_access_are_safe(tmp_path, monkeypatch):
-    _configure_scanner_operator(monkeypatch)
-    headers = _operator_headers()
+    _configure_private_client(monkeypatch)
     service = _service(tmp_path, FakeScannerRunner())
     expired_app = _api_app(service, FakeAuth(expired=True))
+
     with TestClient(expired_app, client=("127.0.0.1", 50000)) as client:
-        response = client.post("/api/intraday-scanner/run", headers=headers)
+        response = client.post("/api/intraday-scanner/run")
     assert response.status_code == 401
     assert "secret-token" not in response.text
 
@@ -420,86 +408,61 @@ def test_api_auth_expiry_market_closed_and_remote_access_are_safe(tmp_path, monk
         clock=datetime(2026, 11, 21, 11, 0, tzinfo=IST),
     )
     with TestClient(_api_app(closed_service, FakeAuth()), client=("127.0.0.1", 50000)) as client:
-        response = client.post("/api/intraday-scanner/run", headers=headers)
+        response = client.post("/api/intraday-scanner/run")
     assert response.status_code == 409
     assert closed_service.history(limit=1, offset=0)["total"] == 0
 
-    with TestClient(_api_app(service, FakeAuth()), client=("100.101.2.3", 50000)) as client:
-        response = client.post("/api/intraday-scanner/run", headers=headers)
+    with TestClient(_api_app(service, FakeAuth()), client=("8.8.8.8", 50000)) as client:
+        response = client.post("/api/intraday-scanner/run")
     assert response.status_code == 403
 
 
-def test_scanner_authorization_fails_closed_for_untrusted_requests(tmp_path, monkeypatch):
-    _configure_scanner_operator(monkeypatch)
+def test_scanner_authorization_rejects_public_clients_on_all_endpoints(tmp_path, monkeypatch):
+    _configure_private_client(monkeypatch)
     runner = FakeScannerRunner()
     service = _service(tmp_path, runner)
-    app = _api_app(service, FakeAuth())
 
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
-        unauthorized = client.post(
-            "/api/intraday-scanner/run",
-            headers=_operator_headers("other@example.com"),
-        )
-        missing_identity = client.post(
-            "/api/intraday-scanner/run",
-            headers={
-                "Tailscale-App-Capabilities": json.dumps({
-                    "nexus-mobile.com/scanner-run": [{"role": "operator"}],
-                }),
-            },
-        )
-        missing_capability = client.post(
-            "/api/intraday-scanner/run",
-            headers={"Tailscale-User-Login": "operator@example.com"},
-        )
-    assert unauthorized.status_code == 403
-    assert missing_identity.status_code == 403
-    assert missing_capability.status_code == 403
+    with TestClient(_api_app(service, FakeAuth()), client=("8.8.8.8", 50000)) as client:
+        responses = [
+            client.post("/api/intraday-scanner/run"),
+            client.get("/api/intraday-scanner/status"),
+            client.get("/api/intraday-scanner/latest"),
+            client.get("/api/intraday-scanner/history"),
+            client.get("/api/intraday-scanner/history/test-run-id"),
+        ]
+
+    assert [response.status_code for response in responses] == [403] * 5
     assert runner.calls == 0
-
-    with TestClient(app, client=("100.101.2.3", 50000)) as client:
-        forged_identity = client.post(
-            "/api/intraday-scanner/run",
-            headers=_operator_headers(),
-        )
-        direct_bypass = client.post("/api/intraday-scanner/run")
-    assert forged_identity.status_code == 403
-    assert direct_bypass.status_code == 403
-    assert runner.calls == 0
-
-
-def test_scanner_authorized_operator_can_start_run(tmp_path, monkeypatch):
-    _configure_scanner_operator(monkeypatch)
-    runner = FakeScannerRunner()
-    service = _service(tmp_path, runner)
-    with TestClient(_api_app(service, FakeAuth()), client=("127.0.0.1", 50000)) as client:
-        response = client.post("/api/intraday-scanner/run", headers=_operator_headers())
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "RUNNING"
-    _wait_for(service, response.json()["run_id"], "COMPLETED")
-    assert runner.calls == 1
-
-
-def test_scanner_authorization_is_disabled_without_trusted_proxy_configuration(tmp_path, monkeypatch):
-    monkeypatch.delenv("TAILSCALE_SERVE_PROXY_IPS", raising=False)
-    monkeypatch.setenv("SCANNER_OPERATOR_ALLOWLIST", "operator@example.com")
-    service = _service(tmp_path, FakeScannerRunner())
-    with TestClient(_api_app(service, FakeAuth()), client=("127.0.0.1", 50000)) as client:
-        response = client.post("/api/intraday-scanner/run", headers=_operator_headers())
-
-    assert response.status_code == 403
     assert service.history(limit=10, offset=0)["total"] == 0
 
 
-def test_api_responses_never_include_credentials_or_exception_details(tmp_path, monkeypatch):
-    _configure_scanner_operator(monkeypatch)
+def test_trusted_tailscale_proxy_can_access_scanner_without_identity_headers(tmp_path, monkeypatch):
+    _configure_private_client(monkeypatch, proxies="100.77.238.66")
     service = _service(tmp_path, FakeScannerRunner())
+
+    with TestClient(_api_app(service, FakeAuth()), client=("100.77.238.66", 50000)) as client:
+        response = client.get("/api/intraday-scanner/status")
+
+    assert response.status_code == 200
+
+
+def test_scanner_authorization_fails_closed_for_invalid_proxy_configuration(tmp_path, monkeypatch):
+    monkeypatch.setenv("TAILSCALE_SERVE_PROXY_IPS", "not-an-ip")
+    service = _service(tmp_path, FakeScannerRunner())
+
+    with TestClient(_api_app(service, FakeAuth()), client=("127.0.0.1", 50000)) as client:
+        response = client.get("/api/intraday-scanner/status")
+
+    assert response.status_code == 503
+
+
+def test_api_responses_never_include_credentials_or_exception_details(tmp_path, monkeypatch):
+    _configure_private_client(monkeypatch)
+    service = _service(tmp_path, FakeScannerRunner())
+
     with TestClient(_api_app(service, FakeAuth(expired=True)), client=("127.0.0.1", 50000)) as client:
-        response = client.post(
-            "/api/intraday-scanner/run",
-            headers=_operator_headers(),
-        )
+        response = client.post("/api/intraday-scanner/run")
+
     payload = response.json()
     assert "secret-token" not in json.dumps(payload)
     assert "Traceback" not in response.text
