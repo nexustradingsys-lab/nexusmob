@@ -192,6 +192,7 @@ def test_candidate_sort_header_clicks_and_inspection_do_not_start_a_scan():
     program = r"""
 const nodes = new Map();
 const fetchCalls = [];
+const windowListeners = {};
 class Element {
   constructor(id) { this.id=id; this.listeners={}; this.hidden=false; this.dataset={}; this.textContent=''; this.disabled=false; this.attributes={}; this._innerHTML=''; }
   set innerHTML(value) {
@@ -219,7 +220,7 @@ function button(dataset) {
   return {dataset, listeners:{}, addEventListener(name, callback){this.listeners[name]=callback;}, click(){this.listeners.click();}};
 }
 global.document={getElementById(id){if(!nodes.has(id)) nodes.set(id,new Element(id)); return nodes.get(id);}};
-global.window={setInterval(){return 1;},clearInterval(){}};
+global.window={setInterval(){return 1;},clearInterval(){},addEventListener(name,callback){windowListeners[name]=callback;},dispatchEvent(event){if(windowListeners[event.type]) windowListeners[event.type](event);}};
 const candidates=[
   {symbol:'ZULU',company_name:'Zulu Ltd',setup_candle_time:'2026-11-26T09:45:00+05:30',confirmation_candle_time:'2026-11-26T10:00:00+05:30',latest_signal_time:'2026-11-26T10:00:00+05:30',confirmation_minus_setup_high_pct:2,confirmation_minus_setup_high_points:12},
   {symbol:'ALPHA',company_name:'Alpha Ltd',setup_candle_time:'2026-11-26T09:15:00+05:30',confirmation_candle_time:'2026-11-26T09:30:00+05:30',latest_signal_time:'2026-11-26T09:30:00+05:30',confirmation_minus_setup_high_pct:10,confirmation_minus_setup_high_points:100},
@@ -235,6 +236,7 @@ global.fetch=async path=>{
 };
 __SCANNER_SCRIPT__
 (async()=>{
+  windowListeners['nexus:scanner-open']();
   await new Promise(resolve=>setTimeout(resolve,0));
   const table=nodes.get('scanner-candidates');
   const symbols=()=>[...table.innerHTML.matchAll(/data-candidate-symbol="([^"]+)"/g)].map(match=>match[1]);

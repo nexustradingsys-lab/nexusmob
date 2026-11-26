@@ -1,0 +1,155 @@
+import json
+import shutil
+import subprocess
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.routes.jarvis_ui import JARVIS_HOME_SCRIPT
+from app.routes.mobile import router
+
+
+def test_mobile_page_has_authenticated_home_and_preserves_existing_workflows():
+    app = FastAPI()
+    app.include_router(router)
+
+    with TestClient(app) as client:
+        response = client.get("/mobile")
+
+    assert response.status_code == 200
+    html = response.text
+    for required in (
+        "TRADING INTELLIGENCE",
+        "Your market command system.",
+        "ZERODHA LINK // DISCONNECTED",
+        "POWER UP",
+        'id="kite-login"',
+        'id="mission-nav"',
+        "STAGE OPERATIONS",
+        "INTRADAY SCANNER",
+        'id="telemetry-nifty"',
+        'id="telemetry-banknifty"',
+        "DATA UNAVAILABLE",
+        'id="stage-screen"',
+        'id="scanner-screen"',
+        'id="stage0-raw"',
+        'data-stage="stage1"',
+        'id="stage2"',
+        'id="stage0-analysis"',
+        "candidateSorting",
+        "data-sort-key",
+        "scanner-verification",
+        "scanner-history",
+        "prefers-reduced-motion",
+        "safe-area-inset-bottom",
+    ):
+        assert required in html
+    assert "COMMAND INTERFACE // LOCAL NODE" not in html
+    assert "AUTONOMOUS TRADING INTELLIGENCE" not in html
+    assert "localStorage" not in html
+    assert "kite_api_secret" not in html
+    assert "access_token" not in html
+    assert "request_token" not in html
+    assert "ZERODHA LINK // LIVE" in html
+    assert "state.authenticated===true && state.session_valid===true" in html
+
+
+def test_home_auth_navigation_and_cached_telemetry_state_machine():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the embedded home-screen state machine.")
+
+    program = r"""
+const nodes = new Map();
+const windowListeners = {};
+const documentListeners = {};
+const requests = [];
+let authState = {authenticated:false,session_valid:false};
+class Element {
+  constructor(id) {
+    this.id=id; this.listeners={}; this.hidden=false; this.textContent=id.startsWith('telemetry-')?'DATA UNAVAILABLE':''; this.disabled=false;
+    this.dataset={}; this.attributes={}; this.classes=new Set();
+    this.classList={
+      add:name=>this.classes.add(name),
+      remove:name=>this.classes.delete(name),
+      toggle:(name,force)=>{if(force===undefined) force=!this.classes.has(name); if(force)this.classes.add(name);else this.classes.delete(name); return force;},
+      contains:name=>this.classes.has(name)
+    };
+  }
+  addEventListener(name,callback) { this.listeners[name]=callback; }
+  setAttribute(name,value) { this.attributes[name]=value; }
+  click() { if(this.listeners.click) return this.listeners.click(); }
+}
+const cards=['stage-operations','intraday-scanner'].map(name=>{const el=new Element(name);el.dataset.openScreen=name;return el;});
+const backs=[new Element('back')];
+global.document={
+  hidden:false,
+  body:{dataset:{},classList:{classes:new Set(),toggle(name,value){if(value)this.classes.add(name);else this.classes.delete(name);}}},
+  getElementById(id){if(!nodes.has(id)) nodes.set(id,new Element(id));return nodes.get(id);},
+  querySelectorAll(selector){return selector==='[data-open-screen]'?cards:selector==='[data-home]'?backs:[];},
+  addEventListener(name,callback){documentListeners[name]=callback;}
+};
+global.window={
+  location:{href:'http://nexus.test/mobile',assigned:null,get hash(){return new URL(this.href).hash;},assign(url){this.assigned=url;}},
+  history:{pushState(_state,_title,url){window.location.href=String(url);}},
+  listeners:windowListeners,
+  addEventListener(name,callback){windowListeners[name]=callback;},
+  dispatchEvent(event){if(windowListeners[event.type]) windowListeners[event.type](event);},
+  setInterval(){return 1;},
+  clearInterval(){}
+};
+global.fetch=async (url,options={})=>{
+  requests.push({url,method:options.method||'GET'});
+  if(url==='/auth/zerodha/status') return {ok:true,json:async()=>authState};
+  if(url==='/auth/zerodha/login') return {ok:true,json:async()=>({login_url:'https://kite.example/login'})};
+  if(url==='/auth/zerodha/logout') {authState={authenticated:false,session_valid:false};return {ok:true,json:async()=>({status:'logout'})};}
+  if(url==='/api/intraday-scanner/status') return {ok:true,json:async()=>({current_run:{started_at:'2026-11-26T06:00:00Z',market_status:{open:true}}})};
+  throw new Error('unexpected request: '+url);
+};
+__HOME_SCRIPT__
+(async()=>{
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const disconnected={label:document.getElementById('kite-status').textContent,missionsHidden:document.getElementById('mission-nav').hidden,scannerCalls:requests.filter(item=>item.url.includes('/api/intraday-scanner')).length};
+  await document.getElementById('kite-login').click();
+  const loginRedirect=window.location.assigned;
+  authState={authenticated:true,session_valid:true};
+  documentListeners.visibilitychange();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,nifty:document.getElementById('telemetry-nifty').textContent,market:document.getElementById('telemetry-market-status').textContent};
+  cards.find(card=>card.dataset.openScreen==='stage-operations').click();
+  const stageNavigation={view:document.body.dataset.activeView,hidden:document.getElementById('stage-screen').hidden,hash:new URL(window.location.href).hash};
+  window.location.href='http://nexus.test/mobile';
+  window.dispatchEvent(new Event('popstate'));
+  const returnedHome=document.getElementById('home-screen').hidden===false;
+  authState={authenticated:false,session_valid:false};
+  documentListeners.visibilitychange();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const expired={label:document.getElementById('kite-status').textContent,missionsHidden:document.getElementById('mission-nav').hidden,view:document.body.dataset.activeView};
+  console.log(JSON.stringify({disconnected,loginRedirect,connected,stageNavigation,returnedHome,expired,telemetryCalls:requests.filter(item=>item.url==='/api/intraday-scanner/status').length}));
+})().catch(error=>{console.error(error);process.exit(1);});
+""".replace("__HOME_SCRIPT__", JARVIS_HOME_SCRIPT)
+    result = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+    result_data = json.loads(result.stdout)
+
+    assert result_data["disconnected"] == {
+        "label": "ZERODHA LINK // DISCONNECTED",
+        "missionsHidden": True,
+        "scannerCalls": 0,
+    }
+    assert result_data["loginRedirect"] == "https://kite.example/login"
+    assert result_data["connected"]["label"] == "ZERODHA LINK // LIVE"
+    assert result_data["connected"]["reactor"] == "SYSTEM LIVE"
+    assert result_data["connected"]["missionsHidden"] is False
+    assert result_data["connected"]["nifty"] == "DATA UNAVAILABLE"
+    assert result_data["connected"]["market"].endswith("OPEN")
+    assert result_data["stageNavigation"]["view"] == "stage-operations"
+    assert result_data["stageNavigation"]["hidden"] is False
+    assert result_data["stageNavigation"]["hash"] == "#stage-operations"
+    assert result_data["returnedHome"] is True
+    assert result_data["expired"] == {
+        "label": "ZERODHA LINK // DISCONNECTED",
+        "missionsHidden": True,
+        "view": "home",
+    }
+    assert result_data["telemetryCalls"] == 1

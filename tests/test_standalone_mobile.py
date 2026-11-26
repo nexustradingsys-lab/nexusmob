@@ -329,10 +329,10 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
         assert client.get("/mobile").status_code == 200
         mobile_html = client.get("/mobile").text
         assert (
-            'id="stage0-raw" data-stage="stage0">Fetch Stage 0 Raw JSON</button>'
+            'id="stage0-raw" data-stage="stage0" type="button">FETCH STAGE 0 RAW JSON</button>'
             in mobile_html
         )
-        assert 'id="stage0-analysis">Run Stage 0 LLM Analysis</button>' in mobile_html
+        assert 'id="stage0-analysis" type="button">RUN STAGE 0 LLM ANALYSIS</button>' in mobile_html
         assert "stage0-raw-result" not in mobile_html
         assert "id=\"base-status\" class=\"status\" role=\"status\" aria-live=\"polite\"" in mobile_html
         assert "acquire('/mobile/stage0/raw',{},'base-status')" in mobile_html
@@ -367,7 +367,7 @@ def test_stage0_raw_download_status_errors_and_stage1_flow():
         pytest.skip("Node.js is required to exercise the embedded browser acquisition handler.")
 
     html = mobile.MOBILE_HTML
-    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
     acquire_start = script.index("async function acquire")
     acquire_end = script.index("async function runStage0Analysis", acquire_start)
     acquire_source = script[acquire_start:acquire_end]

@@ -103,7 +103,7 @@ INTRADAY_SCANNER_HTML = """
     let data={}; try { data=await response.json(); } catch (_) {}
     if(!response.ok) {
       const detail=data.detail;
-      if(response.status===401) throw new Error('Kite session expired or unavailable. Connect Zerodha above, then retry.');
+      if(response.status===401) { window.dispatchEvent(new Event('nexus:auth-expired')); throw new Error('Kite session expired or unavailable. Connect Zerodha above, then retry.'); }
       if(response.status===409 && detail && typeof detail==='object') throw new Error(detail.message || 'Market is closed; no scan was started.');
       if(response.status===409) throw new Error(typeof detail==='string'?detail:'A scan could not be started.');
       throw new Error(typeof detail==='string'?detail:response.status===503?'Scanner service is unavailable. Try again later.':'Scanner request failed. Try again.');
@@ -274,8 +274,23 @@ INTRADAY_SCANNER_HTML = """
   byId('scanner-run').addEventListener('click',startScan);
   byId('scanner-history-prev').addEventListener('click',()=>{state.historyOffset=Math.max(0,state.historyOffset-state.historyLimit);refreshHistory();});
   byId('scanner-history-next').addEventListener('click',()=>{if(state.historyOffset+state.historyLimit<state.historyTotal){state.historyOffset+=state.historyLimit;refreshHistory();}});
-  refreshScannerHeader(); refreshLatest(); refreshStatus(); refreshHistory();
-  window.setInterval(refreshScannerHeader,15000);
+  let initialized=false;
+  let headerTimer=null;
+  function initializeScanner() {
+    if(initialized) {
+      refreshScannerHeader(); refreshLatest(); refreshStatus(); refreshHistory();
+      return;
+    }
+    initialized=true;
+    refreshScannerHeader(); refreshLatest(); refreshStatus(); refreshHistory();
+    headerTimer=window.setInterval(refreshScannerHeader,15000);
+  }
+  function pauseScanner() {
+    if(headerTimer!==null) { window.clearInterval(headerTimer); headerTimer=null; }
+    if(state.pollTimer!==null) { window.clearInterval(state.pollTimer); state.pollTimer=null; }
+  }
+  window.addEventListener('nexus:scanner-open',initializeScanner);
+  window.addEventListener('nexus:scanner-close',pauseScanner);
 })();
 </script>
 """

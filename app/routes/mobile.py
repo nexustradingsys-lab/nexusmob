@@ -19,6 +19,7 @@ from app.auth.zerodha import (
 )
 from app.config import settings
 from app.routes.intraday_scanner_ui import INTRADAY_SCANNER_HTML
+from app.routes.jarvis_ui import JARVIS_HOME_HTML, JARVIS_HOME_SCRIPT, JARVIS_STYLES
 from app.security import safe_error
 
 router = APIRouter()
@@ -190,17 +191,50 @@ def auth_zerodha_logout(request: Request, _: None = Depends(_private_auth_client
     return {"status": "logout", "authenticated": False}
 
 
-MOBILE_HTML = """
-<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nexus Mobile</title><style>
-body{font-family:system-ui,sans-serif;max-width:680px;margin:0 auto;padding:16px;background:#f4f6f8;color:#18212b}.panel{background:#fff;padding:16px;margin:12px 0;border:1px solid #d7dde3;border-radius:8px}.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}button,input{font:inherit;padding:10px;border:1px solid #8794a1;border-radius:6px}button{background:#174d67;color:white;cursor:pointer}input{flex:1;min-width:180px}.status{min-height:24px;margin-top:8px}</style></head>
-<body><h1>Nexus Mobile</h1><section class="panel"><div class="row"><button id="kite-login">CONNECT ZERODHA</button><button id="kite-logout">DISCONNECT</button></div><div id="kite-status" class="status">Checking Kite session...</div></section><section class="panel"><div class="row"><button id="stage0-raw" data-stage="stage0">Fetch Stage 0 Raw JSON</button><button data-stage="stage1">RUN STAGE 1</button></div><div id="base-status" class="status" role="status" aria-live="polite">Ready</div><div class="row"><button id="stage0-analysis">Run Stage 0 LLM Analysis</button></div><div id="stage0-analysis-status" class="status" role="status" aria-live="polite">Ready</div><pre id="stage0-analysis-result" aria-live="polite"></pre></section><section class="panel"><label for="symbols">Stage 2 symbols</label><div class="row"><input id="symbols" value="HDFCBANK, COALINDIA, BSE"><button id="stage2">GET STAGE 2 DATA</button></div><div id="stage2-status" class="status">Ready</div></section><script>
-async function acquire(path,payload,status){const el=document.getElementById(status);el.textContent='Acquiring...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})});const text=await r.text();if(!r.ok){let message='Request failed.';try{const error=JSON.parse(text);message=typeof error.detail==='string'?error.detail:typeof error.message==='string'?error.message:message;}catch(_){message=text||message;}throw new Error(message);}const data=JSON.parse(text);const serialized=JSON.stringify(data,null,2);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([serialized],{type:'application/json'}));a.download=r.headers.get('X-Download-Filename')||'nexus-mobile.json';a.click();URL.revokeObjectURL(a.href);if(path==='/mobile/stage0/raw'){const executionStatus=r.headers.get('X-Acquisition-Status')||data.status||'SUCCESS';const timestamp=data.execution&&data.execution.timestamp;const sourceErrors=data.audit&&data.audit.source_errors;const errorSummary=sourceErrors&&typeof sourceErrors==='object'&&!Array.isArray(sourceErrors)?Object.entries(sourceErrors).map(([source,error])=>source+': '+error).join('; '):'';el.textContent='Complete · '+executionStatus+(timestamp?' · '+timestamp:'')+(errorSummary?' · Source errors: '+errorSummary:'');}else{el.textContent='Complete';}}catch(e){el.textContent='Failed: '+e.message;}}
+MOBILE_HTML = (
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
+    "<meta name=\"theme-color\" content=\"#050b14\"><title>Nexus · Trading Intelligence</title>"
+    f"<style>{JARVIS_STYLES}</style></head>"
+    + JARVIS_HOME_HTML
+    + """
+<main id="stage-screen" class="workspace" hidden>
+  <div class="workspace-top">
+    <button class="nexus-button" type="button" data-home aria-label="Back to Nexus home">← HOME</button>
+    <div><h1 class="workspace-title">STAGE OPERATIONS</h1><p class="workspace-description">Raw acquisition and staged market intelligence.</p></div>
+  </div>
+  <div class="workspace-content">
+    <section class="panel" aria-label="Stage operations">
+      <div class="row"><button id="stage0-raw" data-stage="stage0" type="button">FETCH STAGE 0 RAW JSON</button><button data-stage="stage1" type="button">RUN STAGE 1</button></div>
+      <div id="base-status" class="status" role="status" aria-live="polite">Ready</div>
+      <div class="row"><button id="stage0-analysis" type="button">RUN STAGE 0 LLM ANALYSIS</button></div>
+      <div id="stage0-analysis-status" class="status" role="status" aria-live="polite">Ready</div>
+      <pre id="stage0-analysis-result" aria-live="polite"></pre>
+    </section>
+    <section class="panel" aria-label="Stage 2 symbol analysis">
+      <label for="symbols">Stage 2 symbols</label>
+      <div class="row"><input id="symbols" value="HDFCBANK, COALINDIA, BSE"><button id="stage2" type="button">GET STAGE 2 DATA</button></div>
+      <div id="stage2-status" class="status" role="status" aria-live="polite">Ready</div>
+    </section>
+  </div>
+</main>
+<main id="scanner-screen" class="workspace" hidden>
+  <div class="workspace-top">
+    <button class="nexus-button" type="button" data-home aria-label="Back to Nexus home">← HOME</button>
+    <div><h1 class="workspace-title">INTRADAY SCANNER</h1><p class="workspace-description">NSE candidate discovery and breakout verification.</p></div>
+  </div>
+  <div class="workspace-content">"""
+    + INTRADAY_SCANNER_HTML
+    + """</div>
+</main>
+<footer class="nexus-footer">NEXUS · TRADING INTELLIGENCE</footer>
+<script>"""
+    + JARVIS_HOME_SCRIPT
+    + """</script>
+<script>
+async function acquire(path,payload,status){const el=document.getElementById(status);el.textContent='Acquiring...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})});const text=await r.text();if(!r.ok){if(r.status===401)window.dispatchEvent(new Event('nexus:auth-expired'));let message='Request failed.';try{const error=JSON.parse(text);message=typeof error.detail==='string'?error.detail:typeof error.message==='string'?error.message:message;}catch(_){message=text||message;}throw new Error(message);}const data=JSON.parse(text);const serialized=JSON.stringify(data,null,2);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([serialized],{type:'application/json'}));a.download=r.headers.get('X-Download-Filename')||'nexus-mobile.json';a.click();URL.revokeObjectURL(a.href);if(path==='/mobile/stage0/raw'){const executionStatus=r.headers.get('X-Acquisition-Status')||data.status||'SUCCESS';const timestamp=data.execution&&data.execution.timestamp;const sourceErrors=data.audit&&data.audit.source_errors;const errorSummary=sourceErrors&&typeof sourceErrors==='object'&&!Array.isArray(sourceErrors)?Object.entries(sourceErrors).map(([source,error])=>source+': '+error).join('; '):'';el.textContent='Complete · '+executionStatus+(timestamp?' · '+timestamp:'')+(errorSummary?' · Source errors: '+errorSummary:'');}else{el.textContent='Complete';}}catch(e){el.textContent='Failed: '+e.message;}}
 async function runStage0Analysis(){const button=document.getElementById('stage0-analysis');const status=document.getElementById('stage0-analysis-status');const output=document.getElementById('stage0-analysis-result');button.disabled=true;output.textContent='';try{status.textContent='Creating automation run...';const createdResponse=await fetch('/automation/runs',{method:'POST'});const created=await createdResponse.json();if(!createdResponse.ok)throw new Error(created.detail||'Could not create an automation run.');if(!created.run_id)throw new Error('Automation run response did not include a run ID.');status.textContent='Analyzing run '+created.run_id+'...';const analysisResponse=await fetch('/automation/runs/'+encodeURIComponent(created.run_id)+'/stage0/analyze',{method:'POST'});const analysis=await analysisResponse.json();output.textContent=JSON.stringify(analysis,null,2);if(!analysisResponse.ok){status.textContent='Stage 0 analysis failed for run '+created.run_id+'.';return;}status.textContent='Run '+created.run_id+': '+(analysis.run_status||'Analysis complete');}catch(e){status.textContent='Stage 0 LLM analysis failed: '+e.message;}finally{button.disabled=false;}}
-async function refreshKiteStatus(){try{const r=await fetch('/auth/zerodha/status');const state=await r.json();document.getElementById('kite-status').textContent=state.authenticated?'Connected':'Login required';}catch(e){document.getElementById('kite-status').textContent='Kite status unavailable';}}
-document.getElementById('kite-login').addEventListener('click',async()=>{try{const r=await fetch('/auth/zerodha/login');const data=await r.json();if(!r.ok)throw new Error();window.location.assign(data.login_url);}catch(e){document.getElementById('kite-status').textContent='Unable to start Kite login';}});
-document.getElementById('kite-logout').addEventListener('click',async()=>{await fetch('/auth/zerodha/logout',{method:'POST'});await refreshKiteStatus();});
-document.getElementById('stage0-raw').addEventListener('click',()=>acquire('/mobile/stage0/raw',{},'base-status'));document.querySelectorAll('[data-stage]:not([data-stage="stage0"])').forEach(b=>b.addEventListener('click',()=>acquire('/mobile/'+b.dataset.stage+'/raw',{},'base-status')));document.getElementById('stage0-analysis').addEventListener('click',runStage0Analysis);document.getElementById('stage2').addEventListener('click',()=>acquire('/mobile/stage2/raw',{symbols:document.getElementById('symbols').value},'stage2-status'));refreshKiteStatus();
-</script>
-""" + INTRADAY_SCANNER_HTML + """
-</body></html>
+document.getElementById('stage0-raw').addEventListener('click',()=>acquire('/mobile/stage0/raw',{},'base-status'));document.querySelectorAll('[data-stage]:not([data-stage="stage0"])').forEach(b=>b.addEventListener('click',()=>acquire('/mobile/'+b.dataset.stage+'/raw',{},'base-status')));document.getElementById('stage0-analysis').addEventListener('click',runStage0Analysis);document.getElementById('stage2').addEventListener('click',()=>acquire('/mobile/stage2/raw',{symbols:document.getElementById('symbols').value},'stage2-status'));
+</script></body></html>
 """
+)
