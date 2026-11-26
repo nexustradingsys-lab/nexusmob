@@ -10,7 +10,7 @@ WORKDIR /opt/nexus-mobile
 COPY pyproject.toml ./
 COPY requirements.lock ./
 COPY app ./app
-COPY --from=kite_scanner . ./kite_scanner
+COPY --from=kite_scanner kite_scanner/ ./kite_scanner/
 COPY docs/sop/v6.0 ./docs/sop/v6.0
 RUN --mount=type=cache,id=nexus-pip,target=/root/.cache/pip \
     pip install --retries 5 --timeout 120 -r requirements.lock \
