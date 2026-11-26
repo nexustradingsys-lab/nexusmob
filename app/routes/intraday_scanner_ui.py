@@ -45,6 +45,51 @@ INTRADAY_SCANNER_HTML = """
 (() => {
   const api = '/api/intraday-scanner';
   const state = { active: false, historyOffset: 0, historyLimit: 10, historyTotal: 0, selectedSymbol: null, latest: null, sortKey: 'confirmation_minus_setup_high_pct', sortDesc: true, pollTimer: null };
+  const candidateSorting = (() => {
+    const columns = {
+      company_name: { type: 'text', value: row => row.company_name || row.symbol },
+      symbol: { type: 'text', value: row => row.symbol },
+      setup_candle_time: { type: 'date', value: row => row.setup_candle_time },
+      confirmation_candle_time: { type: 'date', value: row => row.confirmation_candle_time || row.latest_signal_time },
+      confirmation_minus_setup_high_pct: { type: 'number', value: row => row.confirmation_minus_setup_high_pct },
+      confirmation_minus_setup_high_points: { type: 'number', value: row => row.confirmation_minus_setup_high_points },
+      details: { type: 'text', value: row => row.symbol }
+    };
+    function comparable(value, type) {
+      if(value === null || value === undefined || value === '') return null;
+      if(type === 'number') {
+        const numeric = Number(value);
+        return Number.isFinite(numeric) ? numeric : null;
+      }
+      if(type === 'date') {
+        const timestamp = Date.parse(value);
+        return Number.isFinite(timestamp) ? timestamp : null;
+      }
+      return String(value);
+    }
+    function sort(candidates, key, descending) {
+      const column = columns[key];
+      if(!column) return [...candidates];
+      return [...candidates].sort((first, second) => {
+        const firstValue = comparable(column.value(first), column.type);
+        const secondValue = comparable(column.value(second), column.type);
+        if(firstValue === null || secondValue === null) {
+          if(firstValue === secondValue) return 0;
+          return firstValue === null ? 1 : -1;
+        }
+        let comparison = column.type === 'text'
+          ? firstValue.localeCompare(secondValue, undefined, {sensitivity:'base'})
+          : firstValue - secondValue;
+        return descending ? -comparison : comparison;
+      });
+    }
+    function next(sortKey, sortDesc, key) {
+      return key === sortKey
+        ? {sortKey:key, sortDesc:!sortDesc}
+        : {sortKey:key, sortDesc:false};
+    }
+    return {sort, next};
+  })();
   const byId = id => document.getElementById(id);
   const safe = value => String(value ?? '—');
   const escapeHtml = value => safe(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
@@ -87,21 +132,23 @@ INTRADAY_SCANNER_HTML = """
       byId('scanner-verification').hidden=true;
       return;
     }
-    const rows=[...candidates].sort((a,b)=> {
-      const first=Number(a[state.sortKey] ?? a.confirmation_minus_setup_high_pct ?? 0);
-      const second=Number(b[state.sortKey] ?? b.confirmation_minus_setup_high_pct ?? 0);
-      return state.sortDesc ? second-first : first-second;
-    });
+    const rows=candidateSorting.sort(candidates,state.sortKey,state.sortDesc);
+    const sortButton=(key,label)=>`<button class="scanner-sort" type="button" data-sort-key="${key}" aria-label="${key==='details'?'Sort details by NSE symbol':'Sort by '+label}">${label}${state.sortKey===key?' '+(state.sortDesc?'▼':'▲'):''}</button>`;
     byId('scanner-candidates').innerHTML=`<div class="scanner-table-wrap"><table class="scanner-table"><thead><tr>
-      <th>Company</th><th>NSE Symbol</th><th>Setup time</th><th>Confirmation time</th>
-      <th><button id="scanner-sort-breakout" class="scanner-sort" type="button">Breakout % ${state.sortDesc?'▼':'▲'}</button></th><th>Breakout pts</th><th>Details</th>
+      <th>${sortButton('company_name','Company')}</th><th>${sortButton('symbol','NSE Symbol')}</th><th>${sortButton('setup_candle_time','Setup time')}</th><th>${sortButton('confirmation_candle_time','Confirmation time')}</th>
+      <th>${sortButton('confirmation_minus_setup_high_pct','Breakout %')}</th><th>${sortButton('confirmation_minus_setup_high_points','Breakout pts')}</th><th>${sortButton('details','Details')}</th>
       </tr></thead><tbody>${rows.map((row,index)=>`<tr>
         <td>${escapeHtml(row.company_name||row.symbol)}</td><td>${escapeHtml(row.symbol)}</td>
         <td>${escapeHtml(formatDate(row.setup_candle_time))}</td><td>${escapeHtml(formatDate(row.confirmation_candle_time||row.latest_signal_time))}</td>
         <td>${escapeHtml(number(row.confirmation_minus_setup_high_pct))}%</td><td>${escapeHtml(number(row.confirmation_minus_setup_high_points))}</td>
         <td><button type="button" data-candidate-symbol="${escapeHtml(row.symbol)}" data-candidate-index="${index}" aria-label="Inspect ${escapeHtml(row.symbol)}">Inspect</button></td>
       </tr>`).join('')}</tbody></table></div>`;
-    byId('scanner-sort-breakout').addEventListener('click',()=>{state.sortDesc=!state.sortDesc;renderCandidates(candidates,pairs);});
+    byId('scanner-candidates').querySelectorAll('.scanner-sort').forEach(button=>button.addEventListener('click',()=>{
+      const next=candidateSorting.next(state.sortKey,state.sortDesc,button.dataset.sortKey);
+      state.sortKey=next.sortKey;
+      state.sortDesc=next.sortDesc;
+      renderCandidates(candidates,pairs);
+    }));
     byId('scanner-candidates').querySelectorAll('[data-candidate-symbol]').forEach(button=>button.addEventListener('click',()=>{
       const row=rows[Number(button.dataset.candidateIndex)];
       const matches=pairs.filter(pair=>pair.symbol===row.symbol);

@@ -2,6 +2,8 @@ import json
 import hashlib
 import logging
 import os
+import pytest
+import shutil
 import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -331,11 +333,14 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
             in mobile_html
         )
         assert 'id="stage0-analysis">Run Stage 0 LLM Analysis</button>' in mobile_html
-        assert "acquire('/mobile/stage0/raw',{},'base-status','stage0-raw-result')" in mobile_html
+        assert "stage0-raw-result" not in mobile_html
+        assert "id=\"base-status\" class=\"status\" role=\"status\" aria-live=\"polite\"" in mobile_html
+        assert "acquire('/mobile/stage0/raw',{},'base-status')" in mobile_html
         assert (
             "document.getElementById('stage0-raw').addEventListener('click',"
-            "()=>acquire('/mobile/stage0/raw',{},'base-status','stage0-raw-result'))"
+            "()=>acquire('/mobile/stage0/raw',{},'base-status'))"
         ) in mobile_html
+        assert "querySelectorAll('[data-stage]:not([data-stage=\"stage0\"])')" in mobile_html
         assert "fetch('/automation/runs',{method:'POST'})" in mobile_html
         assert (
             "'/automation/runs/'+encodeURIComponent(created.run_id)"
@@ -354,6 +359,80 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
         assert response.status_code == 200
         assert response.json()["symbols_requested"] == ["COALINDIA", "HDFCBANK"]
         assert response.headers["X-Acquisition-Status"] == "ERROR"
+
+
+def test_stage0_raw_download_status_errors_and_stage1_flow():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the embedded browser acquisition handler.")
+
+    html = mobile.MOBILE_HTML
+    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    acquire_start = script.index("async function acquire")
+    acquire_end = script.index("async function runStage0Analysis", acquire_start)
+    acquire_source = script[acquire_start:acquire_end]
+    program = """
+const status = {textContent: ''};
+const downloads = [];
+const blobs = new Map();
+let nextBlob = 0;
+global.document = {
+  getElementById: () => status,
+  createElement: () => ({click() { downloads.push({filename: this.download, url: this.href}); }})
+};
+global.URL = {
+  createObjectURL(blob) { const url = `blob:${++nextBlob}`; blobs.set(url, blob); return url; },
+  revokeObjectURL() {}
+};
+const stage0 = {schema_version:'mobile_raw_v2', status:'ERROR', execution:{timestamp:'2026-11-26T06:00:00Z'}, raw_inputs:{nifty:{data:{ltp:0}}}, audit:{source_errors:{'nse.indices':'upstream unavailable'}}};
+const stage1 = {schema_version:'mobile_raw_v2', stage:1, status:'SUCCESS', datasets:{}};
+global.fetch = async path => {
+  if(path === '/mobile/stage0/raw') return response(stage0, {'X-Acquisition-Status':'ERROR','X-Download-Filename':'stage0.json'});
+  if(path === '/mobile/stage1/raw') return response(stage1, {'X-Acquisition-Status':'SUCCESS','X-Download-Filename':'stage1.json'});
+  return response({detail:'source unavailable'}, {}, 502);
+};
+function response(data, headers, statusCode=200) {
+  return {ok:statusCode<400, status:statusCode, text:async()=>JSON.stringify(data), headers:{get:name=>headers[name] || null}};
+}
+__ACQUIRE__
+(async()=>{
+  await acquire('/mobile/stage0/raw',{},'base-status');
+  const stage0Status=status.textContent;
+  const stage0Download={...downloads[0], content:await blobs.get(downloads[0].url).text()};
+  await acquire('/mobile/stage1/raw',{},'base-status');
+  const stage1Status=status.textContent;
+  const stage1Download={...downloads[1], content:await blobs.get(downloads[1].url).text()};
+  await acquire('/mobile/failure/raw',{},'base-status');
+  console.log(JSON.stringify({stage0Status,stage0Download,stage1Status,stage1Download,errorStatus:status.textContent,downloadCount:downloads.length}));
+})().catch(error=>{console.error(error);process.exit(1);});
+""".replace("__ACQUIRE__", acquire_source)
+    result = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+    observed = json.loads(result.stdout)
+
+    assert "stage0-raw-result" not in html
+    assert observed["stage0Status"].startswith("Complete")
+    assert "ERROR" in observed["stage0Status"]
+    assert "2026-11-26T06:00:00Z" in observed["stage0Status"]
+    assert "nse.indices: upstream unavailable" in observed["stage0Status"]
+    assert observed["stage0Download"]["filename"] == "stage0.json"
+    assert observed["stage0Download"]["content"] == json.dumps(
+        {
+            "schema_version": "mobile_raw_v2",
+            "status": "ERROR",
+            "execution": {"timestamp": "2026-11-26T06:00:00Z"},
+            "raw_inputs": {"nifty": {"data": {"ltp": 0}}},
+            "audit": {"source_errors": {"nse.indices": "upstream unavailable"}},
+        },
+        indent=2,
+    )
+    assert observed["stage1Status"] == "Complete"
+    assert observed["stage1Download"]["filename"] == "stage1.json"
+    assert observed["stage1Download"]["content"] == json.dumps(
+        {"schema_version": "mobile_raw_v2", "stage": 1, "status": "SUCCESS", "datasets": {}},
+        indent=2,
+    )
+    assert observed["errorStatus"] == "Failed: source unavailable"
+    assert observed["downloadCount"] == 2
 
 
 def _stage0_raw_isolation_app(monkeypatch):
