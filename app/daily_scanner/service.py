@@ -48,12 +48,6 @@ class DailyScannerServiceError(RuntimeError):
     pass
 
 
-class DailyScannerMarketClosedError(DailyScannerServiceError):
-    def __init__(self, market_status: dict[str, Any]):
-        super().__init__("The market is closed; no daily scan was started.")
-        self.market_status = jsonable_encoder(market_status)
-
-
 class DailyScannerRunNotFoundError(DailyScannerServiceError):
     pass
 
@@ -212,8 +206,6 @@ class DailyScannerService:
     ) -> dict[str, Any]:
         scan_now = now or self.clock()
         market_status = daily_market_status(scan_now)
-        if not market_status["open"]:
-            raise DailyScannerMarketClosedError(market_status)
 
         try:
             kite = auth_session.create_kite_client(verify_profile=True)

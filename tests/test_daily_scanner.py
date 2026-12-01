@@ -13,10 +13,11 @@ from app.daily_scanner.adapter import (
     DailyScannerAuthenticationError,
     daily_market_status,
     load_daily_symbols,
+    run_authenticated_daily_scan,
+    select_completed_daily_candles,
 )
 from app.daily_scanner.service import (
     DailyScannerService,
-    DailyScannerMarketClosedError,
     DailyScannerRunNotFoundError,
 )
 from app.intraday_scanner.settings import ScannerPaths
@@ -58,13 +59,230 @@ def test_canonical_daily_package_loads_and_stock_universe_has_210_symbols():
     assert len(set(symbols)) == 210
 
 
-def test_daily_market_status_closes_before_close_and_allows_after_close():
-    before = daily_market_status(datetime(2026, 11, 26, 15, 29, tzinfo=IST))
+def test_daily_market_status_is_informational_and_reflects_exchange_hours():
+    during = daily_market_status(datetime(2026, 11, 26, 10, 0, tzinfo=IST))
+    before = daily_market_status(datetime(2026, 11, 26, 9, 14, tzinfo=IST))
     after = daily_market_status(OPEN_TIME)
     weekend = daily_market_status(datetime(2026, 11, 29, 16, 0, tzinfo=IST))
+    assert during["open"] is True
     assert before["open"] is False
-    assert after["open"] is True
+    assert after["open"] is False
     assert weekend["open"] is False
+
+
+def _daily_candles(dates):
+    return pd.DataFrame(
+        {
+            "date": pd.to_datetime(dates),
+            "open": [100.0] * len(dates),
+            "high": [102.0] * len(dates),
+            "low": [98.0] * len(dates),
+            "close": [101.0] * len(dates),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("now", "dates", "expected"),
+    [
+        (
+            datetime(2026, 11, 24, 10, 0, tzinfo=IST),
+            ["2026-11-20", "2026-11-23", "2026-11-24"],
+            ["2026-11-20", "2026-11-23"],
+        ),
+        (
+            datetime(2026, 11, 24, 16, 0, tzinfo=IST),
+            ["2026-11-20", "2026-11-23", "2026-11-24"],
+            ["2026-11-23", "2026-11-24"],
+        ),
+        (
+            datetime(2026, 11, 28, 12, 0, tzinfo=IST),
+            ["2026-11-26", "2026-11-27"],
+            ["2026-11-26", "2026-11-27"],
+        ),
+        (
+            datetime(2026, 11, 30, 8, 0, tzinfo=IST),
+            ["2026-11-26", "2026-11-27"],
+            ["2026-11-26", "2026-11-27"],
+        ),
+        (
+            datetime(2026, 11, 25, 16, 0, tzinfo=IST),
+            ["2026-11-23", "2026-11-24"],
+            ["2026-11-23", "2026-11-24"],
+        ),
+    ],
+)
+def test_completed_daily_candle_selection_uses_latest_sessions(now, dates, expected):
+    candles = _daily_candles(dates)
+
+    selected = select_completed_daily_candles(candles, now)
+
+    assert selected["date"].dt.strftime("%Y-%m-%d").tail(2).tolist() == expected
+
+
+def test_completed_daily_candle_selection_excludes_unconfirmed_and_future_rows():
+    candles = _daily_candles([
+        "2026-11-20",
+        "2026-11-24",
+        "2026-11-25",
+    ])
+    now = datetime(2026, 11, 24, 15, 29, tzinfo=IST)
+
+    selected = select_completed_daily_candles(candles, now)
+
+    assert selected["date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-11-20"]
+
+
+def test_completed_daily_candle_selection_excludes_future_timestamp_on_current_date():
+    candles = _daily_candles(["2026-11-24"])
+    candles["date"] = pd.Series(
+        [pd.Timestamp("2026-11-24 17:00", tz=IST)],
+        dtype="object",
+    )
+
+    selected = select_completed_daily_candles(
+        candles,
+        datetime(2026, 11, 24, 16, 0, tzinfo=IST),
+    )
+
+    assert selected.empty
+
+
+def test_completed_daily_candle_selection_normalizes_timestamps_to_ist():
+    candles = _daily_candles(["2026-11-24"])
+    candles["date"] = pd.Series(
+        [pd.Timestamp("2026-11-23 19:00", tz="UTC")],
+        dtype="object",
+    )
+
+    selected = select_completed_daily_candles(
+        candles,
+        datetime(2026, 11, 24, 10, 0, tzinfo=IST),
+    )
+
+    assert selected.empty
+
+
+def test_completed_daily_candle_selection_handles_empty_and_invalid_history():
+    empty = select_completed_daily_candles(
+        pd.DataFrame(),
+        datetime(2026, 11, 24, 16, 0, tzinfo=IST),
+    )
+    invalid = _daily_candles(["2026-11-23"])
+    invalid.loc[0, "close"] = float("nan")
+
+    selected = select_completed_daily_candles(
+        invalid,
+        datetime(2026, 11, 24, 16, 0, tzinfo=IST),
+    )
+
+    assert empty.empty
+    assert selected.empty
+
+
+def test_completed_daily_candles_are_sorted_before_heikin_ashi_calculation():
+    candles = _daily_candles(["2026-11-24", "2026-11-23", "2026-11-20"])
+    candles["open"] = [30.0, 20.0, 10.0]
+    candles["close"] = [31.0, 21.0, 11.0]
+
+    selected = select_completed_daily_candles(
+        candles,
+        datetime(2026, 11, 24, 10, 0, tzinfo=IST),
+    )
+    from importlib import import_module
+    from app.daily_scanner.adapter import _load_daily_scanner_package
+
+    _, implementation, _ = _load_daily_scanner_package()
+    indicators = import_module("kite_scanner.indicators")
+    ha = indicators.to_heikin_ashi(selected)
+
+    assert selected["date"].dt.strftime("%Y-%m-%d").tolist() == [
+        "2026-11-20",
+        "2026-11-23",
+    ]
+    assert ha["open"].iloc[1] == (ha["open"].iloc[0] + ha["close"].iloc[0]) / 2
+    assert implementation.classify_setup(selected) == (None, None)
+
+
+def test_daily_adapter_filters_current_candle_and_preserves_strategy_history(
+    monkeypatch,
+    tmp_path,
+):
+    from importlib import import_module
+    from app.daily_scanner.adapter import _load_daily_scanner_package
+
+    package, implementation, _ = _load_daily_scanner_package()
+    kite_client_module = import_module("kite_scanner.kite_client")
+    dates = pd.bdate_range(end="2026-11-24", periods=51)
+    source = _daily_candles(dates)
+    calls = {}
+
+    monkeypatch.setattr(implementation, "fetch_daily", lambda kite, token: source.copy())
+
+    def fake_run_daily_scan(kite, *, output_dir, symbols, instruments):
+        calls["candle_count"] = kite_client_module.CANDLE_COUNT
+        calls["candles"] = implementation.fetch_daily(kite, instruments[0]["instrument_token"])
+        return [], [], len(symbols)
+
+    monkeypatch.setattr(package, "run_daily_scan", fake_run_daily_scan)
+    provider = type("Provider", (), {"instrument_master": [
+        {
+            "tradingsymbol": "AAA",
+            "exchange": "NSE",
+            "segment": "NSE",
+            "instrument_type": "EQ",
+            "instrument_token": 123,
+        },
+    ]})()
+    original_count = kite_client_module.CANDLE_COUNT
+    result = run_authenticated_daily_scan(
+        None,
+        provider,
+        now=datetime(2026, 11, 24, 10, 0, tzinfo=IST),
+        symbols=["AAA"],
+        paths=ScannerPaths.from_env(tmp_path / "analysis", {}),
+        kite_client=object(),
+    )
+
+    assert calls["candle_count"] >= original_count + 1
+    assert len(calls["candles"]) == original_count
+    assert calls["candles"]["date"].max() == pd.Timestamp("2026-11-23")
+    assert result["summary"]["successfully_scanned"] == 1
+    assert kite_client_module.CANDLE_COUNT == original_count
+
+
+def test_daily_crossover_qualification_remains_the_canonical_strategy(monkeypatch):
+    from importlib import import_module
+
+    indicators = import_module("kite_scanner.indicators")
+    raw = _daily_candles(pd.bdate_range(end="2026-11-23", periods=50))
+    ha_open = [101.0] * len(raw)
+    ha_close = [101.0] * len(raw)
+    for index in range(len(raw) - 8, len(raw) - 1):
+        ha_close[index] = 99.0
+    ha_open[-1] = 99.0
+    ha_close[-1] = 101.0
+    ha = pd.DataFrame(
+        {
+            "date": raw["date"],
+            "open": ha_open,
+            "close": ha_close,
+            "high": [102.0] * len(raw),
+            "low": [98.0] * len(raw),
+        }
+    )
+    monkeypatch.setattr(indicators, "to_heikin_ashi", lambda _: ha)
+    monkeypatch.setattr(
+        indicators,
+        "dwma",
+        lambda values, _: pd.Series(100.0, index=values.index),
+    )
+
+    signal, near_miss = indicators.classify_setup(raw)
+
+    assert signal["Bucket"] == "short_7_9"
+    assert signal["Downtrend candles"] == 7
+    assert near_miss is None
 
 
 def test_daily_service_executes_separately_and_archives_expected_fields(tmp_path):
@@ -132,14 +350,46 @@ def test_daily_service_executes_separately_and_archives_expected_fields(tmp_path
     assert service.history(limit=20, offset=0)["total"] == 1
 
 
-def test_daily_service_rejects_market_closed_and_expired_session(tmp_path):
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 11, 24, 10, 0, tzinfo=IST),
+        datetime(2026, 11, 24, 16, 0, tzinfo=IST),
+        datetime(2026, 11, 28, 12, 0, tzinfo=IST),
+    ],
+)
+def test_daily_service_allows_scans_during_and_outside_market_hours(tmp_path, now):
+    calls = []
+
+    def fake_runner(*args, **kwargs):
+        calls.append(kwargs["now"])
+        return {
+            "summary": {
+                "run_id": "daily-run",
+                "scan_completed_at": now.isoformat(),
+                "total_universe": 0,
+                "successfully_scanned": 0,
+                "failed_stocks": 0,
+                "total_signals": 0,
+                "near_miss_count": 0,
+            }
+        }
+
+    paths = ScannerPaths.from_env(tmp_path / "analysis", {})
+    provider = type("Provider", (), {"instrument_master": []})()
+    service = DailyScannerService(paths, scan_runner=fake_runner, clock=lambda: now)
+    started = service.start(FakeAuth(), provider, now=now)
+    record = _wait_for(service, started["run_id"])
+
+    assert started["status"] == "RUNNING"
+    assert record["status"] == "COMPLETED"
+    assert len(calls) == 1
+
+
+def test_daily_service_still_requires_a_valid_kite_session(tmp_path):
     paths = ScannerPaths.from_env(tmp_path / "analysis", {})
     provider = type("Provider", (), {"instrument_master": []})()
     service = DailyScannerService(paths, scan_runner=lambda *args, **kwargs: {}, clock=lambda: OPEN_TIME)
-
-    with pytest.raises(DailyScannerMarketClosedError):
-        service.start(FakeAuth(), provider, now=datetime(2026, 11, 26, 12, 0, tzinfo=IST))
-
     with pytest.raises(DailyScannerAuthenticationError):
         service.start(FakeAuth(expired=True), provider, now=OPEN_TIME)
 
@@ -182,4 +432,5 @@ def test_mobile_page_contains_daily_mission_and_explicit_scan_ui():
     assert "DAILY SCANNER" in MOBILE_HTML
     assert 'id="daily-screen"' in MOBILE_HTML
     assert 'id="daily-scanner-run" type="button">RUN DAILY SCAN</button>' in MOBILE_HTML
+    assert "Daily scans use completed candles and can run during or outside NSE market hours." in MOBILE_HTML
     assert "nexus:daily-open" in MOBILE_HTML

@@ -11,7 +11,6 @@ from app.daily_scanner.schemas import (
     DailyScannerStatus,
 )
 from app.daily_scanner.service import (
-    DailyScannerMarketClosedError,
     DailyScannerRunLockedError,
     DailyScannerRunNotFoundError,
     DailyScannerService,
@@ -43,11 +42,6 @@ def start_daily_scan(request: Request) -> dict[str, Any]:
         raise HTTPException(
             status_code=401,
             detail="The Nexus Kite session is missing or expired; authenticate through Nexus Mobile.",
-        ) from None
-    except DailyScannerMarketClosedError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"message": str(exc), "market_status": exc.market_status},
         ) from None
     except DailyScannerRunLockedError:
         raise HTTPException(status_code=409, detail="A daily scanner run is already active.") from None

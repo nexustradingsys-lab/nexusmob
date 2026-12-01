@@ -10,6 +10,7 @@ DAILY_SCANNER_HTML = """
     <button id="daily-scanner-run" type="button">RUN DAILY SCAN</button>
     <span id="daily-scanner-run-status" class="status" role="status" aria-live="polite">Ready</span>
   </div>
+  <p class="daily-scanner-muted">Daily scans use completed candles and can run during or outside NSE market hours.</p>
   <p id="daily-scanner-run-id" class="daily-scanner-muted"></p>
   <p id="daily-scanner-error" class="daily-scanner-error" role="alert" hidden></p>
 

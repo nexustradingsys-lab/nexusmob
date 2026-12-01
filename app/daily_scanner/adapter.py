@@ -3,8 +3,12 @@ import os
 from datetime import datetime
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
 
 from app.acquisition.kite import ZerodhaMarketDataProvider
 from app.auth.zerodha import KiteAuthSession, KiteAuthenticationError
@@ -12,6 +16,12 @@ from app.config import settings
 from app.security import safe_error
 
 from app.intraday_scanner.settings import ScannerPaths
+
+
+IST = ZoneInfo("Asia/Kolkata")
+MARKET_OPEN_MINUTES = 9 * 60 + 15
+MARKET_CLOSE_MINUTES = 15 * 60 + 30
+_DAILY_SCAN_LOCK = threading.Lock()
 
 
 class DailyScannerIntegrationError(RuntimeError):
@@ -113,20 +123,67 @@ def load_daily_symbols() -> list[str]:
     return list(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()))
 
 
+def select_completed_daily_candles(candles: pd.DataFrame, now: datetime) -> pd.DataFrame:
+    if candles.empty or not {"date", "open", "high", "low", "close"}.issubset(candles.columns):
+        return candles.iloc[0:0].copy()
+
+    local_now = now.replace(tzinfo=IST) if now.tzinfo is None else now.astimezone(IST)
+    current_time = pd.Timestamp(local_now)
+    frame = candles.copy()
+
+    def local_timestamp(value: Any) -> pd.Timestamp:
+        try:
+            stamp = pd.Timestamp(value)
+            if pd.isna(stamp):
+                return pd.NaT
+            return stamp.tz_localize(IST) if stamp.tzinfo is None else stamp.tz_convert(IST)
+        except (TypeError, ValueError, OverflowError):
+            return pd.NaT
+
+    timestamps = frame["date"].map(local_timestamp)
+    frame["date"] = timestamps.map(
+        lambda stamp: stamp.normalize().tz_localize(None) if not pd.isna(stamp) else pd.NaT
+    )
+    prices = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce")
+    valid_prices = pd.Series(
+        np.isfinite(prices.to_numpy(dtype=float, na_value=np.nan)).all(axis=1),
+        index=frame.index,
+    )
+    today = pd.Timestamp(local_now.date())
+    current_session_complete = (
+        local_now.weekday() < 5
+        and (local_now.hour * 60 + local_now.minute) >= MARKET_CLOSE_MINUTES
+    )
+    not_future_dated = timestamps.map(
+        lambda stamp: not pd.isna(stamp) and stamp <= current_time
+    )
+    completed = frame["date"].notna() & valid_prices & not_future_dated & (frame["date"] < today)
+    if current_session_complete:
+        completed |= frame["date"].eq(today) & valid_prices
+        completed &= not_future_dated
+    return (
+        frame.loc[completed]
+        .sort_values("date")
+        .drop_duplicates("date", keep="last")
+        .reset_index(drop=True)
+    )
+
+
 def daily_market_status(now: datetime) -> dict[str, Any]:
     value = now
     if value.tzinfo is None:
-        value = value.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+        value = value.replace(tzinfo=IST)
     else:
-        value = value.astimezone(ZoneInfo("Asia/Kolkata"))
+        value = value.astimezone(IST)
     minutes = value.hour * 60 + value.minute
-    weekday = value.weekday() < 5
-    open_ = weekday and minutes >= 15 * 60 + 30
+    open_ = value.weekday() < 5 and MARKET_OPEN_MINUTES <= minutes < MARKET_CLOSE_MINUTES
     reason = None
-    if not weekday:
+    if value.weekday() >= 5:
         reason = "Weekend"
-    elif minutes < 15 * 60 + 30:
-        reason = "Daily scanner is available after the 15:30 IST market close."
+    elif minutes < MARKET_OPEN_MINUTES:
+        reason = "Before NSE market hours"
+    elif minutes >= MARKET_CLOSE_MINUTES:
+        reason = "After NSE market hours"
     return {
         "open": open_,
         "current_time": value,
@@ -188,12 +245,34 @@ def run_authenticated_daily_scan(
     target_output = output_dir if output_dir is not None else paths.daily_archives
     target_output.mkdir(parents=True, exist_ok=True)
     package = importlib.import_module("kite_scanner")
-    results, failures, universe_size = package.run_daily_scan(
-        kite_client,
-        output_dir=target_output,
-        symbols=scan_symbols,
-        instruments=cached_instruments,
-    )
+    kite_client_module = importlib.import_module("kite_scanner.kite_client")
+    with _DAILY_SCAN_LOCK:
+        original_fetch_daily = implementation.fetch_daily
+        original_candle_count = kite_client_module.CANDLE_COUNT
+
+        def fetch_completed_daily(kite: Any, instrument_token: int) -> pd.DataFrame:
+            candles = original_fetch_daily(kite, instrument_token)
+            return select_completed_daily_candles(candles, now).tail(
+                original_candle_count
+            ).reset_index(drop=True)
+
+        try:
+            # Fetch the full available 90-day window before filtering, then retain
+            # the canonical strategy's original 50-candle input.
+            kite_client_module.CANDLE_COUNT = max(
+                original_candle_count + 1,
+                kite_client_module.HISTORY_DAYS,
+            )
+            implementation.fetch_daily = fetch_completed_daily
+            results, failures, universe_size = package.run_daily_scan(
+                kite_client,
+                output_dir=target_output,
+                symbols=scan_symbols,
+                instruments=cached_instruments,
+            )
+        finally:
+            implementation.fetch_daily = original_fetch_daily
+            kite_client_module.CANDLE_COUNT = original_candle_count
     summary_path = target_output / "latest" / "scan_summary.json"
     summary = {}
     if summary_path.is_file():
