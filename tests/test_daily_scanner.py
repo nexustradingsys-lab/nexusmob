@@ -1,6 +1,7 @@
 from datetime import datetime
 import json
 from pathlib import Path
+import threading
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -247,6 +248,7 @@ def test_daily_adapter_filters_current_candle_and_preserves_strategy_history(
     dates = pd.bdate_range(end="2026-11-24", periods=51)
     source = _daily_candles(dates)
     calls = {}
+    progress_updates = []
 
     monkeypatch.setattr(implementation, "fetch_daily", lambda kite, token: source.copy())
 
@@ -273,6 +275,7 @@ def test_daily_adapter_filters_current_candle_and_preserves_strategy_history(
         symbols=["AAA"],
         paths=ScannerPaths.from_env(tmp_path / "analysis", {}),
         kite_client=object(),
+        progress_callback=progress_updates.append,
     )
 
     assert calls["candle_count"] >= original_count + 1
@@ -280,6 +283,10 @@ def test_daily_adapter_filters_current_candle_and_preserves_strategy_history(
     assert calls["candles"]["date"].max() == pd.Timestamp("2026-11-23")
     assert result["summary"]["successfully_scanned"] == 1
     assert kite_client_module.CANDLE_COUNT == original_count
+    assert progress_updates == [
+        {"completed_stocks": 0, "total_stocks": 1, "active_symbol": "AAA"},
+        {"completed_stocks": 1, "total_stocks": 1, "active_symbol": None},
+    ]
 
 
 def test_daily_crossover_qualification_remains_the_canonical_strategy(monkeypatch):
@@ -319,9 +326,25 @@ def test_daily_crossover_qualification_remains_the_canonical_strategy(monkeypatc
 def test_daily_service_executes_separately_and_archives_expected_fields(tmp_path):
     seen = {}
 
-    def fake_runner(auth, provider, *, now, symbols, paths, output_dir, kite_client):
+    def fake_runner(
+        auth,
+        provider,
+        *,
+        now,
+        symbols,
+        paths,
+        output_dir,
+        kite_client,
+        progress_callback,
+    ):
         seen["symbols"] = symbols
         seen["output_dir"] = output_dir
+        seen["progress_callback"] = callable(progress_callback)
+        progress_callback({
+            "completed_stocks": 1,
+            "total_stocks": len(symbols),
+            "active_symbol": "AAA",
+        })
         latest = output_dir / "latest"
         latest.mkdir(parents=True, exist_ok=True)
         pd.DataFrame([{
@@ -378,9 +401,62 @@ def test_daily_service_executes_separately_and_archives_expected_fields(tmp_path
     assert seen["symbols"] == load_daily_symbols()
     assert len(seen["symbols"]) == 2185
     assert seen["output_dir"] == paths.daily_archives
+    assert seen["progress_callback"] is True
     assert paths.daily_archives != paths.intraday_archives
     assert service.lock_path != paths.run_state / "scanner.lock"
     assert service.history(limit=20, offset=0)["total"] == 1
+
+
+def test_daily_service_persists_progress_while_a_run_is_active(tmp_path):
+    progress_published = threading.Event()
+    allow_completion = threading.Event()
+
+    def fake_runner(
+        auth,
+        provider,
+        *,
+        now,
+        symbols,
+        paths,
+        output_dir,
+        kite_client,
+        progress_callback,
+    ):
+        progress_callback({
+            "completed_stocks": 27,
+            "total_stocks": len(symbols),
+            "active_symbol": "TCS",
+        })
+        progress_published.set()
+        if not allow_completion.wait(timeout=5):
+            raise RuntimeError("test did not release the daily scan worker")
+        return {
+            "summary": {
+                "run_id": "daily-progress-run",
+                "scan_completed_at": now.isoformat(),
+                "total_universe": len(symbols),
+                "successfully_scanned": len(symbols),
+                "failed_stocks": 0,
+                "total_signals": 0,
+                "near_miss_count": 0,
+            }
+        }
+
+    paths = ScannerPaths.from_env(tmp_path / "analysis", {})
+    service = DailyScannerService(paths, scan_runner=fake_runner, clock=lambda: OPEN_TIME)
+    provider = type("Provider", (), {"instrument_master": []})()
+    started = service.start(FakeAuth(), provider, now=OPEN_TIME)
+    try:
+        assert progress_published.wait(timeout=2)
+        status = service.status()
+        assert status["progress"] == {
+            "completed_stocks": 27,
+            "total_stocks": 2185,
+            "active_symbol": "TCS",
+        }
+    finally:
+        allow_completion.set()
+    assert _wait_for(service, started["run_id"])["status"] == "COMPLETED"
 
 
 @pytest.mark.parametrize(

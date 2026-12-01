@@ -8,7 +8,7 @@ import pytest
 from app.routes.daily_scanner_ui import DAILY_SCANNER_HTML
 
 
-def test_daily_scanner_renders_latest_candidates_without_a_javascript_error():
+def test_daily_scanner_renders_candidates_and_live_progress_without_a_javascript_error():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise the embedded daily scanner UI.")
@@ -19,6 +19,7 @@ def test_daily_scanner_renders_latest_candidates_without_a_javascript_error():
 const nodes=new Map();
 const windowListeners={};
 const requests=[];
+const intervals=[];
 class Element {
   constructor(id){this.id=id;this.listeners={};this.hidden=false;this.disabled=false;this.textContent='';this.innerHTML='';this.dataset={};}
   addEventListener(name,callback){this.listeners[name]=callback;}
@@ -27,7 +28,7 @@ class Element {
 global.document={getElementById(id){if(!nodes.has(id))nodes.set(id,new Element(id));return nodes.get(id);}};
 global.window={
   addEventListener(name,callback){windowListeners[name]=callback;},
-  setInterval(){return 1;},
+  setInterval(callback,delay){intervals.push(delay);return intervals.length;},
   clearInterval(){}
 };
 global.fetch=async url=>{
@@ -38,7 +39,10 @@ global.fetch=async url=>{
     signals:[{Symbol:'AAA',Bucket:'short_7_9','Downtrend candles':7,'Fall percentage':2.5,'Signal date':'2026-11-30','DWMA':100}],
     near_misses:[]
   })};
-  if(url==='/api/daily-scanner/status')return{ok:true,json:async()=>({current_run:null})};
+  if(url==='/api/daily-scanner/status')return{ok:true,json:async()=>({
+    current_run:{run_id:'daily-running',status:'RUNNING',universe_size:2185},
+    progress:{completed_stocks:127,total_stocks:2185,active_symbol:'TCS'}
+  })};
   if(url.startsWith('/api/daily-scanner/history'))return{ok:true,json:async()=>({total:0,limit:10,offset:0,runs:[]})};
   throw new Error('unexpected request '+url);
 };
@@ -49,7 +53,8 @@ __DAILY_SCRIPT__
   await new Promise(resolve=>setTimeout(resolve,0));
   const candidates=document.getElementById('daily-scanner-candidates').innerHTML;
   const error=document.getElementById('daily-scanner-error');
-  console.log(JSON.stringify({candidates,error:error.textContent,errorHidden:error.hidden,requests}));
+  const progress=document.getElementById('daily-scanner-progress').textContent;
+  console.log(JSON.stringify({candidates,error:error.textContent,errorHidden:error.hidden,requests,progress,intervals}));
 })().catch(error=>{console.error(error);process.exit(1);});
 """.replace("__DAILY_SCRIPT__", match.group(1))
 
@@ -63,6 +68,9 @@ __DAILY_SCRIPT__
 
     assert "AAA" in rendered["candidates"]
     assert "Fall %" in rendered["candidates"]
+    assert rendered["progress"].startswith("Processed 127 of 2185 stocks")
+    assert rendered["progress"].endswith("Current: TCS")
+    assert 2500 in rendered["intervals"]
     assert rendered["error"] == ""
     assert rendered["errorHidden"] is True
     assert not any(url.endswith("/run") for url in rendered["requests"])

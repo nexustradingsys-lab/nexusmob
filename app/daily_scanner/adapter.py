@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -237,6 +237,7 @@ def run_authenticated_daily_scan(
     paths: ScannerPaths,
     output_dir: Path | None = None,
     kite_client: Any | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     paths.ensure_writable()
     _, implementation, _ = _load_daily_scanner_package()
@@ -257,6 +258,13 @@ def run_authenticated_daily_scan(
             ) from None
 
     cached_instruments = _cached_nse_equities(provider, scan_symbols)
+    symbol_indices = {symbol: index for index, symbol in enumerate(scan_symbols)}
+    symbol_by_token = {
+        instrument["instrument_token"]: instrument["tradingsymbol"]
+        for instrument in cached_instruments
+        if instrument.get("instrument_token") is not None
+        and instrument.get("tradingsymbol") in symbol_indices
+    }
     target_output = output_dir if output_dir is not None else paths.daily_archives
     target_output.mkdir(parents=True, exist_ok=True)
     package = importlib.import_module("kite_scanner")
@@ -264,12 +272,31 @@ def run_authenticated_daily_scan(
     with _DAILY_SCAN_LOCK:
         original_fetch_daily = implementation.fetch_daily
         original_candle_count = kite_client_module.CANDLE_COUNT
+        completed_stocks = 0
+
+        def publish_progress(completed: int, active_symbol: str | None) -> None:
+            nonlocal completed_stocks
+            completed_stocks = max(completed_stocks, completed)
+            if progress_callback is not None:
+                progress_callback({
+                    "completed_stocks": completed_stocks,
+                    "total_stocks": len(scan_symbols),
+                    "active_symbol": active_symbol,
+                })
 
         def fetch_completed_daily(kite: Any, instrument_token: int) -> pd.DataFrame:
-            candles = original_fetch_daily(kite, instrument_token)
-            return select_completed_daily_candles(candles, now).tail(
-                original_candle_count
-            ).reset_index(drop=True)
+            symbol = symbol_by_token.get(instrument_token)
+            symbol_index = symbol_indices.get(symbol) if symbol is not None else None
+            if symbol_index is not None:
+                publish_progress(symbol_index, symbol)
+            try:
+                candles = original_fetch_daily(kite, instrument_token)
+                return select_completed_daily_candles(candles, now).tail(
+                    original_candle_count
+                ).reset_index(drop=True)
+            finally:
+                if symbol_index is not None:
+                    publish_progress(symbol_index + 1, None)
 
         try:
             # Fetch the full available 90-day window before filtering, then retain
@@ -285,6 +312,8 @@ def run_authenticated_daily_scan(
                 symbols=scan_symbols,
                 instruments=cached_instruments,
             )
+            if completed_stocks < len(scan_symbols):
+                publish_progress(len(scan_symbols), None)
         finally:
             implementation.fetch_daily = original_fetch_daily
             kite_client_module.CANDLE_COUNT = original_candle_count

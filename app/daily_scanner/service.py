@@ -168,6 +168,10 @@ class DailyScannerService:
     def _write_record(self, record: dict[str, Any]) -> None:
         _atomic_json(self._record_path(record["run_id"]), record)
 
+    def _update_progress(self, record: dict[str, Any], progress: dict[str, Any]) -> None:
+        record["progress"] = progress
+        self._write_record(record)
+
     def _all_records(self) -> list[dict[str, Any]]:
         records = []
         for path in self.runs_dir.glob("*.json"):
@@ -307,6 +311,7 @@ class DailyScannerService:
                 paths=self.paths,
                 output_dir=self.paths.daily_archives,
                 kite_client=kite,
+                progress_callback=lambda progress: self._update_progress(record, progress),
             )
             summary = result["summary"]
             signals = []

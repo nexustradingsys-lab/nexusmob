@@ -12,6 +12,7 @@ DAILY_SCANNER_HTML = """
   </div>
   <p class="daily-scanner-muted">Daily scans use completed candles and can run during or outside NSE market hours.</p>
   <p id="daily-scanner-run-id" class="daily-scanner-muted"></p>
+  <div id="daily-scanner-progress" class="daily-scanner-muted" aria-live="polite"></div>
   <p id="daily-scanner-error" class="daily-scanner-error" role="alert" hidden></p>
 
   <h3>Latest successful scan</h3>
@@ -161,15 +162,35 @@ DAILY_SCANNER_HTML = """
       const response=await request(api+'/status');
       const run=response.current_run;
       if(run&&run.status==='RUNNING'){
+        showError('');
+        state.active=true;
+        currentRunId=run.run_id||currentRunId;
         byId('daily-scanner-run').disabled=true;
         byId('daily-scanner-run-status').textContent='Daily scan running';
         byId('daily-scanner-run-id').textContent='Run ID: '+safe(run.run_id);
+        const progress=response.progress;
+        if(progress){
+          const completed=Number(progress.completed_stocks);
+          const completedStocks=Number.isFinite(completed)?completed:0;
+          const totalStocks=progress.total_stocks??run.universe_size??'—';
+          const activeSymbol=progress.active_symbol?' · Current: '+safe(progress.active_symbol):'';
+          byId('daily-scanner-progress').textContent=`Processed ${completedStocks} of ${safe(totalStocks)} stocks${activeSymbol}`;
+        }else{
+          byId('daily-scanner-progress').textContent='Preparing scan...';
+        }
+        if(statusTimer===null)statusTimer=window.setInterval(refreshStatus,2500);
       }else{
+        const finishedTrackedRun=currentRunId!==null&&(!run||run.run_id===currentRunId);
+        state.active=false;
         byId('daily-scanner-run').disabled=false;
         byId('daily-scanner-run-status').textContent=run?(run.status==='COMPLETED'?'Last run completed':run.status==='FAILED'?'Last run failed':'Ready'):'Ready';
         byId('daily-scanner-run-id').textContent=run?'Run ID: '+safe(run.run_id):'';
+        byId('daily-scanner-progress').textContent='';
         if(run&&run.status==='FAILED')showError(run.failure_reason||'The daily scan failed.');
         else showError('');
+        currentRunId=null;
+        if(statusTimer!==null){window.clearInterval(statusTimer);statusTimer=null;}
+        if(finishedTrackedRun){await refreshLatest();await refreshHistory();}
       }
     }catch(error){showError(error.message);}
   }
@@ -186,6 +207,7 @@ DAILY_SCANNER_HTML = """
       const run=await request(api+'/run',{method:'POST'});
       byId('daily-scanner-run-status').textContent='Daily scan running';
       byId('daily-scanner-run-id').textContent='Run ID: '+safe(run.run_id);
+      currentRunId=run.run_id||null;
     }catch(error){
       byId('daily-scanner-run-status').textContent='Scan not started';
       showError(error.message);
@@ -215,9 +237,9 @@ DAILY_SCANNER_HTML = """
   byId('daily-scanner-search').addEventListener('input',event=>{state.search=event.target.value;const run=state.latest;if(run)renderCandidates(run.signals||[],run.near_misses||[]);});
   byId('daily-scanner-history-prev').addEventListener('click',()=>{state.historyOffset=Math.max(0,state.historyOffset-state.historyLimit);refreshHistory();});
   byId('daily-scanner-history-next').addEventListener('click',()=>{if(state.historyOffset+state.historyLimit<state.historyTotal){state.historyOffset+=state.historyLimit;refreshHistory();}});
-  let initialized=false,headerTimer=null;
+  let initialized=false,headerTimer=null,statusTimer=null,currentRunId=null;
   function initializeDaily(){if(!initialized){initialized=true;headerTimer=window.setInterval(refreshHeader,15000);}refreshHeader();refreshLatest();refreshStatus();refreshHistory();}
-  function pauseDaily(){if(headerTimer!==null){window.clearInterval(headerTimer);headerTimer=null;}}
+  function pauseDaily(){if(headerTimer!==null){window.clearInterval(headerTimer);headerTimer=null;}if(statusTimer!==null){window.clearInterval(statusTimer);statusTimer=null;}}
   window.addEventListener('nexus:daily-open',initializeDaily);
   window.addEventListener('nexus:daily-close',pauseDaily);
 })();
