@@ -125,7 +125,7 @@ DAILY_SCANNER_HTML = """
   }
   function renderCandidates(signals,nearMisses){
     let rows=normalizedRows(signals,nearMisses);
-    const query=state.search.trim().toLower();
+    const query=state.search.trim().toLowerCase();
     if(query)rows=rows.filter(row=>`${row.Company} ${row.Symbol}`.toLowerCase().includes(query));
     rows=sortRows(rows,state.sortKey,state.sortDesc);
     if(!rows.length){byId('daily-scanner-candidates').innerHTML='<p class="daily-scanner-muted">No candidate results or near misses in this scan.</p>';byId('daily-scanner-details').hidden=true;return;}
