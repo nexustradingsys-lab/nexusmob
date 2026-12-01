@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.auth.zerodha import KiteAuthenticationError
 from app.daily_scanner.adapter import (
+    DAILY_STOCK_FILE,
     DailyScannerAuthenticationError,
     daily_market_status,
     load_daily_symbols,
@@ -53,10 +54,40 @@ def _wait_for(service, run_id):
     pytest.fail("Daily scanner worker did not finish.")
 
 
-def test_canonical_daily_package_loads_and_stock_universe_has_210_symbols():
-    symbols = load_daily_symbols()
-    assert len(symbols) == 210
-    assert len(set(symbols)) == 210
+def test_daily_scanner_uses_its_separate_stock_universe():
+    from app.daily_scanner.adapter import _load_daily_scanner_package
+
+    raw_symbols = json.loads(DAILY_STOCK_FILE.read_text(encoding="utf-8"))
+    daily_symbols = load_daily_symbols()
+    _, implementation, _ = _load_daily_scanner_package()
+    canonical = implementation.load_symbols()
+
+    assert len(raw_symbols) == 2186
+    assert len(daily_symbols) == 2185
+    assert len(set(daily_symbols)) == 2185
+    assert daily_symbols.count("NZDUSD") == 1
+    assert len(canonical) == 210
+    assert len(set(canonical)) == 210
+
+
+def test_daily_scanner_rejects_missing_or_invalid_separate_stock_universe(
+    monkeypatch,
+    tmp_path,
+):
+    from app.daily_scanner import adapter
+
+    stock_file = tmp_path / "stocks.json"
+    monkeypatch.setattr(adapter, "DAILY_STOCK_FILE", stock_file)
+    with pytest.raises(adapter.DailyScannerIntegrationError):
+        load_daily_symbols()
+
+    stock_file.write_text('{"symbols":["AAA"]}', encoding="utf-8")
+    with pytest.raises(adapter.DailyScannerIntegrationError):
+        load_daily_symbols()
+
+    stock_file.write_text('["AAA", " "]', encoding="utf-8")
+    with pytest.raises(adapter.DailyScannerIntegrationError):
+        load_daily_symbols()
 
 
 def test_daily_market_status_is_informational_and_reflects_exchange_hours():
@@ -344,6 +375,8 @@ def test_daily_service_executes_separately_and_archives_expected_fields(tmp_path
     assert record["archive_run_id"] == "2026-11-26_run_001"
     assert record["signals"][0]["Symbol"] == "AAA"
     assert record["near_misses"][0]["symbol"] == "BBB"
+    assert seen["symbols"] == load_daily_symbols()
+    assert len(seen["symbols"]) == 2185
     assert seen["output_dir"] == paths.daily_archives
     assert paths.daily_archives != paths.intraday_archives
     assert service.lock_path != paths.run_state / "scanner.lock"

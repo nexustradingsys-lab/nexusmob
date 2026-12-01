@@ -1,4 +1,5 @@
 import importlib
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN_MINUTES = 9 * 60 + 15
 MARKET_CLOSE_MINUTES = 15 * 60 + 30
 _DAILY_SCAN_LOCK = threading.Lock()
+DAILY_STOCK_FILE = Path(__file__).with_name("stocks.json")
 
 
 class DailyScannerIntegrationError(RuntimeError):
@@ -116,11 +118,24 @@ def _load_daily_scanner_package():
 
 
 def load_daily_symbols() -> list[str]:
-    _, implementation, _ = _load_daily_scanner_package()
-    symbols = implementation.load_symbols()
-    if not isinstance(symbols, list) or not symbols:
-        raise DailyScannerIntegrationError("The daily scanner stock universe is empty.")
-    return list(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()))
+    try:
+        payload = json.loads(DAILY_STOCK_FILE.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise DailyScannerIntegrationError(
+            "The Nexus daily scanner stock universe is missing or invalid."
+        ) from None
+    if not isinstance(payload, list) or any(
+        not isinstance(symbol, str) or not symbol.strip()
+        for symbol in payload
+    ):
+        raise DailyScannerIntegrationError(
+            "The Nexus daily scanner stock universe must be a non-empty JSON array of symbols."
+        )
+    symbols = [symbol.strip().upper() for symbol in payload]
+    unique_symbols = list(dict.fromkeys(symbols))
+    if not unique_symbols:
+        raise DailyScannerIntegrationError("The Nexus daily scanner stock universe is empty.")
+    return unique_symbols
 
 
 def select_completed_daily_candles(candles: pd.DataFrame, now: datetime) -> pd.DataFrame:

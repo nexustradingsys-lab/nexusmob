@@ -33,6 +33,7 @@ include = ["app*", "kite_scanner*"]
 
 [tool.setuptools.package-data]
 kite_scanner = ["stocks.json"]
+"app.daily_scanner" = ["stocks.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
