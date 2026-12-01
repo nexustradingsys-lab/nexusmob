@@ -15,9 +15,9 @@ def test_container_packages_canonical_scanner_and_persistent_storage():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
     assert build["additional_contexts"]["kite_scanner"] == (
-        "${KITE_SCANNER_BUILD_CONTEXT:-../kite-scanner/kite_scanner}"
+        "${KITE_SCANNER_BUILD_CONTEXT:-../kite-scanner}"
     )
-    assert "COPY --from=kite_scanner . ./kite_scanner" in dockerfile
+    assert "COPY --from=kite_scanner kite_scanner/ ./kite_scanner/" in dockerfile
     assert "kite_scanner*" in project["tool"]["setuptools"]["packages"]["find"]["include"]
     assert "stocks.json" in project["tool"]["setuptools"]["package-data"]["kite_scanner"]
     assert "USER 10001:10001" in dockerfile

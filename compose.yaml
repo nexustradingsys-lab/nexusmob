@@ -3,7 +3,7 @@ services:
     build:
       context: .
       additional_contexts:
-        kite_scanner: ${KITE_SCANNER_BUILD_CONTEXT:-../kite-scanner/kite_scanner}
+        kite_scanner: ${KITE_SCANNER_BUILD_CONTEXT:-../kite-scanner}
     image: nexus-mobile:local
     container_name: nexus-mobile
     restart: unless-stopped

@@ -18,6 +18,7 @@ from app.auth.zerodha import (
     KiteLoginStateError,
 )
 from app.config import settings
+from app.routes.daily_scanner_ui import DAILY_SCANNER_HTML
 from app.routes.intraday_scanner_ui import INTRADAY_SCANNER_HTML
 from app.routes.jarvis_ui import JARVIS_HOME_HTML, JARVIS_HOME_SCRIPT, JARVIS_STYLES
 from app.security import safe_error
@@ -225,6 +226,15 @@ MOBILE_HTML = (
   </div>
   <div class="workspace-content">"""
     + INTRADAY_SCANNER_HTML
+    + """</div>
+</main>
+<main id="daily-screen" class="workspace" hidden>
+  <div class="workspace-top">
+    <button class="nexus-button" type="button" data-home aria-label="Back to Nexus home">← HOME</button>
+    <div><h1 class="workspace-title">DAILY SCANNER</h1><p class="workspace-description">Heikin-Ashi DWMA crossover discovery across the NSE universe.</p></div>
+  </div>
+  <div class="workspace-content">"""
+    + DAILY_SCANNER_HTML
     + """</div>
 </main>
 <footer class="nexus-footer">NEXUS · TRADING INTELLIGENCE</footer>

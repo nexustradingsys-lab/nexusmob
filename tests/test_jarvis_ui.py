@@ -28,6 +28,9 @@ def test_mobile_page_has_authenticated_home_and_preserves_existing_workflows():
         'id="mission-nav"',
         "STAGE OPERATIONS",
         "INTRADAY SCANNER",
+        "MISSION 03",
+        "DAILY SCANNER",
+        'id="daily-screen"',
         'id="telemetry-nifty"',
         'id="telemetry-banknifty"',
         "DATA UNAVAILABLE",
@@ -81,7 +84,7 @@ class Element {
   setAttribute(name,value) { this.attributes[name]=value; }
   click() { if(this.listeners.click) return this.listeners.click(); }
 }
-const cards=['stage-operations','intraday-scanner'].map(name=>{const el=new Element(name);el.dataset.openScreen=name;return el;});
+const cards=['stage-operations','intraday-scanner','daily-scanner'].map(name=>{const el=new Element(name);el.dataset.openScreen=name;return el;});
 const backs=[new Element('back')];
 global.document={
   hidden:false,

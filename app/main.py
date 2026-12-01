@@ -10,10 +10,12 @@ from app.automation.run_manager import RunManager
 from app.automation.sop_context import SopContextProvider
 from app.auth.zerodha import KiteAuthSession
 from app.config import settings
+from app.daily_scanner.service import DailyScannerService
 from app.intraday_scanner.service import ScannerService
 from app.intraday_scanner.settings import ScannerPaths
 from app.logging_config import configure_logging
 from app.routes.automation import router as automation_router
+from app.routes.daily_scanner import router as daily_scanner_router
 from app.routes.intraday_scanner import router as intraday_scanner_router
 from app.routes.mobile import router
 
@@ -24,9 +26,9 @@ logger = logging.getLogger("nexus_mobile.request")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.run_manager = RunManager(settings.analysis_runs_path)
-    app.state.intraday_scanner_service = ScannerService(
-        ScannerPaths.from_env(settings.analysis_runs_path)
-    )
+    scanner_paths = ScannerPaths.from_env(settings.analysis_runs_path)
+    app.state.intraday_scanner_service = ScannerService(scanner_paths)
+    app.state.daily_scanner_service = DailyScannerService(scanner_paths)
     app.state.sop_context_provider = SopContextProvider()
     app.state.kite_provider = None
     auth_session = KiteAuthSession(settings)
@@ -53,6 +55,7 @@ async def lifespan(app: FastAPI):
     app.state.kite_provider = None
     app.state.run_manager = None
     app.state.intraday_scanner_service = None
+    app.state.daily_scanner_service = None
     app.state.sop_context_provider = None
 
 
@@ -66,6 +69,7 @@ app = FastAPI(
 app.include_router(router)
 app.include_router(automation_router)
 app.include_router(intraday_scanner_router)
+app.include_router(daily_scanner_router)
 
 
 @app.middleware("http")
