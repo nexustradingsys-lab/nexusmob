@@ -315,11 +315,17 @@ class DailyScannerService:
             )
             summary = result["summary"]
             signals = []
-            for filename in (
-                "scan_results_short_7_9.csv",
-                "scan_results_medium_10_15.csv",
-                "scan_results_long_16_plus.csv",
-            ):
+            confirmed_report = self.paths.daily_archives / "latest" / "scan_results_confirmed.csv"
+            filenames = (
+                ("scan_results_confirmed.csv",)
+                if confirmed_report.is_file()
+                else (
+                    "scan_results_short_7_9.csv",
+                    "scan_results_medium_10_15.csv",
+                    "scan_results_long_16_plus.csv",
+                )
+            )
+            for filename in filenames:
                 signals.extend(_csv_records(self.paths.daily_archives / "latest" / filename))
             near_misses = _csv_records(self.paths.daily_archives / "latest" / "scan_near_misses.csv")
             failures = _csv_records(self.paths.daily_archives / "latest" / "scan_failures.csv")

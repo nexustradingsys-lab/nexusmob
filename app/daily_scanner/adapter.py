@@ -1,9 +1,11 @@
 import importlib
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 import sys
+import tempfile
 import threading
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -24,6 +26,27 @@ MARKET_OPEN_MINUTES = 9 * 60 + 15
 MARKET_CLOSE_MINUTES = 15 * 60 + 30
 _DAILY_SCAN_LOCK = threading.Lock()
 DAILY_STOCK_FILE = Path(__file__).with_name("stocks.json")
+CONFIRMED_SIGNAL_COLUMNS = [
+    "Symbol",
+    "Bucket",
+    "Downtrend candles",
+    "Fall percentage",
+    "Signal date",
+    "HA Open",
+    "HA Close",
+    "DWMA",
+    "Percentage above MA",
+    "Body crossover",
+    "Breakout candle date",
+    "Breakout HA Open",
+    "Breakout HA Close",
+    "Breakout DWMA",
+    "Confirmation candle date",
+    "Confirmation candle timestamp",
+    "Confirmation HA Close",
+    "Previous breakout candle HA close",
+    "Confirmation result",
+]
 
 
 class DailyScannerIntegrationError(RuntimeError):
@@ -207,6 +230,164 @@ def daily_market_status(now: datetime) -> dict[str, Any]:
     }
 
 
+def qualify_daily_confirmation(indicator_frame: pd.DataFrame) -> dict[str, Any] | None:
+    required = {"date", "open", "high", "close", "ma"}
+    if len(indicator_frame) < 2 or not required.issubset(indicator_frame.columns):
+        return None
+
+    setup = indicator_frame.iloc[-2]
+    confirmation = indicator_frame.iloc[-1]
+    try:
+        setup_date = pd.Timestamp(setup["date"])
+        confirmation_date = pd.Timestamp(confirmation["date"])
+        if setup_date.tzinfo is not None:
+            setup_date = setup_date.tz_convert(IST).tz_localize(None)
+        if confirmation_date.tzinfo is not None:
+            confirmation_date = confirmation_date.tz_convert(IST).tz_localize(None)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        pd.isna(setup_date)
+        or pd.isna(confirmation_date)
+        or confirmation_date <= setup_date
+    ):
+        return None
+
+    values = (
+        setup["open"],
+        setup["high"],
+        setup["close"],
+        setup["ma"],
+        confirmation["close"],
+        confirmation["ma"],
+    )
+    try:
+        setup_open, setup_high, setup_close, setup_ma, confirmation_close, confirmation_ma = (
+            float(value) for value in values
+        )
+    except (TypeError, ValueError):
+        return None
+    numeric_values = (
+        setup_open,
+        setup_high,
+        setup_close,
+        setup_ma,
+        confirmation_close,
+        confirmation_ma,
+    )
+    if not np.isfinite(numeric_values).all():
+        return None
+
+    indicators = importlib.import_module("kite_scanner.indicators")
+    if not indicators.is_strict_body_crossover(setup_open, setup_close, setup_ma):
+        return None
+    if confirmation_close <= setup_high:
+        return None
+
+    return {
+        "Breakout candle date": setup_date.date().isoformat(),
+        "Breakout HA Open": round(setup_open, 2),
+        "Breakout HA Close": round(setup_close, 2),
+        "Breakout DWMA": round(setup_ma, 2),
+        "Confirmation candle date": confirmation_date.date().isoformat(),
+        "Confirmation candle timestamp": confirmation_date.isoformat(),
+        "Confirmation HA Close": round(confirmation_close, 2),
+        "Previous breakout candle HA close": round(setup_close, 2),
+        "Confirmation result": True,
+    }
+
+
+def classify_daily_setup(
+    raw: pd.DataFrame,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if raw.empty:
+        return None, None
+
+    indicators = importlib.import_module("kite_scanner.indicators")
+    config = importlib.import_module("kite_scanner.config")
+    if len(raw) < config.CANDLE_COUNT:
+        return None, None
+
+    frame = indicators.to_heikin_ashi(raw)
+    frame["ma"] = indicators.dwma(frame["close"], config.MA_LENGTH)
+    signal = qualify_daily_confirmation(frame)
+    if signal is None:
+        return None, None
+
+    setup_index = len(frame) - 2
+    streak = 0
+    for index in range(setup_index - 1, -1, -1):
+        row = frame.iloc[index]
+        if pd.isna(row["ma"]) or row["close"] > row["ma"]:
+            break
+        streak += 1
+
+    legacy_bucket = indicators.bucket_for(streak)
+    confirmation = frame.iloc[-1]
+    window = frame.iloc[max(0, setup_index - streak - 1):setup_index]
+    peak = float(window["high"].max()) if not window.empty else 0.0
+    trough = float(window["low"].min()) if not window.empty else 0.0
+    fall_percentage = round((peak - trough) / peak * 100, 2) if peak > 0 else 0.0
+    confirmation_close = float(confirmation["close"])
+    confirmation_ma = float(confirmation["ma"])
+    signal.update({
+        "Bucket": legacy_bucket,
+        "Downtrend candles": streak,
+        "Fall percentage": fall_percentage,
+        "Signal date": signal["Confirmation candle date"],
+        "HA Open": round(float(confirmation["open"]), 2),
+        "HA Close": round(confirmation_close, 2),
+        "DWMA": round(confirmation_ma, 2),
+        "Percentage above MA": round((confirmation_close / confirmation_ma - 1) * 100, 2),
+        "Body crossover": True,
+    })
+    return signal, None
+
+
+def _write_confirmed_signal_report(
+    output_dir: Path,
+    results: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> None:
+    frame = pd.DataFrame(results).reindex(columns=CONFIRMED_SIGNAL_COLUMNS)
+    destinations = [
+        output_dir / "latest" / "scan_results_confirmed.csv",
+        output_dir / "scan_results_confirmed.csv",
+    ]
+    run_id = str(summary.get("run_id", ""))
+    run_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})_run_(\d+)", run_id)
+    if run_match:
+        scan_date, run_number = run_match.groups()
+        try:
+            datetime.strptime(scan_date, "%Y-%m-%d")
+        except ValueError:
+            pass
+        else:
+            archive = output_dir / "history" / scan_date / f"run_{int(run_number):03d}"
+            if archive.is_dir():
+                destinations.append(archive / "scan_results_confirmed.csv")
+
+    for destination in destinations:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                suffix=".tmp",
+                prefix=f".{destination.name}.",
+                dir=destination.parent,
+                delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+            frame.to_csv(temporary_path, index=False)
+            os.replace(temporary_path, destination)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
+
+
 def _cached_nse_equities(
     provider: ZerodhaMarketDataProvider,
     symbols: list[str],
@@ -271,6 +452,7 @@ def run_authenticated_daily_scan(
     kite_client_module = importlib.import_module("kite_scanner.kite_client")
     with _DAILY_SCAN_LOCK:
         original_fetch_daily = implementation.fetch_daily
+        original_classify_setup = implementation.classify_setup
         original_candle_count = kite_client_module.CANDLE_COUNT
         completed_stocks = 0
 
@@ -306,6 +488,7 @@ def run_authenticated_daily_scan(
                 kite_client_module.HISTORY_DAYS,
             )
             implementation.fetch_daily = fetch_completed_daily
+            implementation.classify_setup = classify_daily_setup
             results, failures, universe_size = package.run_daily_scan(
                 kite_client,
                 output_dir=target_output,
@@ -316,12 +499,13 @@ def run_authenticated_daily_scan(
                 publish_progress(len(scan_symbols), None)
         finally:
             implementation.fetch_daily = original_fetch_daily
+            implementation.classify_setup = original_classify_setup
             kite_client_module.CANDLE_COUNT = original_candle_count
     summary_path = target_output / "latest" / "scan_summary.json"
     summary = {}
     if summary_path.is_file():
-        import json
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    _write_confirmed_signal_report(target_output, results, summary)
     summary.setdefault("total_universe", universe_size)
     summary.setdefault("successfully_scanned", universe_size - len(failures))
     summary.setdefault("failed_stocks", len(failures))
