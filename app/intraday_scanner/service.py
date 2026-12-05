@@ -161,10 +161,57 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return None
 
 
-def _csv_records(path: Path) -> list[dict[str, Any]]:
+def _normalize_candidate_directions(frame: pd.DataFrame) -> pd.DataFrame:
+    normalized = frame.copy()
+    if "direction" not in normalized:
+        normalized["direction"] = None
+    required = {
+        "setup_ha_open",
+        "setup_dwma",
+        "setup_ha_close",
+        "setup_ha_high",
+        "confirmation_ha_close",
+        "setup_candle_time",
+        "confirmation_candle_time",
+    }
+    if normalized.empty or not required.issubset(normalized.columns):
+        return normalized
+    setup_open = pd.to_numeric(normalized["setup_ha_open"], errors="coerce")
+    setup_ma = pd.to_numeric(normalized["setup_dwma"], errors="coerce")
+    setup_close = pd.to_numeric(normalized["setup_ha_close"], errors="coerce")
+    setup_high = pd.to_numeric(normalized["setup_ha_high"], errors="coerce")
+    confirmation_close = pd.to_numeric(
+        normalized["confirmation_ha_close"],
+        errors="coerce",
+    )
+    setup_time = pd.to_datetime(normalized["setup_candle_time"], errors="coerce", utc=True)
+    confirmation_time = pd.to_datetime(
+        normalized["confirmation_candle_time"],
+        errors="coerce",
+        utc=True,
+    )
+    verified_long = (
+        (setup_open < setup_ma)
+        & (setup_close > setup_ma)
+        & (confirmation_close > setup_high)
+        & ((confirmation_time - setup_time) == pd.Timedelta(minutes=15))
+        & (confirmation_time.dt.date == setup_time.dt.date)
+    )
+    missing_direction = normalized["direction"].isna() | normalized["direction"].eq("")
+    normalized.loc[missing_direction & verified_long, "direction"] = "LONG"
+    return normalized
+
+
+def _csv_records(
+    path: Path,
+    *,
+    normalize_directions: bool = False,
+) -> list[dict[str, Any]]:
     if not path.is_file():
         raise ScannerServiceError("The completed scanner archive is incomplete.")
     frame = pd.read_csv(path)
+    if normalize_directions:
+        frame = _normalize_candidate_directions(frame)
     frame = frame.astype(object).where(pd.notna(frame), None)
     return jsonable_encoder(frame.to_dict(orient="records"))
 
@@ -198,6 +245,13 @@ class ScannerService:
         record = _read_json(self._record_path(run_id))
         if record is None:
             raise ScannerRunNotFoundError("Scanner run was not found.")
+        for key in ("candidates", "candle_pairs"):
+            rows = record.get(key)
+            if isinstance(rows, list) and rows:
+                frame = _normalize_candidate_directions(pd.DataFrame(rows))
+                record[key] = frame.astype(object).where(pd.notna(frame), None).to_dict(
+                    orient="records"
+                )
         return record
 
     def _write_record(self, record: dict[str, Any]) -> None:
@@ -301,6 +355,10 @@ class ScannerService:
                 "latest_completed_candle": None,
                 "qualifying_stock_count": 0,
                 "qualifying_candle_pair_count": 0,
+                "long_signal_stocks": 0,
+                "short_signal_stocks": 0,
+                "long_signal_candles": 0,
+                "short_signal_candles": 0,
                 "progress": {
                     "completed_stocks": 0,
                     "total_stocks": len(symbols),
@@ -383,8 +441,14 @@ class ScannerService:
                 / str(summary["scan_date"])
                 / f"run_{int(str(summary['run_id']).rsplit('_', 1)[1]):03d}"
             )
-            candidates = _csv_records(archive_dir / "intraday_stock_summary.csv")
-            candle_pairs = _csv_records(archive_dir / "intraday_signals.csv")
+            candidates = _csv_records(
+                archive_dir / "intraday_stock_summary.csv",
+                normalize_directions=True,
+            )
+            candle_pairs = _csv_records(
+                archive_dir / "intraday_signals.csv",
+                normalize_directions=True,
+            )
             failures = _csv_records(archive_dir / "intraday_failures.csv")
             complete = (
                 int(summary.get("successfully_scanned", 0)) == int(summary.get("total_universe", -1))
@@ -405,6 +469,10 @@ class ScannerService:
                 "latest_completed_candle": summary.get("latest_completed_candle"),
                 "qualifying_stock_count": int(summary.get("unique_signal_stocks", 0)),
                 "qualifying_candle_pair_count": int(summary.get("total_signal_candles", 0)),
+                "long_signal_stocks": int(summary.get("long_signal_stocks", 0)),
+                "short_signal_stocks": int(summary.get("short_signal_stocks", 0)),
+                "long_signal_candles": int(summary.get("long_signal_candles", 0)),
+                "short_signal_candles": int(summary.get("short_signal_candles", 0)),
                 "diagnostics": result.get("diagnostics", []),
                 "candidates": candidates,
                 "candle_pairs": candle_pairs,
@@ -467,6 +535,10 @@ class ScannerService:
                 "latest_completed_candle",
                 "qualifying_stock_count",
                 "qualifying_candle_pair_count",
+                "long_signal_stocks",
+                "short_signal_stocks",
+                "long_signal_candles",
+                "short_signal_candles",
                 "failure_reason",
             )
         }

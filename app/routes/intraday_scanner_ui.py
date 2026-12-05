@@ -39,7 +39,7 @@ INTRADAY_SCANNER_HTML = """
   </div>
 </section>
 <style>
-.scanner-panel h2{margin-top:0}.scanner-meta,.scanner-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:12px 0}.scanner-meta span,.scanner-metric,.scanner-card,.scanner-candle{border:1px solid #d7dde3;border-radius:6px;padding:10px;background:#fbfcfd}.scanner-actions{align-items:center}.scanner-actions button{min-height:44px}.scanner-muted{color:#53616d;font-size:.92rem}.scanner-error{color:#9e2525;background:#fff0f0;border:1px solid #e8b6b6;border-radius:6px;padding:10px}.scanner-cards,.scanner-history{display:grid;gap:8px}.scanner-card{width:100%;text-align:left;color:#18212b;background:#fff}.scanner-card[aria-pressed=true]{border-color:#174d67;box-shadow:0 0 0 2px #174d6730}.scanner-card-title{font-weight:700}.scanner-card small{display:block;color:#53616d;margin-top:4px}.scanner-table-wrap{overflow-x:auto}.scanner-table{width:100%;border-collapse:collapse;font-size:.9rem}.scanner-table th,.scanner-table td{padding:9px 7px;border-bottom:1px solid #d7dde3;text-align:left;white-space:nowrap}.scanner-table th button{padding:5px;color:#18212b;background:#eef2f5;border:0}.scanner-verification{margin-top:14px}.scanner-candle-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.scanner-candle h4{margin:0 0 8px}.scanner-candle dl{display:grid;grid-template-columns:auto 1fr;gap:5px 9px;margin:0;font-size:.9rem}.scanner-candle dt{color:#53616d}.scanner-candle dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}.scanner-breakout{margin-top:10px;padding:10px;background:#eef4f7;border-radius:6px}.scanner-history-row{display:flex;justify-content:space-between;align-items:center;gap:10px}.scanner-history-row button{flex:1;text-align:left;background:#fff;color:#18212b}.scanner-history-row button[aria-current=true]{border-color:#174d67}.scanner-sort{cursor:pointer}@media(max-width:520px){.scanner-candle-grid{grid-template-columns:1fr}.scanner-actions{align-items:stretch}.scanner-actions button{width:100%}.scanner-meta{grid-template-columns:1fr 1fr}}
+.scanner-panel h2{margin-top:0}.scanner-meta,.scanner-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:12px 0}.scanner-meta span,.scanner-metric,.scanner-card,.scanner-candle{border:1px solid #d7dde3;border-radius:6px;padding:10px;background:#fbfcfd}.scanner-actions{align-items:center}.scanner-actions button{min-height:44px}.scanner-muted{color:#53616d;font-size:.92rem}.scanner-error{color:#9e2525;background:#fff0f0;border:1px solid #e8b6b6;border-radius:6px;padding:10px}.scanner-cards,.scanner-history{display:grid;gap:8px}.scanner-card{width:100%;text-align:left;color:#18212b;background:#fff}.scanner-card[aria-pressed=true]{border-color:#174d67;box-shadow:0 0 0 2px #174d6730}.scanner-card-title{font-weight:700}.scanner-card small{display:block;color:#53616d;margin-top:4px}.scanner-table-wrap{overflow-x:auto}.scanner-table{width:100%;border-collapse:collapse;font-size:.9rem}.scanner-table th,.scanner-table td{padding:9px 7px;border-bottom:1px solid #d7dde3;text-align:left;white-space:nowrap}.scanner-table th button{padding:5px;color:#18212b;background:#eef2f5;border:0}.scanner-verification{margin-top:14px}.scanner-candle-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.scanner-candle h4{margin:0 0 8px}.scanner-candle dl{display:grid;grid-template-columns:auto 1fr;gap:5px 9px;margin:0;font-size:.9rem}.scanner-candle dt{color:#53616d}.scanner-candle dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}.scanner-breakout{margin-top:10px;padding:10px;background:#eef4f7;border-radius:6px}.scanner-direction{display:inline-block;padding:3px 8px;border-radius:999px;font-size:.78rem;font-weight:700;letter-spacing:.03em}.scanner-direction-long{color:#175b38;background:#e6f4eb;border:1px solid #a9d7b8}.scanner-direction-short{color:#8a3030;background:#fbeaea;border:1px solid #e5b3b3}.scanner-history-row{display:flex;justify-content:space-between;align-items:center;gap:10px}.scanner-history-row button{flex:1;text-align:left;background:#fff;color:#18212b}.scanner-history-row button[aria-current=true]{border-color:#174d67}.scanner-sort{cursor:pointer}@media(max-width:520px){.scanner-candle-grid{grid-template-columns:1fr}.scanner-actions{align-items:stretch}.scanner-actions button{width:100%}.scanner-meta{grid-template-columns:1fr 1fr}}
 </style>
 <script>
 (() => {
@@ -51,8 +51,9 @@ INTRADAY_SCANNER_HTML = """
       symbol: { type: 'text', value: row => row.symbol },
       setup_candle_time: { type: 'date', value: row => row.setup_candle_time },
       confirmation_candle_time: { type: 'date', value: row => row.confirmation_candle_time || row.latest_signal_time },
-      confirmation_minus_setup_high_pct: { type: 'number', value: row => row.confirmation_minus_setup_high_pct },
-      confirmation_minus_setup_high_points: { type: 'number', value: row => row.confirmation_minus_setup_high_points },
+      direction: { type: 'direction', value: row => row.direction },
+      confirmation_minus_setup_high_pct: { type: 'number', value: row => row.breakout_pct ?? row.confirmation_minus_setup_high_pct },
+      confirmation_minus_setup_high_points: { type: 'number', value: row => row.breakout_points ?? row.confirmation_minus_setup_high_points },
       details: { type: 'text', value: row => row.symbol }
     };
     function comparable(value, type) {
@@ -64,6 +65,9 @@ INTRADAY_SCANNER_HTML = """
       if(type === 'date') {
         const timestamp = Date.parse(value);
         return Number.isFinite(timestamp) ? timestamp : null;
+      }
+      if(type === 'direction') {
+        return ({LONG:0,SHORT:1})[String(value).toUpperCase()] ?? null;
       }
       return String(value);
     }
@@ -121,6 +125,8 @@ INTRADAY_SCANNER_HTML = """
       ${metric('Insufficient history',summary.insufficient_history)}
       ${metric('Unique qualifying stocks',summary.qualifying_stock_count ?? summary.unique_signal_stocks)}
       ${metric('Qualifying candle pairs',summary.qualifying_candle_pair_count ?? summary.total_signal_candles)}
+      ${metric('Long signal stocks',summary.long_signal_stocks ?? (run && run.long_signal_stocks))}
+      ${metric('Short signal stocks',summary.short_signal_stocks ?? (run && run.short_signal_stocks))}
       ${metric('Latest completed candle',formatDate(summary.latest_completed_candle))}
     </div>`;
     byId('scanner-last-scan').textContent=formatDate(run && (run.finished_at || summary.scan_completed_at || summary.scan_time));
@@ -135,12 +141,13 @@ INTRADAY_SCANNER_HTML = """
     const rows=candidateSorting.sort(candidates,state.sortKey,state.sortDesc);
     const sortButton=(key,label)=>`<button class="scanner-sort" type="button" data-sort-key="${key}" aria-label="${key==='details'?'Sort details by NSE symbol':'Sort by '+label}">${label}${state.sortKey===key?' '+(state.sortDesc?'▼':'▲'):''}</button>`;
     byId('scanner-candidates').innerHTML=`<div class="scanner-table-wrap"><table class="scanner-table"><thead><tr>
-      <th>${sortButton('company_name','Company')}</th><th>${sortButton('symbol','NSE Symbol')}</th><th>${sortButton('setup_candle_time','Setup time')}</th><th>${sortButton('confirmation_candle_time','Confirmation time')}</th>
+      <th>${sortButton('company_name','Company')}</th><th>${sortButton('symbol','NSE Symbol')}</th><th>${sortButton('direction','Direction')}</th><th>${sortButton('setup_candle_time','Setup time')}</th><th>${sortButton('confirmation_candle_time','Confirmation time')}</th>
       <th>${sortButton('confirmation_minus_setup_high_pct','Breakout %')}</th><th>${sortButton('confirmation_minus_setup_high_points','Breakout pts')}</th><th>${sortButton('details','Details')}</th>
       </tr></thead><tbody>${rows.map((row,index)=>`<tr>
         <td>${escapeHtml(row.company_name||row.symbol)}</td><td>${escapeHtml(row.symbol)}</td>
+        <td>${row.direction==='LONG'||row.direction==='SHORT'?`<span class="scanner-direction scanner-direction-${row.direction.toLowerCase()}">${row.direction}</span>`:'—'}</td>
         <td>${escapeHtml(formatDate(row.setup_candle_time))}</td><td>${escapeHtml(formatDate(row.confirmation_candle_time||row.latest_signal_time))}</td>
-        <td>${escapeHtml(number(row.confirmation_minus_setup_high_pct))}%</td><td>${escapeHtml(number(row.confirmation_minus_setup_high_points))}</td>
+        <td>${escapeHtml(number(row.breakout_pct ?? row.confirmation_minus_setup_high_pct))}%</td><td>${escapeHtml(number(row.breakout_points ?? row.confirmation_minus_setup_high_points))}</td>
         <td><button type="button" data-candidate-symbol="${escapeHtml(row.symbol)}" data-candidate-index="${index}" aria-label="Inspect ${escapeHtml(row.symbol)}">Inspect</button></td>
       </tr>`).join('')}</tbody></table></div>`;
     byId('scanner-candidates').querySelectorAll('.scanner-sort').forEach(button=>button.addEventListener('click',()=>{
@@ -164,12 +171,18 @@ INTRADAY_SCANNER_HTML = """
   function renderVerification(row) {
     if(!row || !row.setup_candle_time) { byId('scanner-verification').hidden=true; return; }
     byId('scanner-verification').hidden=false;
+    const isShort=row.direction==='SHORT';
+    const isLong=row.direction==='LONG';
+    const setupLevelLabel=isShort?'Setup HA Low':isLong?'Setup HA High':'Breakout reference';
+    const setupLevel=isShort?row.setup_ha_low:isLong?row.setup_ha_high:null;
+    const breakoutPoints=row.breakout_points ?? (isShort?row.confirmation_minus_setup_low_points:isLong?row.confirmation_minus_setup_high_points:null);
+    const breakoutPct=row.breakout_pct ?? (isShort?row.confirmation_minus_setup_low_pct:isLong?row.confirmation_minus_setup_high_pct:null);
     byId('scanner-candle-details').innerHTML=`<div class="scanner-candle-grid">
       ${candleBlock('SETUP CANDLE','setup',row)}
       ${candleBlock('CONFIRMATION CANDLE','confirmation',row)}
-    </div><div class="scanner-breakout"><strong>BREAKOUT</strong><br>
-      Setup HA High: ${escapeHtml(number(row.setup_ha_high))} · Confirmation HA Close: ${escapeHtml(number(row.confirmation_ha_close))}<br>
-      Difference: ${escapeHtml(number(row.confirmation_minus_setup_high_points))} points (${escapeHtml(number(row.confirmation_minus_setup_high_pct))}%)
+    </div><div class="scanner-breakout"><strong>${escapeHtml(row.direction||'DIRECTION UNAVAILABLE')} BREAKOUT</strong><br>
+      ${escapeHtml(setupLevelLabel)}: ${escapeHtml(setupLevel)} · Confirmation HA Close: ${escapeHtml(number(row.confirmation_ha_close))}<br>
+      Difference: ${escapeHtml(number(breakoutPoints))} points (${escapeHtml(number(breakoutPct))}%)
     </div>`;
   }
   async function refreshLatest() {

@@ -48,6 +48,11 @@ SETUP_CONFIRMATION = {
     "confirmation_dwma": 100.7,
     "confirmation_minus_setup_high_points": 1.2,
     "confirmation_minus_setup_high_pct": 1.18,
+    "direction": "LONG",
+    "breakout_points": 1.2,
+    "breakout_pct": 1.18,
+    "confirmation_minus_setup_low_points": None,
+    "confirmation_minus_setup_low_pct": None,
 }
 
 
@@ -126,13 +131,28 @@ class FakeScannerRunner:
             "total_signal_candles": len(self.pairs),
             "successfully_evaluated": scanned - 3,
             "api_failures": self.api_failures,
+            "long_signal_stocks": len({
+                row["symbol"] for row in self.candidates
+                if row.get("direction") == "LONG"
+            }),
+            "short_signal_stocks": len({
+                row["symbol"] for row in self.candidates
+                if row.get("direction") == "SHORT"
+            }),
+            "long_signal_candles": sum(
+                row.get("direction") == "LONG" for row in self.pairs
+            ),
+            "short_signal_candles": sum(
+                row.get("direction") == "SHORT" for row in self.pairs
+            ),
         }
         archive_dir = output_dir / "history" / summary["scan_date"] / "run_001"
         archive_dir.mkdir(parents=True, exist_ok=True)
-        candidate_columns = [
+        candidate_columns = list(dict.fromkeys([
             "scan_date", "symbol", "company_name", "total_signal_candles",
             "latest_signal_time", "setup_candle_time", "confirmation_candle_time",
-        ]
+            *SETUP_CONFIRMATION.keys(),
+        ]))
         pair_columns = [
             "scan_date", "symbol", "company_name", "candle_time",
             *SETUP_CONFIRMATION.keys(),
@@ -159,6 +179,7 @@ class FakeScannerRunner:
 
 def _candidate():
     return {
+        **SETUP_CONFIRMATION,
         "scan_date": "2026-11-20",
         "symbol": "AAA",
         "company_name": "Alpha Company",
@@ -210,6 +231,12 @@ def test_background_run_persists_archive_and_exact_candle_pair(tmp_path):
     assert record["successfully_evaluated"] == 207
     assert record["qualifying_stock_count"] == 1
     assert record["qualifying_candle_pair_count"] == 1
+    assert record["long_signal_stocks"] == 1
+    assert record["short_signal_stocks"] == 0
+    assert record["long_signal_candles"] == 1
+    assert record["short_signal_candles"] == 0
+    assert record["candidates"][0]["direction"] == "LONG"
+    assert record["candle_pairs"][0]["direction"] == "LONG"
     assert record["candle_pairs"][0]["setup_candle_time"] == SETUP_CONFIRMATION["setup_candle_time"]
     assert record["candle_pairs"][0]["setup_ha_open"] == SETUP_CONFIRMATION["setup_ha_open"]
     assert record["candle_pairs"][0]["setup_dwma"] == SETUP_CONFIRMATION["setup_dwma"]
@@ -388,8 +415,38 @@ def test_api_endpoints_start_status_latest_history_and_detail(tmp_path, monkeypa
         latest = client.get("/api/intraday-scanner/latest")
         assert latest.status_code == 200
         assert latest.json()["candle_pairs"][0]["setup_ha_high"] == SETUP_CONFIRMATION["setup_ha_high"]
+        assert latest.json()["candle_pairs"][0]["direction"] == "LONG"
         assert client.get("/api/intraday-scanner/history?limit=1").json()["total"] == 1
         assert client.get(f"/api/intraday-scanner/history/{run_id}").json()["run_id"] == run_id
+
+
+def test_legacy_api_records_infer_only_verified_long_candidates(tmp_path):
+    service = _service(tmp_path, FakeScannerRunner())
+    verified_long = {
+        key: value for key, value in SETUP_CONFIRMATION.items()
+        if key != "direction"
+    }
+    unclassified = {
+        "symbol": "UNKNOWN",
+        "setup_ha_open": None,
+        "setup_candle_time": None,
+        "confirmation_candle_time": None,
+    }
+    run_id = "a" * 32
+    service._write_record({
+        "run_id": run_id,
+        "status": "COMPLETED",
+        "started_at": OPEN_TIME.isoformat(),
+        "candidates": [verified_long, unclassified],
+        "candle_pairs": [verified_long, unclassified],
+    })
+
+    record = service.get_run(run_id)
+
+    assert record["candidates"][0]["direction"] == "LONG"
+    assert record["candle_pairs"][0]["direction"] == "LONG"
+    assert record["candidates"][1]["direction"] is None
+    assert record["candle_pairs"][1]["direction"] is None
 
 
 def test_api_auth_expiry_market_closed_and_remote_access_are_safe(tmp_path, monkeypatch):

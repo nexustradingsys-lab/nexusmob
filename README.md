@@ -27,6 +27,8 @@ The Nexus daily scanner uses its independent symbol list at `app/daily_scanner/s
 
 Each scanner service UUID has its own `intraday/runs/<uuid>/` directory and persistent state JSON, so same-date runs remain separate. Completed results include a summary, signal pairs, stock summary, and failure CSV. A scan that returns incomplete universe data is persisted as `FAILED` with its available result rows and must be displayed as partial, not as a successful scan. A process-interrupted run is marked `FAILED` with a distinct interruption reason; an archive may be absent if interruption preceded archive finalization. Signal records contain exact setup and confirmation HA OHLC fields. A future dashboard can filter date and UUID from these records using a read-only mount of the shared analysis volume.
 
+The shared canonical Intraday scanner qualifies LONG candidates with a strict HA body crossover above DWMA(10), followed by an immediately consecutive completed candle closing above the setup HA high. SHORT candidates use the strict reverse: setup HA open above DWMA(10), setup HA close below it, and the next completed candle closing below the setup HA low. Both directions reuse the same normalized 15-minute history, indicator context, Asia/Kolkata completion boundary, and archive/API pipeline. Direction and positive-magnitude breakout metrics are additive; legacy directionless rows are marked LONG only when their original Long pair can be verified from archived candle fields.
+
 ## Local Development
 
 Requires Python 3.12 or 3.13.
