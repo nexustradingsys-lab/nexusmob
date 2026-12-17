@@ -243,6 +243,35 @@ def test_2026_legacy_calendar_file_identifies_open_day(tmp_path):
     ) is False
 
 
+def test_2026_operator_instructed_remainder_matches_requested_dates():
+    artifact = json.loads(
+        Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    checked_at = datetime.fromisoformat(artifact["verified_at"]) + timedelta(minutes=1)
+    calendar = TradingCalendar(artifact, max_age=timedelta(days=7))
+
+    assert artifact["source_classification"] == (
+        "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
+    )
+    assert "not independently verified NSE data" in artifact["source_description"]
+    expected = {
+        date(2026, 12, 24): CalendarStatus.OPEN,
+        date(2026, 12, 25): CalendarStatus.CLOSED,
+        date(2026, 12, 28): CalendarStatus.OPEN,
+        date(2026, 12, 19): CalendarStatus.CLOSED,
+        date(2026, 12, 20): CalendarStatus.CLOSED,
+        date(2026, 12, 26): CalendarStatus.CLOSED,
+        date(2026, 12, 27): CalendarStatus.CLOSED,
+    }
+
+    for trading_date, expected_status in expected.items():
+        result = calendar.evaluate(trading_date, checked_at=checked_at)
+        assert result.status is expected_status
+        assert result.calendar_version == artifact["calendar_version"]
+
+
 def test_2026_legacy_calendar_stale_artifact_fails_closed(tmp_path):
     checked_at = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
     artifact = json.loads(
@@ -314,6 +343,41 @@ def test_2027_simple_calendar_is_loaded_by_trading_calendar():
     assert open_result.provisional is True
     assert holiday_result.status is CalendarStatus.CLOSED
     assert weekend_result.status is CalendarStatus.CLOSED
+
+
+def test_2027_calendar_has_exactly_the_ten_operator_holidays_and_requested_dates():
+    artifact = json.loads(
+        Path("data/mission04/nse_trading_calendar_2027.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    holiday_dates = {item["date"] for item in artifact["holidays"]}
+    expected_holidays = {
+        "2027-01-26",
+        "2027-03-10",
+        "2027-03-22",
+        "2027-03-26",
+        "2027-04-14",
+        "2027-04-15",
+        "2027-04-19",
+        "2027-05-17",
+        "2027-06-16",
+        "2027-10-29",
+    }
+    calendar = TradingCalendar.from_file(
+        "data/mission04/nse_trading_calendar_2027.json",
+        max_age=timedelta(days=7),
+    )
+    checked_at = datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc)
+
+    assert artifact["calendar_type"] == "PROVISIONAL_OPERATOR_PROVIDED"
+    assert holiday_dates == expected_holidays
+    holiday = calendar.evaluate(date(2027, 1, 26), checked_at=checked_at)
+    open_day = calendar.evaluate(date(2027, 1, 27), checked_at=checked_at)
+    assert holiday.status is CalendarStatus.CLOSED
+    assert holiday.provisional is True
+    assert open_day.status is CalendarStatus.OPEN
+    assert open_day.provisional is True
 
 
 @pytest.mark.parametrize(

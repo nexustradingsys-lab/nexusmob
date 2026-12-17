@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -64,6 +66,12 @@ def test_status_endpoint_renders_redacted_unavailable_state(tmp_path):
     assert payload["recent_events"] == []
     assert payload["reminder_status"] is None
     assert payload["calendar"]["year_2026"]["designation"] == "CURRENT YEAR"
+    assert payload["calendar"]["year_2026"]["source_classification"] == (
+        "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
+    )
+    assert payload["calendar"]["type"] == (
+        "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
+    )
     assert payload["calendar"]["year_2027"]["status"] == (
         "PROVISIONAL - READY FOR FUTURE-YEAR USE"
     )
@@ -84,6 +92,31 @@ def test_status_endpoint_renders_redacted_unavailable_state(tmp_path):
         "kite_api_secret",
     ):
         assert secret_marker not in serialized
+
+
+def test_dashboard_calendar_helper_reports_requested_open_and_closed_dates():
+    artifact = json.loads(
+        Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    checked_at = datetime.fromisoformat(artifact["verified_at"]) + timedelta(minutes=1)
+    assert artifact["source_classification"] == (
+        mission04_ui._CALENDAR_2026_SOURCE_CLASSIFICATION
+    )
+    expected = {
+        datetime(2026, 12, 24).date(): ("OPEN", False),
+        datetime(2026, 12, 25).date(): ("CLOSED", False),
+        datetime(2026, 12, 28).date(): ("OPEN", False),
+        datetime(2027, 1, 26).date(): ("CLOSED", True),
+        datetime(2027, 1, 27).date(): ("OPEN", True),
+    }
+
+    for trading_date, (status, provisional) in expected.items():
+        result = mission04_ui._calendar_result(trading_date, checked_at)
+        assert result is not None
+        assert result.status.value == status
+        assert result.provisional is provisional
 
 
 def test_status_endpoint_without_repository_returns_unavailable():
@@ -192,6 +225,7 @@ def test_mission04_ui_is_read_only_and_has_no_trading_controls():
     assert "fetch('/api/mission04/status'" in MISSION04_UI_SCRIPT
     assert "mission04-calendar-2026" in MISSION04_UI_SCRIPT
     assert "mission04-calendar-2027" in MISSION04_UI_SCRIPT
+    assert "calendar2026.source_classification" in MISSION04_UI_SCRIPT
     assert "mission04-trading-eligibility" in MISSION04_UI_SCRIPT
     assert "NO SCAN YET" in MISSION04_UI_SCRIPT
     assert "mission04-last-reminder-evaluation" in MISSION04_UI_SCRIPT

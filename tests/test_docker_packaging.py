@@ -107,7 +107,17 @@ def test_mission04_production_override_requires_an_explicit_release_image():
             encoding="utf-8"
         )
     )
+    service = compose["services"]["nexus-mobile"]
 
-    assert compose["services"]["nexus-mobile"]["image"] == (
+    assert service["image"] == (
         "${MISSION04_IMAGE:?Set the reviewed Mission 04 image}"
     )
+    assert service["environment"]["MISSION04_CALENDAR_PATH"] == (
+        "/opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json"
+    )
+    assert {
+        "type": "bind",
+        "source": "/opt/nexus-mobile/calendars",
+        "target": "/opt/nexus-mobile/data/mission04",
+        "read_only": True,
+    } in service["volumes"]

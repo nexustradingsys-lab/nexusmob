@@ -5,7 +5,7 @@ services:
     image: "${MISSION04_IMAGE:?Set the reviewed Mission 04 image}"
     environment:
       MISSION04_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3
-      MISSION04_CALENDAR_PATH: "${MISSION04_CALENDAR_PATH:?Set the absolute path to the selected annual calendar}"
+      MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
       MISSION04_CALENDAR_MAX_AGE_SECONDS: "${MISSION04_CALENDAR_MAX_AGE_SECONDS:?Set the approved calendar age limit}"
       MISSION04_MASTER_MAX_AGE_SECONDS: "${MISSION04_MASTER_MAX_AGE_SECONDS:?Set the approved instrument-master age limit}"
       MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS: "${MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS:?Set the approved futures quote age limit}"
@@ -21,7 +21,7 @@ services:
       - telegram_chat_id
     volumes:
       - type: bind
-        source: /opt/nexus-mobile/data/mission04
+        source: /opt/nexus-mobile/calendars
         target: /opt/nexus-mobile/data/mission04
         read_only: true
 

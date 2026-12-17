@@ -1,11 +1,12 @@
 {
   "schema_version": 1,
-  "calendar_version": "nse-equity-derivatives-2026-official-api-circular-v1",
+  "calendar_version": "nse-equity-derivatives-2026-historical-official-operator-instructed-remainder-v2",
+  "source_classification": "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER",
   "calendar_year": 2026,
   "market_segment": "NSE_EQUITY_DERIVATIVES",
-  "source_description": "Official NSE 2026 F&O holiday-master API and official NSE circulars for live/special trading sessions.",
-  "source_reference": "https://www.nseindia.com/api/holiday-master?type=trading; https://nsearchives.nseindia.in/content/circulars/CMTR72349.pdf; https://nsearchives.nseindia.in/content/circulars/FAOP76940.pdf",
-  "verified_at": "2026-12-17T10:18:12+05:30",
+  "source_description": "Historical classifications through 2026-12-17 preserve the official NSE 2026 F&O holiday-master API and circulars. Remaining dates 2026-12-18 through 2026-12-31 follow operator instruction received 2026-12-17: Monday-Friday are open except 2026-12-25 (Christmas); no other remaining weekdays are holidays. This remaining-date instruction is not independently verified NSE data.",
+  "source_reference": "Historical source: https://www.nseindia.com/api/holiday-master?type=trading; https://nsearchives.nseindia.in/content/circulars/CMTR72349.pdf; https://nsearchives.nseindia.in/content/circulars/FAOP76940.pdf. Remaining-date classification: operator instruction received 2026-12-17; not an NSE publication.",
+  "verified_at": "2026-12-17T15:56:01+05:30",
   "effective_from": "2026-01-01",
   "effective_to": "2026-12-31",
   "open_dates": [

@@ -17,6 +17,9 @@ IST = ZoneInfo("Asia/Kolkata")
 logger = logging.getLogger(__name__)
 _CALENDAR_DIR = Path(__file__).resolve().parents[2] / "data" / "mission04"
 _CALENDAR_MAX_AGE = timedelta(days=7)
+_CALENDAR_2026_SOURCE_CLASSIFICATION = (
+    "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
+)
 
 
 def _calendar_result(
@@ -170,6 +173,7 @@ def mission04_status(request: Request):
         "calendar": {
             "year_2026": {
                 "status": year_2026_status,
+                "source_classification": _CALENDAR_2026_SOURCE_CLASSIFICATION,
                 "designation": (
                     "CURRENT YEAR"
                     if today.year == 2026
@@ -189,7 +193,11 @@ def mission04_status(request: Request):
             "type": (
                 "PROVISIONAL_OPERATOR_PROVIDED"
                 if today.year == 2027
-                else "VERIFIED_NSE_CALENDAR"
+                else (
+                    _CALENDAR_2026_SOURCE_CLASSIFICATION
+                    if today.year == 2026
+                    else "UNAVAILABLE"
+                )
             ),
             "year": today.year,
         },
@@ -328,8 +336,11 @@ MISSION04_UI_SCRIPT = """
       const calendar2026=calendar.year_2026 || {};
       const calendar2027=calendar.year_2027 || {};
       const eligibility=calendar.trading_eligibility || {};
+      const source2026=calendar2026.source_classification
+        ? ' · '+calendar2026.source_classification.replace(/_/g,' ')
+        : '';
       byId('mission04-calendar-2026').textContent=calendar2026.designation
-        ? calendar2026.designation+' · '+(calendar2026.status || 'UNAVAILABLE')
+        ? calendar2026.designation+' · '+(calendar2026.status || 'UNAVAILABLE')+source2026
         : 'UNAVAILABLE';
       byId('mission04-calendar-2027').textContent=calendar2027.status || 'UNAVAILABLE';
       byId('mission04-trading-eligibility').textContent=eligibility.date
