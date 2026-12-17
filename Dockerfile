@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,6 +10,7 @@ WORKDIR /opt/nexus-mobile
 COPY pyproject.toml ./
 COPY requirements.lock ./
 COPY app ./app
+COPY data/mission04/nse_equity_derivatives_calendar_2026.json data/mission04/nse_trading_calendar_2027.json ./data/mission04/
 COPY --from=kite_scanner kite_scanner/ ./kite_scanner/
 COPY docs/sop/v6.0 ./docs/sop/v6.0
 RUN --mount=type=cache,id=nexus-pip,target=/root/.cache/pip \

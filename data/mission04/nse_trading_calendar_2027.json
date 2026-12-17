@@ -1,0 +1,18 @@
+{
+  "year": 2027,
+  "calendar_type": "PROVISIONAL_OPERATOR_PROVIDED",
+  "timezone": "Asia/Kolkata",
+  "default_weekday_rule": "MONDAY_FRIDAY",
+  "holidays": [
+    {"date": "2027-01-26", "name": "Republic Day"},
+    {"date": "2027-03-10", "name": "Id-ul-Fitr"},
+    {"date": "2027-03-22", "name": "Holi"},
+    {"date": "2027-03-26", "name": "Good Friday"},
+    {"date": "2027-04-14", "name": "Ambedkar Jayanti"},
+    {"date": "2027-04-15", "name": "Ram Navami"},
+    {"date": "2027-04-19", "name": "Mahavir Jayanti"},
+    {"date": "2027-05-17", "name": "Bakri Id"},
+    {"date": "2027-06-16", "name": "Muharram"},
+    {"date": "2027-10-29", "name": "Diwali (Laxmi Pujan)"}
+  ]
+}

@@ -20,6 +20,7 @@ services:
       - kite_api_key
       - kite_api_secret
       - openai_api_key
+      - mission04_diagnostic_operator_token
     ports:
       - "100.77.238.66:8000:8000"
     volumes:
@@ -49,6 +50,8 @@ secrets:
     file: /opt/nexus-mobile/secrets/kite_api_secret.txt
   openai_api_key:
     file: /opt/nexus-mobile/secrets/openai_api_key.txt
+  mission04_diagnostic_operator_token:
+    file: /opt/nexus-mobile/secrets/mission04_diagnostic_operator_token.txt
 
 volumes:
   stage1-archives:

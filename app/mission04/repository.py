@@ -1,0 +1,2359 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import math
+import sqlite3
+from typing import Any, Callable, Mapping
+from uuid import NAMESPACE_URL, uuid5
+
+from app.mission04.database import Mission04Database, Mission04DatabaseError
+from app.mission04.models import (
+    DashboardReadModel,
+    Direction,
+    EventSeverity,
+    ExitReason,
+    MarketRole,
+    MarketSnapshot,
+    Mission04LifecycleState,
+    SchedulerTask,
+    SchedulerTaskStatus,
+    PaperExitCommand,
+    PaperTrade,
+    PersistenceAttempt,
+    PersistenceAttemptOutcome,
+    PersistenceAttemptType,
+    PersistenceAuditSummary,
+    PersistenceEntityType,
+    PersistenceErrorClass,
+    PersistenceFailureDiagnostic,
+    ScanEvaluation,
+    SelectedFuturesContract,
+    SessionState,
+    Signal,
+    SpotCandle,
+    SystemEvent,
+    TradeEvent,
+    TradeEventType,
+    TradeHistoryPage,
+    TradeState,
+    TradingSession,
+    WorkerLease,
+    require_aware,
+    json_load_object,
+    safe_json_dumps,
+    utc_iso,
+)
+
+
+class RepositoryError(RuntimeError):
+    pass
+
+
+class DuplicateTradingDateError(RepositoryError):
+    pass
+
+
+class DuplicateTradeError(RepositoryError):
+    pass
+
+
+class IdempotencyConflictError(RepositoryError):
+    pass
+
+
+class CandleConflictError(RepositoryError):
+    pass
+
+
+class ConcurrentUpdateError(RepositoryError):
+    pass
+
+
+class InvalidStateTransitionError(RepositoryError):
+    pass
+
+
+class LeaseUnavailableError(RepositoryError):
+    pass
+
+
+class StaleWorkerLeaseError(RepositoryError):
+    pass
+
+
+class TradeNotOpenError(RepositoryError):
+    pass
+
+
+class PersistenceAttemptError(RepositoryError):
+    def __init__(
+        self,
+        message: str,
+        diagnostic: PersistenceFailureDiagnostic,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic
+        self.cause = cause
+
+
+_SESSION_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
+    SessionState.CALENDAR_CHECK: frozenset(
+        {SessionState.WAITING_AUTH, SessionState.BLOCKED, SessionState.RECOVERY_REQUIRED}
+    ),
+    SessionState.WAITING_AUTH: frozenset(
+        {SessionState.ARMED, SessionState.NO_TRADE, SessionState.BLOCKED, SessionState.RECOVERY_REQUIRED}
+    ),
+    SessionState.ARMED: frozenset(
+        {SessionState.SCANNING, SessionState.NO_TRADE, SessionState.BLOCKED, SessionState.RECOVERY_REQUIRED}
+    ),
+    SessionState.SCANNING: frozenset(
+        {
+            SessionState.ARMED,
+            SessionState.POSITION_OPEN,
+            SessionState.NO_TRADE,
+            SessionState.BLOCKED,
+            SessionState.RECOVERY_REQUIRED,
+        }
+    ),
+    SessionState.POSITION_OPEN: frozenset(
+        {SessionState.DAY_COMPLETE, SessionState.RECOVERY_REQUIRED}
+    ),
+    SessionState.RECOVERY_REQUIRED: frozenset(
+        {SessionState.POSITION_OPEN, SessionState.DAY_COMPLETE, SessionState.BLOCKED}
+    ),
+    SessionState.NO_TRADE: frozenset({SessionState.DAY_COMPLETE}),
+    SessionState.BLOCKED: frozenset(),
+    SessionState.DAY_COMPLETE: frozenset(),
+}
+
+_EXIT_PRIORITY = {
+    ExitReason.SQUARE_OFF: 0,
+    ExitReason.STOP_LOSS: 1,
+    ExitReason.TARGET: 2,
+}
+_EXIT_STATE = {
+    ExitReason.SQUARE_OFF: TradeState.CLOSED_SQUARE_OFF,
+    ExitReason.STOP_LOSS: TradeState.CLOSED_STOP_LOSS,
+    ExitReason.TARGET: TradeState.CLOSED_TARGET,
+}
+
+
+class Mission04Repository:
+    def __init__(
+        self,
+        database: Mission04Database,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ):
+        self.database = database
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def create_session(self, session: TradingSession) -> TradingSession:
+        if session.state is not SessionState.CALENDAR_CHECK:
+            raise InvalidStateTransitionError("A new session must start in CALENDAR_CHECK.")
+        values = (
+            session.session_id,
+            session.trading_date.isoformat(),
+            session.state.value,
+            session.calendar_version,
+            session.auth_epoch,
+            _optional_timestamp(session.auth_baseline_at),
+            _optional_timestamp(session.last_entry_candle_close_at),
+            session.strategy_version,
+            _optional_timestamp(session.started_at),
+            _optional_timestamp(session.finished_at),
+            session.reason,
+            session.version,
+            utc_iso(session.created_at),
+            utc_iso(session.updated_at),
+            session.lifecycle_state.value,
+        )
+        try:
+            with self.database.transaction() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO trading_sessions (
+                        session_id, trading_date, state, calendar_version, auth_epoch,
+                        auth_baseline_at, last_entry_candle_close_at, strategy_version,
+                        started_at, finished_at, reason, version, created_at, updated_at,
+                        lifecycle_state
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+        except sqlite3.IntegrityError as exc:
+            if self.get_session_by_date(session.trading_date) is not None:
+                raise DuplicateTradingDateError(
+                    f"A Mission 04 session already exists for {session.trading_date}."
+                ) from exc
+            raise
+        return session
+
+    def get_session(self, session_id: str) -> TradingSession | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return _session_from_row(row) if row is not None else None
+
+    def get_session_by_date(self, trading_date: date) -> TradingSession | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE trading_date = ?",
+                (trading_date.isoformat(),),
+            ).fetchone()
+        return _session_from_row(row) if row is not None else None
+
+    def update_session_state(
+        self,
+        session_id: str,
+        *,
+        expected_version: int,
+        new_state: SessionState,
+        updated_at: datetime,
+        reason: str | None = None,
+        calendar_version: str | None = None,
+        auth_epoch: str | None = None,
+        auth_baseline_at: datetime | None = None,
+        last_entry_candle_close_at: datetime | None = None,
+        finished_at: datetime | None = None,
+        lease: WorkerLease | None = None,
+    ) -> TradingSession:
+        if not isinstance(new_state, SessionState):
+            raise TypeError("new_state must be a SessionState.")
+        if expected_version < 0:
+            raise ValueError("expected_version cannot be negative.")
+        now_text = utc_iso(updated_at)
+        with self.database.transaction() as connection:
+            if lease is not None:
+                self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown Mission 04 session: {session_id}")
+            old_state = SessionState(row["state"])
+            if new_state not in _SESSION_TRANSITIONS[old_state]:
+                raise InvalidStateTransitionError(
+                    f"Session transition {old_state.value} -> {new_state.value} is not allowed."
+                )
+            if int(row["version"]) != expected_version:
+                raise ConcurrentUpdateError("Trading session version has changed.")
+            if auth_baseline_at is not None:
+                baseline_text = utc_iso(auth_baseline_at)
+            else:
+                baseline_text = row["auth_baseline_at"]
+            if last_entry_candle_close_at is not None:
+                cursor_text = utc_iso(last_entry_candle_close_at)
+            else:
+                cursor_text = row["last_entry_candle_close_at"]
+            started_at = row["started_at"] or (
+                now_text if new_state is not SessionState.CALENDAR_CHECK else None
+            )
+            finished_text = utc_iso(finished_at) if finished_at is not None else row["finished_at"]
+            cursor = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET state = ?, reason = ?, calendar_version = COALESCE(?, calendar_version),
+                    auth_epoch = COALESCE(?, auth_epoch), auth_baseline_at = ?,
+                    last_entry_candle_close_at = ?, started_at = ?, finished_at = ?,
+                    version = version + 1, updated_at = ?
+                WHERE session_id = ? AND version = ?
+                """,
+                (
+                    new_state.value,
+                    reason,
+                    calendar_version,
+                    auth_epoch,
+                    baseline_text,
+                    cursor_text,
+                    started_at,
+                    finished_text,
+                    now_text,
+                    session_id,
+                    expected_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ConcurrentUpdateError("Trading session compare-and-set failed.")
+            updated = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return _session_from_row(updated)
+
+    def update_lifecycle_state(
+        self,
+        session_id: str,
+        *,
+        expected_version: int,
+        lifecycle_state: Mission04LifecycleState,
+        updated_at: datetime,
+        reason: str | None = None,
+        lease: WorkerLease,
+    ) -> TradingSession:
+        if not isinstance(lifecycle_state, Mission04LifecycleState):
+            raise TypeError("lifecycle_state must be a Mission04LifecycleState.")
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown Mission 04 session: {session_id}")
+            if int(row["version"]) != expected_version:
+                raise ConcurrentUpdateError("Trading session version has changed.")
+            updated = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET lifecycle_state = ?, reason = ?, version = version + 1, updated_at = ?
+                WHERE session_id = ? AND version = ?
+                """,
+                (
+                    lifecycle_state.value,
+                    reason,
+                    utc_iso(updated_at),
+                    session_id,
+                    expected_version,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ConcurrentUpdateError("Lifecycle compare-and-set failed.")
+            current = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return _session_from_row(current)
+
+    def refresh_authentication_baseline(
+        self,
+        session_id: str,
+        *,
+        auth_epoch: str,
+        auth_baseline_at: datetime,
+        updated_at: datetime,
+        lease: WorkerLease,
+    ) -> TradingSession:
+        if not auth_epoch.strip():
+            raise ValueError("auth_epoch is required.")
+        baseline_text = utc_iso(auth_baseline_at)
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown Mission 04 session: {session_id}")
+            if SessionState(row["state"]) not in (
+                SessionState.POSITION_OPEN,
+                SessionState.RECOVERY_REQUIRED,
+            ):
+                raise InvalidStateTransitionError(
+                    "Authentication revalidation for an open trade requires a position session."
+                )
+            updated = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET auth_epoch = ?, auth_baseline_at = ?, version = version + 1,
+                    updated_at = ?
+                WHERE session_id = ? AND version = ?
+                """,
+                (
+                    auth_epoch,
+                    baseline_text,
+                    utc_iso(updated_at),
+                    session_id,
+                    int(row["version"]),
+                ),
+            )
+            if updated.rowcount != 1:
+                raise ConcurrentUpdateError("Authentication baseline update lost its version.")
+            current = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return _session_from_row(current)
+
+    def claim_scheduler_task(
+        self,
+        *,
+        trading_date: date,
+        task_name: str,
+        scheduled_at: datetime,
+        payload: Mapping[str, Any] | None = None,
+        max_attempts: int = 5,
+        retry_base_delay: timedelta = timedelta(seconds=30),
+        retry_max_delay: timedelta = timedelta(minutes=5),
+        lease: WorkerLease,
+    ) -> tuple[SchedulerTask, bool]:
+        if not task_name.strip():
+            raise ValueError("task_name is required.")
+        require_aware(scheduled_at, "scheduled_at")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be positive.")
+        if retry_base_delay <= timedelta(0) or retry_max_delay < retry_base_delay:
+            raise ValueError("Retry delays must be positive and retry_max_delay >= retry_base_delay.")
+        payload = payload or {}
+        task_key = str(uuid5(NAMESPACE_URL, f"mission04:scheduler:{trading_date}:{task_name}"))
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            if lease.expires_at <= scheduled_at:
+                raise StaleWorkerLeaseError(
+                    "Worker lease expires before the scheduled task attempt."
+                )
+            row = connection.execute(
+                "SELECT * FROM mission04_scheduler_tasks WHERE trading_date = ? AND task_name = ?",
+                (trading_date.isoformat(), task_name),
+            ).fetchone()
+            if row is not None:
+                if row["status"] in ("SUCCEEDED", "SKIPPED"):
+                    return _scheduler_task_from_row(row), False
+                if row["status"] == "FAILED":
+                    attempts = int(row["attempt_count"])
+                    if attempts >= max_attempts:
+                        return _scheduler_task_from_row(row), False
+                    delay = min(
+                        retry_base_delay * (2 ** max(0, attempts - 1)),
+                        retry_max_delay,
+                    )
+                    last_attempt = _parse_optional(row["last_attempt_at"])
+                    if (
+                        last_attempt is not None
+                        and scheduled_at.astimezone(timezone.utc)
+                        < last_attempt.astimezone(timezone.utc) + delay
+                    ):
+                        return _scheduler_task_from_row(row), False
+                if row["status"] == "RUNNING":
+                    if (
+                        row["claim_expires_at"] is not None
+                        and row["claim_expires_at"] > utc_iso(scheduled_at)
+                    ):
+                        return _scheduler_task_from_row(row), False
+                connection.execute(
+                    """
+                    UPDATE mission04_scheduler_tasks
+                    SET status = 'RUNNING', scheduled_at = ?, last_attempt_at = ?,
+                        attempt_count = attempt_count + 1, payload_json = ?,
+                        lease_name = ?, owner_id = ?, fencing_token = ?, claim_expires_at = ?
+                    WHERE trading_date = ? AND task_name = ?
+                    """,
+                    (
+                        utc_iso(scheduled_at),
+                        utc_iso(scheduled_at),
+                        safe_json_dumps(payload),
+                        lease.lease_name,
+                        lease.owner_id,
+                        lease.fencing_token,
+                        utc_iso(lease.expires_at),
+                        trading_date.isoformat(),
+                        task_name,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM mission04_scheduler_tasks WHERE trading_date = ? AND task_name = ?",
+                    (trading_date.isoformat(), task_name),
+                ).fetchone()
+                return _scheduler_task_from_row(row), True
+            connection.execute(
+                """
+                INSERT INTO mission04_scheduler_tasks (
+                    task_key, trading_date, task_name, status, scheduled_at,
+                    last_attempt_at, completed_at, attempt_count, payload_json,
+                    lease_name, owner_id, fencing_token, claim_expires_at
+                ) VALUES (?, ?, ?, 'RUNNING', ?, ?, NULL, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_key,
+                    trading_date.isoformat(),
+                    task_name,
+                    utc_iso(scheduled_at),
+                    utc_iso(scheduled_at),
+                    safe_json_dumps(payload),
+                    lease.lease_name,
+                    lease.owner_id,
+                    lease.fencing_token,
+                    utc_iso(lease.expires_at),
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM mission04_scheduler_tasks WHERE task_key = ?",
+                (task_key,),
+            ).fetchone()
+        return _scheduler_task_from_row(row), True
+
+    def complete_scheduler_task(
+        self,
+        *,
+        trading_date: date,
+        task_name: str,
+        completed_at: datetime,
+        status: SchedulerTaskStatus,
+        expected_attempt_count: int,
+        payload: Mapping[str, Any] | None = None,
+        lease: WorkerLease,
+    ) -> SchedulerTask:
+        if status not in (
+            SchedulerTaskStatus.SUCCEEDED,
+            SchedulerTaskStatus.FAILED,
+            SchedulerTaskStatus.SKIPPED,
+        ):
+            raise ValueError("Completion status must be SUCCEEDED, FAILED or SKIPPED.")
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            result = connection.execute(
+                """
+                UPDATE mission04_scheduler_tasks
+                SET status = ?, completed_at = ?, payload_json = ?, claim_expires_at = NULL
+                WHERE trading_date = ? AND task_name = ? AND status = 'RUNNING'
+                    AND lease_name = ? AND owner_id = ? AND fencing_token = ?
+                    AND attempt_count = ?
+                """,
+                (
+                    status.value,
+                    utc_iso(completed_at),
+                    safe_json_dumps(payload or {}),
+                    trading_date.isoformat(),
+                    task_name,
+                    lease.lease_name,
+                    lease.owner_id,
+                    lease.fencing_token,
+                    expected_attempt_count,
+                ),
+            )
+            if result.rowcount != 1:
+                row = connection.execute(
+                    "SELECT * FROM mission04_scheduler_tasks WHERE trading_date = ? AND task_name = ?",
+                    (trading_date.isoformat(), task_name),
+                ).fetchone()
+                if row is not None:
+                    return _scheduler_task_from_row(row)
+                raise KeyError(f"Unknown scheduler task: {task_name}")
+            row = connection.execute(
+                "SELECT * FROM mission04_scheduler_tasks WHERE trading_date = ? AND task_name = ?",
+                (trading_date.isoformat(), task_name),
+            ).fetchone()
+        return _scheduler_task_from_row(row)
+
+    def persist_candle(self, candle: SpotCandle) -> bool:
+        payload_hash = _candle_hash(candle)
+        identity = (candle.instrument_token, candle.interval, utc_iso(candle.candle_open_at))
+        with self.database.transaction() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO market_candles (
+                        candle_id, instrument_role, instrument_token, interval,
+                        candle_open_at, open, high, low, close, volume, source,
+                        received_at, payload_hash
+                    ) VALUES (?, 'SPOT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        candle.candle_id,
+                        *identity[:2],
+                        identity[2],
+                        candle.open,
+                        candle.high,
+                        candle.low,
+                        candle.close,
+                        candle.volume,
+                        candle.source,
+                        utc_iso(candle.received_at),
+                        payload_hash,
+                    ),
+                )
+                return True
+            except sqlite3.IntegrityError as exc:
+                existing = connection.execute(
+                    """
+                    SELECT payload_hash FROM market_candles
+                    WHERE instrument_token = ? AND interval = ? AND candle_open_at = ?
+                    """,
+                    identity,
+                ).fetchone()
+                if existing is None:
+                    raise
+                if existing["payload_hash"] != payload_hash:
+                    raise CandleConflictError(
+                        "A conflicting spot candle already exists for this instrument and timestamp."
+                    ) from exc
+                return False
+
+    def persist_evaluation(
+        self,
+        evaluation: ScanEvaluation,
+        *,
+        attempted_at: datetime | None = None,
+    ) -> bool:
+        try:
+            return self._persist_evaluation_inner(
+                evaluation,
+                attempted_at=attempted_at,
+            )
+        except sqlite3.IntegrityError:
+            raise
+        except sqlite3.Error as exc:
+            attempt_at = attempted_at or self._clock()
+            durable = self._record_external_failure_audit(
+                PersistenceEntityType.EVALUATION,
+                evaluation.evaluation_id,
+                evaluation.created_at,
+                attempt_at,
+                PersistenceErrorClass.DATABASE_ERROR,
+            )
+            diagnostic = PersistenceFailureDiagnostic(
+                entity_type=PersistenceEntityType.EVALUATION,
+                entity_id=evaluation.evaluation_id,
+                original_event_at=evaluation.created_at,
+                attempted_at=attempt_at,
+                proposed_retry_number=durable[0],
+                error_classification=PersistenceErrorClass.DATABASE_ERROR,
+                durable_audit_recorded=durable[1],
+                database_error_type=type(exc).__name__,
+            )
+            raise PersistenceAttemptError(
+                "Evaluation persistence failed.",
+                diagnostic,
+                cause=exc,
+            ) from exc
+
+    def _persist_evaluation_inner(
+        self,
+        evaluation: ScanEvaluation,
+        *,
+        attempted_at: datetime | None = None,
+    ) -> bool:
+        attempt_at = attempted_at or self._clock()
+        attempt_at_text = utc_iso(attempt_at)
+        values = (
+            evaluation.evaluation_id,
+            evaluation.session_id,
+            utc_iso(evaluation.candle_b_close_at),
+            evaluation.strategy_version,
+            evaluation.result.value,
+            safe_json_dumps(evaluation.evaluation_data),
+            utc_iso(evaluation.created_at),
+        )
+        failure: BaseException | None = None
+        with self.database.transaction() as connection:
+            row = _evaluation_identity_row(connection, values)
+            original_event_at = _persistence_original_time(
+                connection,
+                PersistenceEntityType.EVALUATION,
+                evaluation.evaluation_id,
+                row,
+                evaluation.created_at,
+            )
+            retry_number = _next_persistence_attempt_number(
+                connection,
+                PersistenceEntityType.EVALUATION,
+                evaluation.evaluation_id,
+                entity_exists=(
+                    row is not None and row["evaluation_id"] == evaluation.evaluation_id
+                ),
+            )
+            values = values[:-1] + (utc_iso(original_event_at),)
+            if row is not None:
+                if _evaluation_row_matches(row, values):
+                    _insert_persistence_attempt(
+                        connection,
+                        PersistenceEntityType.EVALUATION,
+                        evaluation.evaluation_id,
+                        original_event_at,
+                        attempt_at_text,
+                        retry_number,
+                        PersistenceAttemptOutcome.DUPLICATE,
+                        None,
+                    )
+                    return False
+                _insert_persistence_attempt(
+                    connection,
+                    PersistenceEntityType.EVALUATION,
+                    evaluation.evaluation_id,
+                    original_event_at,
+                    attempt_at_text,
+                    retry_number,
+                    PersistenceAttemptOutcome.FAILURE,
+                    PersistenceErrorClass.IDEMPOTENCY_CONFLICT,
+                )
+                failure = IdempotencyConflictError(
+                    "Evaluation identity was reused with different content."
+                )
+            else:
+                try:
+                    connection.execute(
+                        """
+                        INSERT INTO scan_evaluations (
+                            evaluation_id, session_id, candle_b_close_at, strategy_version,
+                            result, evaluation_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        values,
+                    )
+                except sqlite3.IntegrityError as exc:
+                    row = _evaluation_identity_row(connection, values)
+                    if row is not None and _evaluation_row_matches(row, values):
+                        _insert_persistence_attempt(
+                            connection,
+                            PersistenceEntityType.EVALUATION,
+                            evaluation.evaluation_id,
+                            original_event_at,
+                            attempt_at_text,
+                            retry_number,
+                            PersistenceAttemptOutcome.DUPLICATE,
+                            None,
+                        )
+                        return False
+                    classification = (
+                        PersistenceErrorClass.IDEMPOTENCY_CONFLICT
+                        if row is not None
+                        else PersistenceErrorClass.DATABASE_INTEGRITY
+                    )
+                    _insert_persistence_attempt(
+                        connection,
+                        PersistenceEntityType.EVALUATION,
+                        evaluation.evaluation_id,
+                        original_event_at,
+                        attempt_at_text,
+                        retry_number,
+                        PersistenceAttemptOutcome.FAILURE,
+                        classification,
+                    )
+                    failure = (
+                        IdempotencyConflictError(
+                            "Evaluation identity was reused with different content."
+                        )
+                        if row is not None
+                        else exc
+                    )
+                else:
+                    _insert_persistence_attempt(
+                        connection,
+                        PersistenceEntityType.EVALUATION,
+                        evaluation.evaluation_id,
+                        original_event_at,
+                        attempt_at_text,
+                        retry_number,
+                        PersistenceAttemptOutcome.SUCCESS,
+                        None,
+                    )
+                    return True
+        if failure is not None:
+            raise failure
+        raise RepositoryError("Evaluation persistence ended without a result.")
+
+    def persist_signal(
+        self,
+        signal: Signal,
+        *,
+        attempted_at: datetime | None = None,
+    ) -> bool:
+        try:
+            return self._persist_signal_inner(
+                signal,
+                attempted_at=attempted_at,
+            )
+        except sqlite3.IntegrityError:
+            raise
+        except sqlite3.Error as exc:
+            attempt_at = attempted_at or self._clock()
+            durable = self._record_external_failure_audit(
+                PersistenceEntityType.SIGNAL,
+                signal.signal_id,
+                signal.created_at,
+                attempt_at,
+                PersistenceErrorClass.DATABASE_ERROR,
+            )
+            diagnostic = PersistenceFailureDiagnostic(
+                entity_type=PersistenceEntityType.SIGNAL,
+                entity_id=signal.signal_id,
+                original_event_at=signal.created_at,
+                attempted_at=attempt_at,
+                proposed_retry_number=durable[0],
+                error_classification=PersistenceErrorClass.DATABASE_ERROR,
+                durable_audit_recorded=durable[1],
+                database_error_type=type(exc).__name__,
+            )
+            raise PersistenceAttemptError(
+                "Signal persistence failed.",
+                diagnostic,
+                cause=exc,
+            ) from exc
+
+    def _persist_signal_inner(
+        self,
+        signal: Signal,
+        *,
+        attempted_at: datetime | None = None,
+    ) -> bool:
+        attempt_at = attempted_at or self._clock()
+        attempt_at_text = utc_iso(attempt_at)
+        values = (
+            signal.signal_id,
+            signal.evaluation_id,
+            signal.session_id,
+            signal.direction.value,
+            utc_iso(signal.candle_a_open_at),
+            utc_iso(signal.candle_b_open_at),
+            utc_iso(signal.opportunity_at),
+            signal.strategy_version,
+            safe_json_dumps(signal.values),
+            utc_iso(signal.created_at),
+        )
+        failure: BaseException | None = None
+        with self.database.transaction() as connection:
+            row = _signal_identity_row(connection, values)
+            original_event_at = _persistence_original_time(
+                connection,
+                PersistenceEntityType.SIGNAL,
+                signal.signal_id,
+                row,
+                signal.created_at,
+            )
+            retry_number = _next_persistence_attempt_number(
+                connection,
+                PersistenceEntityType.SIGNAL,
+                signal.signal_id,
+                entity_exists=row is not None and row["signal_id"] == signal.signal_id,
+            )
+            values = values[:-1] + (utc_iso(original_event_at),)
+            try:
+                evaluation = connection.execute(
+                    "SELECT * FROM scan_evaluations WHERE evaluation_id = ?",
+                    (signal.evaluation_id,),
+                ).fetchone()
+                if evaluation is None:
+                    raise RepositoryError("Signal requires a persisted scan evaluation.")
+                if (
+                    evaluation["session_id"] != signal.session_id
+                    or evaluation["strategy_version"] != signal.strategy_version
+                    or evaluation["candle_b_close_at"] != utc_iso(signal.opportunity_at)
+                    or evaluation["result"] != signal.direction.value
+                ):
+                    raise RepositoryError("Signal does not match its scan evaluation.")
+            except RepositoryError as exc:
+                classification = (
+                    PersistenceErrorClass.MISSING_PARENT
+                    if "requires a persisted" in str(exc)
+                    else PersistenceErrorClass.VALIDATION_ERROR
+                )
+                _insert_persistence_attempt(
+                    connection,
+                    PersistenceEntityType.SIGNAL,
+                    signal.signal_id,
+                    original_event_at,
+                    attempt_at_text,
+                    retry_number,
+                    PersistenceAttemptOutcome.FAILURE,
+                    classification,
+                )
+                failure = exc
+            if failure is None and row is not None:
+                if _signal_row_matches(row, values):
+                    _insert_persistence_attempt(
+                        connection,
+                        PersistenceEntityType.SIGNAL,
+                        signal.signal_id,
+                        original_event_at,
+                        attempt_at_text,
+                        retry_number,
+                        PersistenceAttemptOutcome.DUPLICATE,
+                        None,
+                    )
+                    return False
+                _insert_persistence_attempt(
+                    connection,
+                    PersistenceEntityType.SIGNAL,
+                    signal.signal_id,
+                    original_event_at,
+                    attempt_at_text,
+                    retry_number,
+                    PersistenceAttemptOutcome.FAILURE,
+                    PersistenceErrorClass.IDEMPOTENCY_CONFLICT,
+                )
+                failure = IdempotencyConflictError(
+                    "Signal identity was reused with different content."
+                )
+            if failure is None:
+                try:
+                    connection.execute(
+                        """
+                        INSERT INTO signals (
+                            signal_id, evaluation_id, session_id, direction, candle_a_open_at,
+                            candle_b_open_at, opportunity_at, strategy_version, values_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        values,
+                    )
+                except sqlite3.IntegrityError as exc:
+                    row = _signal_identity_row(connection, values)
+                    if row is not None and _signal_row_matches(row, values):
+                        _insert_persistence_attempt(
+                            connection,
+                            PersistenceEntityType.SIGNAL,
+                            signal.signal_id,
+                            original_event_at,
+                            attempt_at_text,
+                            retry_number,
+                            PersistenceAttemptOutcome.DUPLICATE,
+                            None,
+                        )
+                        return False
+                    classification = (
+                        PersistenceErrorClass.IDEMPOTENCY_CONFLICT
+                        if row is not None
+                        else PersistenceErrorClass.DATABASE_INTEGRITY
+                    )
+                    _insert_persistence_attempt(
+                        connection,
+                        PersistenceEntityType.SIGNAL,
+                        signal.signal_id,
+                        original_event_at,
+                        attempt_at_text,
+                        retry_number,
+                        PersistenceAttemptOutcome.FAILURE,
+                        classification,
+                    )
+                    failure = (
+                        IdempotencyConflictError(
+                            "Signal identity was reused with different content."
+                        )
+                        if row is not None
+                        else exc
+                    )
+                else:
+                    _insert_persistence_attempt(
+                        connection,
+                        PersistenceEntityType.SIGNAL,
+                        signal.signal_id,
+                        original_event_at,
+                        attempt_at_text,
+                        retry_number,
+                        PersistenceAttemptOutcome.SUCCESS,
+                        None,
+                    )
+                    return True
+        if failure is not None:
+            raise failure
+        raise RepositoryError("Signal persistence ended without a result.")
+
+    def _record_external_failure_audit(
+        self,
+        entity_type: PersistenceEntityType,
+        entity_id: str,
+        original_event_at: datetime,
+        attempted_at: datetime,
+        classification: PersistenceErrorClass,
+    ) -> tuple[int, bool]:
+        retry_number = 0
+        try:
+            with self.database.transaction() as connection:
+                row = connection.execute(
+                    """
+                    SELECT MAX(retry_number) AS retry_number
+                    FROM persistence_attempts
+                    WHERE entity_type = ? AND entity_id = ?
+                    """,
+                    (entity_type.value, entity_id),
+                ).fetchone()
+                retry_number = 0 if row["retry_number"] is None else int(row["retry_number"]) + 1
+                _insert_persistence_attempt(
+                    connection,
+                    entity_type,
+                    entity_id,
+                    original_event_at,
+                    utc_iso(attempted_at),
+                    retry_number,
+                    PersistenceAttemptOutcome.FAILURE,
+                    classification,
+                )
+            return retry_number, True
+        except (sqlite3.Error, Mission04DatabaseError, OSError):
+            return retry_number, False
+
+    def persistence_attempts(
+        self,
+        entity_type: PersistenceEntityType,
+        entity_id: str,
+    ) -> tuple[PersistenceAttempt, ...]:
+        if not isinstance(entity_type, PersistenceEntityType):
+            raise TypeError("entity_type must be a PersistenceEntityType.")
+        if not entity_id.strip():
+            raise ValueError("entity_id is required.")
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM persistence_attempts
+                WHERE entity_type = ? AND entity_id = ?
+                ORDER BY retry_number
+                """,
+                (entity_type.value, entity_id),
+            ).fetchall()
+        return tuple(_persistence_attempt_from_row(row) for row in rows)
+
+    def persistence_audit(
+        self,
+        entity_type: PersistenceEntityType,
+        entity_id: str,
+    ) -> PersistenceAuditSummary:
+        attempts = self.persistence_attempts(entity_type, entity_id)
+        table, id_column = (
+            ("scan_evaluations", "evaluation_id")
+            if entity_type is PersistenceEntityType.EVALUATION
+            else ("signals", "signal_id")
+        )
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                f"SELECT created_at FROM {table} WHERE {id_column} = ?",
+                (entity_id,),
+            ).fetchone()
+        original_event_at = (
+            attempts[0].original_event_at
+            if attempts
+            else (_parse_required(row["created_at"]) if row is not None else None)
+        )
+        successful = tuple(
+            attempt
+            for attempt in attempts
+            if attempt.outcome is PersistenceAttemptOutcome.SUCCESS
+        )
+        retries = tuple(
+            attempt
+            for attempt in attempts
+            if attempt.attempt_type is PersistenceAttemptType.RETRY
+        )
+        return PersistenceAuditSummary(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            original_event_at=original_event_at,
+            first_persisted_at=successful[0].attempted_at if successful else None,
+            last_retry_at=retries[-1].attempted_at if retries else None,
+            retry_count=len(retries),
+            attempts=attempts,
+        )
+
+    def get_trade(self, trade_id: str) -> PaperTrade | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM paper_trades WHERE trade_id = ?",
+                (trade_id,),
+            ).fetchone()
+        return _trade_from_row(row) if row is not None else None
+
+    def get_signal(self, signal_id: str) -> Signal | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM signals WHERE signal_id = ?",
+                (signal_id,),
+            ).fetchone()
+        return _signal_from_row(row) if row is not None else None
+
+    def recent_signals(self, *, limit: int = 20) -> tuple[Signal, ...]:
+        if limit < 1 or limit > 500:
+            raise ValueError("limit must be between 1 and 500.")
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM signals
+                ORDER BY opportunity_at DESC, created_at DESC, signal_id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return tuple(_signal_from_row(row) for row in rows)
+
+    def evaluation_summary_for_date(
+        self, trading_date: date
+    ) -> tuple[datetime | None, int | None]:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT MAX(e.created_at) AS latest_evaluation_at,
+                       COUNT(DISTINCT e.evaluation_id) AS evaluation_count,
+                       COUNT(DISTINCT s.signal_id) AS signal_count
+                FROM scan_evaluations AS e
+                JOIN trading_sessions AS ts ON ts.session_id = e.session_id
+                LEFT JOIN signals AS s ON s.evaluation_id = e.evaluation_id
+                WHERE ts.trading_date = ?
+                """,
+                (trading_date.isoformat(),),
+            ).fetchone()
+        if int(row["evaluation_count"]) == 0:
+            return None, None
+        return _parse_optional(row["latest_evaluation_at"]), int(row["signal_count"])
+
+    def get_trade_by_date(self, trading_date: date) -> PaperTrade | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT * FROM paper_trades WHERE trading_date = ?",
+                (trading_date.isoformat(),),
+            ).fetchone()
+        return _trade_from_row(row) if row is not None else None
+
+    def latest_trade_snapshot(
+        self,
+        trade_id: str,
+        *,
+        role: MarketRole,
+    ) -> MarketSnapshot | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM market_snapshots
+                WHERE trade_id = ? AND role = ?
+                ORDER BY sampled_at DESC, snapshot_id DESC
+                LIMIT 1
+                """,
+                (trade_id, role.value),
+            ).fetchone()
+        return _market_snapshot_from_row(row) if row is not None else None
+
+    def scheduler_task(
+        self,
+        trading_date: date,
+        task_name: str,
+    ) -> SchedulerTask | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM mission04_scheduler_tasks
+                WHERE trading_date = ? AND task_name = ?
+                """,
+                (trading_date.isoformat(), task_name),
+            ).fetchone()
+        return _scheduler_task_from_row(row) if row is not None else None
+
+    def trade_history(self, *, limit: int = 20, offset: int = 0) -> TradeHistoryPage:
+        _validate_page(limit, offset)
+        with self.database.connection(read_only=True) as connection:
+            total = int(connection.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0])
+            rows = connection.execute(
+                """
+                SELECT * FROM paper_trades
+                ORDER BY trading_date DESC, created_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+        return TradeHistoryPage(
+            total=total,
+            limit=limit,
+            offset=offset,
+            trades=tuple(_trade_from_row(row) for row in rows),
+        )
+
+    def trade_events(self, trade_id: str) -> tuple[TradeEvent, ...]:
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT * FROM trade_events WHERE trade_id = ? ORDER BY sequence",
+                (trade_id,),
+            ).fetchall()
+        return tuple(_trade_event_from_row(row) for row in rows)
+
+    def spot_candles_between(
+        self,
+        instrument_token: int,
+        *,
+        start_at: datetime,
+        end_at: datetime,
+        limit: int = 2_000,
+    ) -> tuple[SpotCandle, ...]:
+        if instrument_token <= 0:
+            raise ValueError("instrument_token must be positive.")
+        if utc_iso(end_at) < utc_iso(start_at):
+            raise ValueError("end_at must not precede start_at.")
+        if limit < 1 or limit > 10_000:
+            raise ValueError("limit must be between 1 and 10000.")
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM market_candles
+                WHERE instrument_token = ? AND instrument_role = 'SPOT'
+                    AND candle_open_at >= ? AND candle_open_at <= ?
+                ORDER BY candle_open_at
+                LIMIT ?
+                """,
+                (instrument_token, utc_iso(start_at), utc_iso(end_at), limit),
+            ).fetchall()
+        return tuple(_candle_from_row(row) for row in rows)
+
+    def persist_market_snapshot(self, snapshot: MarketSnapshot) -> bool:
+        values = (
+            snapshot.snapshot_id,
+            snapshot.session_id,
+            snapshot.trade_id,
+            snapshot.role.value,
+            snapshot.instrument_token,
+            utc_iso(snapshot.sampled_at),
+            _optional_timestamp(snapshot.source_at),
+            snapshot.last_price,
+            snapshot.freshness,
+            snapshot.source,
+            snapshot.idempotency_key,
+        )
+        with self.database.transaction() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO market_snapshots (
+                        snapshot_id, session_id, trade_id, role, instrument_token,
+                        sampled_at, source_at, last_price, freshness, source, idempotency_key
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+                return True
+            except sqlite3.IntegrityError as exc:
+                row = connection.execute(
+                    "SELECT * FROM market_snapshots WHERE idempotency_key = ? OR snapshot_id = ?",
+                    (snapshot.idempotency_key, snapshot.snapshot_id),
+                ).fetchone()
+                if row is not None and tuple(row[key] for key in (
+                    "snapshot_id", "session_id", "trade_id", "role", "instrument_token",
+                    "sampled_at", "source_at", "last_price", "freshness", "source", "idempotency_key",
+                )) == values:
+                    return False
+                if row is not None:
+                    raise IdempotencyConflictError(
+                        "Market snapshot idempotency key was reused with different content."
+                    ) from exc
+                raise
+
+    def persist_system_event(self, event: SystemEvent) -> bool:
+        values = (
+            event.event_id,
+            event.session_id,
+            event.idempotency_key,
+            event.event_type,
+            event.severity.value,
+            utc_iso(event.occurred_at),
+            safe_json_dumps(event.payload),
+        )
+        with self.database.transaction() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO system_events (
+                        event_id, session_id, idempotency_key, event_type, severity,
+                        occurred_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+                return True
+            except sqlite3.IntegrityError as exc:
+                row = connection.execute(
+                    "SELECT * FROM system_events WHERE idempotency_key = ? OR event_id = ?",
+                    (event.idempotency_key, event.event_id),
+                ).fetchone()
+                if row is not None and tuple(row[key] for key in (
+                    "event_id", "session_id", "idempotency_key", "event_type",
+                    "severity", "occurred_at", "payload_json",
+                )) == values:
+                    return False
+                if row is not None:
+                    raise IdempotencyConflictError(
+                        "System event idempotency key was reused with different content."
+                    ) from exc
+                raise
+
+    def system_events(
+        self,
+        *,
+        after_event_id: str | None = None,
+        limit: int = 100,
+    ) -> tuple[SystemEvent, ...]:
+        if limit < 1 or limit > 500:
+            raise ValueError("limit must be between 1 and 500.")
+        with self.database.connection(read_only=True) as connection:
+            if after_event_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM system_events ORDER BY occurred_at, event_id LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                cursor = connection.execute(
+                    "SELECT occurred_at, event_id FROM system_events WHERE event_id = ?",
+                    (after_event_id,),
+                ).fetchone()
+                if cursor is None:
+                    return ()
+                rows = connection.execute(
+                    """
+                    SELECT * FROM system_events
+                    WHERE (occurred_at, event_id) > (?, ?)
+                    ORDER BY occurred_at, event_id LIMIT ?
+                    """,
+                    (cursor["occurred_at"], cursor["event_id"], limit),
+                ).fetchall()
+        return tuple(_system_event_from_row(row) for row in rows)
+
+    def dashboard(self, trading_date: date) -> DashboardReadModel:
+        with self.database.connection(read_only=True) as connection:
+            session_row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE trading_date = ?",
+                (trading_date.isoformat(),),
+            ).fetchone()
+            if session_row is None:
+                return DashboardReadModel(None, None, None)
+            candle_row = connection.execute(
+                "SELECT * FROM market_candles ORDER BY candle_open_at DESC LIMIT 1"
+            ).fetchone()
+            trade_row = connection.execute(
+                """
+                SELECT * FROM paper_trades
+                WHERE trading_date = ? AND status IN ('OPEN', 'RECOVERY_REQUIRED')
+                """,
+                (trading_date.isoformat(),),
+            ).fetchone()
+        return DashboardReadModel(
+            session=_session_from_row(session_row),
+            latest_spot_candle=_candle_from_row(candle_row) if candle_row is not None else None,
+            active_trade=_trade_from_row(trade_row) if trade_row is not None else None,
+        )
+
+    def status(self, trading_date: date) -> DashboardReadModel:
+        return self.dashboard(trading_date)
+
+    def acquire_worker_lease(
+        self,
+        owner_id: str,
+        *,
+        lease_duration: timedelta,
+        lease_name: str = "mission04",
+    ) -> WorkerLease:
+        if not owner_id.strip() or not lease_name.strip():
+            raise ValueError("owner_id and lease_name are required.")
+        if lease_duration <= timedelta(0):
+            raise ValueError("lease_duration must be positive.")
+        now = self._clock()
+        now_text = utc_iso(now)
+        expires_at = now + lease_duration
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM worker_leases WHERE lease_name = ?",
+                (lease_name,),
+            ).fetchone()
+            if row is not None and row["expires_at"] > now_text:
+                raise LeaseUnavailableError(
+                    f"Worker lease {lease_name!r} is held by another active owner."
+                )
+            if row is None:
+                token = 1
+                connection.execute(
+                    """
+                    INSERT INTO worker_leases (
+                        lease_name, owner_id, fencing_token, acquired_at, heartbeat_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (lease_name, owner_id, token, now_text, now_text, utc_iso(expires_at)),
+                )
+            else:
+                token = int(row["fencing_token"]) + 1
+                connection.execute(
+                    """
+                    UPDATE worker_leases
+                    SET owner_id = ?, fencing_token = ?, acquired_at = ?,
+                        heartbeat_at = ?, expires_at = ?
+                    WHERE lease_name = ?
+                    """,
+                    (owner_id, token, now_text, now_text, utc_iso(expires_at), lease_name),
+                )
+        return WorkerLease(lease_name, owner_id, token, now, now, expires_at)
+
+    def release_worker_lease(self, lease: WorkerLease) -> bool:
+        with self.database.transaction() as connection:
+            deleted = connection.execute(
+                """
+                DELETE FROM worker_leases
+                WHERE lease_name = ? AND owner_id = ? AND fencing_token = ?
+                """,
+                (
+                    lease.lease_name,
+                    lease.owner_id,
+                    lease.fencing_token,
+                ),
+            )
+            return deleted.rowcount == 1
+
+    def heartbeat_worker_lease(
+        self,
+        lease: WorkerLease,
+        *,
+        lease_duration: timedelta,
+    ) -> WorkerLease:
+        if lease_duration <= timedelta(0):
+            raise ValueError("lease_duration must be positive.")
+        now = self._clock()
+        now_text = utc_iso(now)
+        new_expiry = now + lease_duration
+        with self.database.transaction() as connection:
+            updated = connection.execute(
+                """
+                UPDATE worker_leases
+                SET heartbeat_at = ?, expires_at = ?
+                WHERE lease_name = ? AND owner_id = ? AND fencing_token = ?
+                    AND expires_at > ?
+                """,
+                (
+                    now_text,
+                    utc_iso(new_expiry),
+                    lease.lease_name,
+                    lease.owner_id,
+                    lease.fencing_token,
+                    now_text,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise StaleWorkerLeaseError("Worker lease is expired or has been superseded.")
+        return WorkerLease(
+            lease.lease_name,
+            lease.owner_id,
+            lease.fencing_token,
+            lease.acquired_at,
+            now,
+            new_expiry,
+        )
+
+    def record_paper_entry(
+        self,
+        trade: PaperTrade,
+        *,
+        entry_event: TradeEvent,
+        entry_snapshot: MarketSnapshot,
+        lease: WorkerLease,
+    ) -> bool:
+        if trade.state is not TradeState.OPEN:
+            raise ValueError("Paper entry must create an OPEN trade.")
+        if entry_event.event_type is not TradeEventType.PAPER_ENTRY:
+            raise ValueError("Entry event type must be PAPER_ENTRY.")
+        if entry_event.trade_id != trade.trade_id or entry_event.sequence != 1:
+            raise ValueError("Entry event must be sequence 1 for the new trade.")
+        if utc_iso(entry_event.occurred_at) != utc_iso(trade.entry_at):
+            raise ValueError("Entry event time must match paper entry time.")
+        if (
+            entry_snapshot.session_id != trade.session_id
+            or entry_snapshot.trade_id != trade.trade_id
+            or entry_snapshot.role is not MarketRole.FUTURES
+            or entry_snapshot.instrument_token != trade.contract.instrument_token
+            or not math.isclose(entry_snapshot.last_price, trade.entry_price, rel_tol=0, abs_tol=1e-9)
+            or utc_iso(entry_snapshot.sampled_at) != utc_iso(trade.entry_at)
+        ):
+            raise ValueError("Entry snapshot must match the selected futures entry.")
+
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            prior_trade = connection.execute(
+                "SELECT * FROM paper_trades WHERE trade_id = ? OR trading_date = ?",
+                (trade.trade_id, trade.trading_date.isoformat()),
+            ).fetchone()
+            prior_event = connection.execute(
+                "SELECT * FROM trade_events WHERE idempotency_key = ? OR event_id = ?",
+                (entry_event.idempotency_key, entry_event.event_id),
+            ).fetchone()
+            prior_snapshot = connection.execute(
+                "SELECT * FROM market_snapshots WHERE idempotency_key = ? OR snapshot_id = ?",
+                (entry_snapshot.idempotency_key, entry_snapshot.snapshot_id),
+            ).fetchone()
+            if prior_trade is not None or prior_event is not None or prior_snapshot is not None:
+                if (
+                    prior_trade is not None
+                    and prior_event is not None
+                    and prior_snapshot is not None
+                    and _paper_entry_rows_match(
+                        prior_trade,
+                        prior_event,
+                        prior_snapshot,
+                        trade,
+                        entry_event,
+                        entry_snapshot,
+                    )
+                ):
+                    return False
+                raise DuplicateTradeError("Paper entry identity or trading date already exists.")
+            session_row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (trade.session_id,),
+            ).fetchone()
+            if session_row is None:
+                raise RepositoryError("Paper entry requires an existing session.")
+            session_state = SessionState(session_row["state"])
+            if session_state not in (SessionState.ARMED, SessionState.SCANNING):
+                raise InvalidStateTransitionError("Session is not eligible for paper entry.")
+            if session_row["trading_date"] != trade.trading_date.isoformat():
+                raise RepositoryError("Trade date does not match its trading session.")
+            if session_row["auth_baseline_at"] is None:
+                raise RepositoryError("Paper entry requires a persisted authentication baseline.")
+            signal_row = connection.execute(
+                "SELECT * FROM signals WHERE signal_id = ?",
+                (trade.signal_id,),
+            ).fetchone()
+            if signal_row is None:
+                raise RepositoryError("Paper entry requires a persisted signal.")
+            if (
+                signal_row["session_id"] != trade.session_id
+                or signal_row["direction"] != trade.direction.value
+                or signal_row["opportunity_at"] <= session_row["auth_baseline_at"]
+                or signal_row["strategy_version"] != session_row["strategy_version"]
+                or utc_iso(trade.entry_at) < signal_row["opportunity_at"]
+            ):
+                raise RepositoryError("Signal is not eligible for this session or auth baseline.")
+            if connection.execute(
+                "SELECT 1 FROM paper_trades WHERE trading_date = ?",
+                (trade.trading_date.isoformat(),),
+            ).fetchone():
+                raise DuplicateTradeError(
+                    f"A paper trade already exists for {trade.trading_date}."
+                )
+            self._insert_trade(connection, trade)
+            self._insert_snapshot(connection, entry_snapshot)
+            self._insert_trade_event(connection, entry_event)
+            update = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET state = 'POSITION_OPEN', version = version + 1, updated_at = ?
+                WHERE session_id = ? AND version = ? AND state IN ('ARMED', 'SCANNING')
+                """,
+                (
+                    utc_iso(trade.updated_at),
+                    trade.session_id,
+                    int(session_row["version"]),
+                ),
+            )
+            if update.rowcount != 1:
+                raise ConcurrentUpdateError("Session changed while recording paper entry.")
+        return True
+
+    def record_paper_exit(
+        self,
+        command: PaperExitCommand,
+        *,
+        lease: WorkerLease,
+    ) -> bool:
+        highest_priority = min(
+            (observation.reason for observation in command.observed_conditions),
+            key=_EXIT_PRIORITY.__getitem__,
+        )
+        if highest_priority is not command.reason:
+            raise ValueError("Selected exit reason violates the required priority.")
+        state = _EXIT_STATE[command.reason]
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            prior = connection.execute(
+                "SELECT * FROM trade_events WHERE idempotency_key = ?",
+                (command.idempotency_key,),
+            ).fetchone()
+            if prior is not None:
+                expected_payload = safe_json_dumps(
+                    {
+                        **dict(command.payload),
+                        "selected_reason": command.reason.value,
+                        "selected_exit_price": command.exit_price,
+                    }
+                )
+                if (
+                    prior["trade_id"] == command.trade_id
+                    and prior["event_id"] == command.event_id
+                    and prior["event_type"] == TradeEventType.PAPER_EXIT.value
+                    and prior["occurred_at"] == utc_iso(command.exit_at)
+                    and prior["payload_json"] == expected_payload
+                ):
+                    return False
+                raise IdempotencyConflictError(
+                    "Paper-exit idempotency key was reused with different content."
+                )
+            trade_row = connection.execute(
+                "SELECT * FROM paper_trades WHERE trade_id = ?",
+                (command.trade_id,),
+            ).fetchone()
+            if trade_row is None:
+                raise KeyError(f"Unknown paper trade: {command.trade_id}")
+            if TradeState(trade_row["status"]) is not TradeState.OPEN:
+                raise TradeNotOpenError("Paper trade is not open.")
+            session_row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (trade_row["session_id"],),
+            ).fetchone()
+            if session_row is None or SessionState(session_row["state"]) is not SessionState.POSITION_OPEN:
+                raise InvalidStateTransitionError("Trade session is not in POSITION_OPEN.")
+            existing_events = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) FROM trade_events WHERE trade_id = ?",
+                    (command.trade_id,),
+                ).fetchone()[0]
+            )
+            sequence = existing_events
+            for observation in command.observed_conditions:
+                sequence += 1
+                event_id = str(uuid5(NAMESPACE_URL, f"mission04:{observation.idempotency_key}"))
+                payload = {
+                    "condition": observation.reason.value,
+                    "details": dict(observation.details),
+                }
+                self._insert_trade_event(
+                    connection,
+                    TradeEvent(
+                        event_id=event_id,
+                        trade_id=command.trade_id,
+                        sequence=sequence,
+                        idempotency_key=observation.idempotency_key,
+                        event_type=TradeEventType.EXIT_CONDITION_OBSERVED,
+                        occurred_at=observation.occurred_at,
+                        payload=payload,
+                    ),
+                )
+            sequence += 1
+            exit_event = TradeEvent(
+                event_id=command.event_id,
+                trade_id=command.trade_id,
+                sequence=sequence,
+                idempotency_key=command.idempotency_key,
+                event_type=TradeEventType.PAPER_EXIT,
+                occurred_at=command.exit_at,
+                payload={
+                    **dict(command.payload),
+                    "selected_reason": command.reason.value,
+                    "selected_exit_price": command.exit_price,
+                },
+            )
+            self._insert_trade_event(connection, exit_event)
+            update_trade = connection.execute(
+                """
+                UPDATE paper_trades
+                SET status = ?, exit_price = ?, exit_at = ?, exit_reason = ?,
+                    version = version + 1, updated_at = ?
+                WHERE trade_id = ? AND status = 'OPEN' AND version = ?
+                """,
+                (
+                    state.value,
+                    command.exit_price,
+                    utc_iso(command.exit_at),
+                    command.reason.value,
+                    utc_iso(command.exit_at),
+                    command.trade_id,
+                    int(trade_row["version"]),
+                ),
+            )
+            if update_trade.rowcount != 1:
+                raise ConcurrentUpdateError("Paper trade changed while recording exit.")
+            update_session = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET state = 'DAY_COMPLETE', version = version + 1, updated_at = ?, finished_at = ?
+                WHERE session_id = ? AND version = ? AND state = 'POSITION_OPEN'
+                """,
+                (
+                    utc_iso(command.exit_at),
+                    utc_iso(command.exit_at),
+                    trade_row["session_id"],
+                    int(session_row["version"]),
+                ),
+            )
+            if update_session.rowcount != 1:
+                raise ConcurrentUpdateError("Trading session changed while recording exit.")
+        return True
+
+    def mark_trade_recovery_required(
+        self,
+        trade_id: str,
+        *,
+        event_id: str,
+        idempotency_key: str,
+        occurred_at: datetime,
+        reason: str,
+        lease: WorkerLease,
+    ) -> bool:
+        if not event_id.strip() or not idempotency_key.strip() or not reason.strip():
+            raise ValueError("Recovery event identity and reason are required.")
+        event_time = utc_iso(occurred_at)
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            prior = connection.execute(
+                "SELECT * FROM trade_events WHERE idempotency_key = ? OR event_id = ?",
+                (idempotency_key, event_id),
+            ).fetchone()
+            if prior is not None:
+                if (
+                    prior["trade_id"] == trade_id
+                    and prior["event_id"] == event_id
+                    and prior["idempotency_key"] == idempotency_key
+                    and prior["event_type"] == TradeEventType.RECOVERY_REQUIRED.value
+                    and prior["payload_json"] == safe_json_dumps({"reason": reason})
+                    and prior["occurred_at"] == event_time
+                ):
+                    return False
+                raise IdempotencyConflictError("Recovery event identity was reused.")
+            trade_row = connection.execute(
+                "SELECT * FROM paper_trades WHERE trade_id = ?",
+                (trade_id,),
+            ).fetchone()
+            if trade_row is None:
+                raise KeyError(f"Unknown paper trade: {trade_id}")
+            if TradeState(trade_row["status"]) is not TradeState.OPEN:
+                raise TradeNotOpenError("Only an open trade can enter recovery-required state.")
+            session_row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (trade_row["session_id"],),
+            ).fetchone()
+            if session_row is None or SessionState(session_row["state"]) is not SessionState.POSITION_OPEN:
+                raise InvalidStateTransitionError("Trade session is not in POSITION_OPEN.")
+            sequence = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM trade_events WHERE trade_id = ?",
+                    (trade_id,),
+                ).fetchone()[0]
+            )
+            self._insert_trade_event(
+                connection,
+                TradeEvent(
+                    event_id=event_id,
+                    trade_id=trade_id,
+                    sequence=sequence,
+                    idempotency_key=idempotency_key,
+                    event_type=TradeEventType.RECOVERY_REQUIRED,
+                    occurred_at=occurred_at,
+                    payload={"reason": reason},
+                ),
+            )
+            update_trade = connection.execute(
+                """
+                UPDATE paper_trades
+                SET status = 'RECOVERY_REQUIRED', version = version + 1, updated_at = ?
+                WHERE trade_id = ? AND status = 'OPEN' AND version = ?
+                """,
+                (event_time, trade_id, int(trade_row["version"])),
+            )
+            update_session = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET state = 'RECOVERY_REQUIRED', version = version + 1, updated_at = ?
+                WHERE session_id = ? AND state = 'POSITION_OPEN' AND version = ?
+                """,
+                (
+                    event_time,
+                    trade_row["session_id"],
+                    int(session_row["version"]),
+                ),
+            )
+            if update_trade.rowcount != 1 or update_session.rowcount != 1:
+                raise ConcurrentUpdateError("Recovery-required transition compare-and-set failed.")
+        return True
+
+    def restore_trade_after_recovery(
+        self,
+        trade_id: str,
+        *,
+        verification_event: SystemEvent,
+        lease: WorkerLease,
+    ) -> bool:
+        if verification_event.event_type != "RECOVERY_VERIFIED":
+            raise ValueError("Recovery verification requires a RECOVERY_VERIFIED event.")
+        event_time = utc_iso(verification_event.occurred_at)
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            trade_row = connection.execute(
+                "SELECT * FROM paper_trades WHERE trade_id = ?",
+                (trade_id,),
+            ).fetchone()
+            if trade_row is None:
+                raise KeyError(f"Unknown paper trade: {trade_id}")
+            if verification_event.session_id != trade_row["session_id"]:
+                raise RepositoryError("Recovery event does not match the trade session.")
+            session_row = connection.execute(
+                "SELECT * FROM trading_sessions WHERE session_id = ?",
+                (trade_row["session_id"],),
+            ).fetchone()
+            if session_row is None:
+                raise RepositoryError("Recovery requires an existing trading session.")
+            prior_event = connection.execute(
+                "SELECT * FROM system_events WHERE idempotency_key = ? OR event_id = ?",
+                (verification_event.idempotency_key, verification_event.event_id),
+            ).fetchone()
+            if prior_event is not None:
+                if (
+                    prior_event["event_id"] == verification_event.event_id
+                    and prior_event["idempotency_key"] == verification_event.idempotency_key
+                    and prior_event["session_id"] == verification_event.session_id
+                    and prior_event["event_type"] == verification_event.event_type
+                    and prior_event["severity"] == verification_event.severity.value
+                    and prior_event["occurred_at"] == event_time
+                    and prior_event["payload_json"] == safe_json_dumps(verification_event.payload)
+                    and TradeState(trade_row["status"]) is TradeState.OPEN
+                    and SessionState(session_row["state"]) is SessionState.POSITION_OPEN
+                ):
+                    return False
+                raise IdempotencyConflictError("Recovery verification event identity was reused.")
+            if TradeState(trade_row["status"]) is not TradeState.RECOVERY_REQUIRED:
+                raise TradeNotOpenError("Trade is not awaiting recovery verification.")
+            if SessionState(session_row["state"]) is not SessionState.RECOVERY_REQUIRED:
+                raise InvalidStateTransitionError(
+                    "Trading session is not awaiting recovery verification."
+                )
+            self._insert_system_event(connection, verification_event)
+            update_trade = connection.execute(
+                """
+                UPDATE paper_trades
+                SET status = 'OPEN', version = version + 1, updated_at = ?
+                WHERE trade_id = ? AND status = 'RECOVERY_REQUIRED' AND version = ?
+                """,
+                (event_time, trade_id, int(trade_row["version"])),
+            )
+            update_session = connection.execute(
+                """
+                UPDATE trading_sessions
+                SET state = 'POSITION_OPEN', reason = NULL, version = version + 1,
+                    updated_at = ?
+                WHERE session_id = ? AND state = 'RECOVERY_REQUIRED' AND version = ?
+                """,
+                (
+                    event_time,
+                    trade_row["session_id"],
+                    int(session_row["version"]),
+                ),
+            )
+            if update_trade.rowcount != 1 or update_session.rowcount != 1:
+                raise ConcurrentUpdateError("Recovery verification compare-and-set failed.")
+        return True
+
+    def _assert_current_lease(
+        self,
+        connection: sqlite3.Connection,
+        lease: WorkerLease,
+    ) -> None:
+        row = connection.execute(
+            "SELECT owner_id, fencing_token, expires_at FROM worker_leases WHERE lease_name = ?",
+            (lease.lease_name,),
+        ).fetchone()
+        at_text = utc_iso(self._clock())
+        if (
+            row is None
+            or row["owner_id"] != lease.owner_id
+            or int(row["fencing_token"]) != lease.fencing_token
+            or row["expires_at"] <= at_text
+        ):
+            raise StaleWorkerLeaseError("Worker lease is expired or has been superseded.")
+
+    @staticmethod
+    def _insert_trade(connection: sqlite3.Connection, trade: PaperTrade) -> None:
+        contract = trade.contract
+        connection.execute(
+            """
+            INSERT INTO paper_trades (
+                trade_id, session_id, trading_date, signal_id, direction, status,
+                futures_exchange, futures_segment, futures_instrument_type,
+                futures_underlying, futures_symbol, futures_token, futures_expiry,
+                lot_size, quantity, master_fetched_at, master_fingerprint,
+                entry_price, entry_at, target_price, exit_price, exit_at, exit_reason,
+                version, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+            """,
+            (
+                trade.trade_id,
+                trade.session_id,
+                trade.trading_date.isoformat(),
+                trade.signal_id,
+                trade.direction.value,
+                trade.state.value,
+                contract.exchange,
+                contract.segment,
+                contract.instrument_type,
+                contract.underlying,
+                contract.tradingsymbol,
+                contract.instrument_token,
+                contract.expiry.isoformat(),
+                contract.lot_size,
+                trade.quantity,
+                utc_iso(contract.master_fetched_at),
+                contract.master_fingerprint,
+                trade.entry_price,
+                utc_iso(trade.entry_at),
+                trade.target_price,
+                trade.version,
+                utc_iso(trade.created_at),
+                utc_iso(trade.updated_at),
+            ),
+        )
+
+    @staticmethod
+    def _insert_snapshot(connection: sqlite3.Connection, snapshot: MarketSnapshot) -> None:
+        connection.execute(
+            """
+            INSERT INTO market_snapshots (
+                snapshot_id, session_id, trade_id, role, instrument_token, sampled_at,
+                source_at, last_price, freshness, source, idempotency_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snapshot.snapshot_id,
+                snapshot.session_id,
+                snapshot.trade_id,
+                snapshot.role.value,
+                snapshot.instrument_token,
+                utc_iso(snapshot.sampled_at),
+                _optional_timestamp(snapshot.source_at),
+                snapshot.last_price,
+                snapshot.freshness,
+                snapshot.source,
+                snapshot.idempotency_key,
+            ),
+        )
+
+    @staticmethod
+    def _insert_trade_event(connection: sqlite3.Connection, event: TradeEvent) -> None:
+        connection.execute(
+            """
+            INSERT INTO trade_events (
+                event_id, trade_id, sequence, idempotency_key, event_type, occurred_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_id,
+                event.trade_id,
+                event.sequence,
+                event.idempotency_key,
+                event.event_type.value,
+                utc_iso(event.occurred_at),
+                safe_json_dumps(event.payload),
+            ),
+        )
+
+    @staticmethod
+    def _insert_system_event(connection: sqlite3.Connection, event: SystemEvent) -> None:
+        connection.execute(
+            """
+            INSERT INTO system_events (
+                event_id, session_id, idempotency_key, event_type, severity,
+                occurred_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.event_id,
+                event.session_id,
+                event.idempotency_key,
+                event.event_type,
+                event.severity.value,
+                utc_iso(event.occurred_at),
+                safe_json_dumps(event.payload),
+            ),
+        )
+
+
+def _validate_page(limit: int, offset: int) -> None:
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100.")
+    if offset < 0:
+        raise ValueError("offset cannot be negative.")
+
+
+def _optional_timestamp(value: datetime | None) -> str | None:
+    return utc_iso(value) if value is not None else None
+
+
+def _candle_hash(candle: SpotCandle) -> str:
+    content = json.dumps(
+        {
+            "instrument_token": candle.instrument_token,
+            "interval": candle.interval,
+            "candle_open_at": utc_iso(candle.candle_open_at),
+            "open": candle.open,
+            "high": candle.high,
+            "low": candle.low,
+            "close": candle.close,
+            "volume": candle.volume,
+        },
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return sha256(content).hexdigest()
+
+
+def _evaluation_row_matches(row: sqlite3.Row, values: tuple[Any, ...]) -> bool:
+    # Keep the first creation timestamp; retries can arrive on a later clock tick.
+    return tuple(row[key] for key in (
+        "evaluation_id", "session_id", "candle_b_close_at", "strategy_version",
+        "result", "evaluation_json",
+    )) == values[:-1]
+
+
+def _signal_from_row(row: sqlite3.Row) -> Signal:
+    return Signal(
+        signal_id=row["signal_id"],
+        evaluation_id=row["evaluation_id"],
+        session_id=row["session_id"],
+        direction=Direction(row["direction"]),
+        candle_a_open_at=_parse_required(row["candle_a_open_at"]),
+        candle_b_open_at=_parse_required(row["candle_b_open_at"]),
+        opportunity_at=_parse_required(row["opportunity_at"]),
+        strategy_version=row["strategy_version"],
+        values=json_load_object(row["values_json"]),
+        created_at=_parse_required(row["created_at"]),
+    )
+
+
+def _evaluation_identity_row(
+    connection: sqlite3.Connection,
+    values: tuple[Any, ...],
+) -> sqlite3.Row | None:
+    return connection.execute(
+        """
+        SELECT * FROM scan_evaluations
+        WHERE evaluation_id = ? OR
+            (session_id = ? AND candle_b_close_at = ? AND strategy_version = ?)
+        """,
+        values[:1] + values[1:4],
+    ).fetchone()
+
+
+def _signal_row_matches(row: sqlite3.Row, values: tuple[Any, ...]) -> bool:
+    return tuple(row[key] for key in (
+        "signal_id", "evaluation_id", "session_id", "direction", "candle_a_open_at",
+        "candle_b_open_at", "opportunity_at", "strategy_version", "values_json",
+    )) == values[:-1]
+
+
+def _signal_identity_row(
+    connection: sqlite3.Connection,
+    values: tuple[Any, ...],
+) -> sqlite3.Row | None:
+    return connection.execute(
+        """
+        SELECT * FROM signals
+        WHERE signal_id = ? OR evaluation_id = ? OR
+            (session_id = ? AND opportunity_at = ? AND strategy_version = ?)
+        """,
+        (values[0], values[1], values[2], values[6], values[7]),
+    ).fetchone()
+
+
+def _paper_entry_rows_match(
+    trade_row: sqlite3.Row,
+    event_row: sqlite3.Row,
+    snapshot_row: sqlite3.Row,
+    trade: PaperTrade,
+    event: TradeEvent,
+    snapshot: MarketSnapshot,
+) -> bool:
+    contract = trade.contract
+    expected_trade = (
+        trade.trade_id,
+        trade.session_id,
+        trade.trading_date.isoformat(),
+        trade.signal_id,
+        trade.direction.value,
+        trade.state.value,
+        contract.exchange,
+        contract.segment,
+        contract.instrument_type,
+        contract.underlying,
+        contract.tradingsymbol,
+        contract.instrument_token,
+        contract.expiry.isoformat(),
+        contract.lot_size,
+        trade.quantity,
+        utc_iso(contract.master_fetched_at),
+        contract.master_fingerprint,
+        trade.entry_price,
+        utc_iso(trade.entry_at),
+        trade.target_price,
+        None,
+        None,
+        None,
+        trade.version,
+        utc_iso(trade.created_at),
+        utc_iso(trade.updated_at),
+    )
+    expected_event = (
+        event.event_id,
+        event.trade_id,
+        event.sequence,
+        event.idempotency_key,
+        event.event_type.value,
+        utc_iso(event.occurred_at),
+        safe_json_dumps(event.payload),
+    )
+    expected_snapshot = (
+        snapshot.snapshot_id,
+        snapshot.session_id,
+        snapshot.trade_id,
+        snapshot.role.value,
+        snapshot.instrument_token,
+        utc_iso(snapshot.sampled_at),
+        _optional_timestamp(snapshot.source_at),
+        snapshot.last_price,
+        snapshot.freshness,
+        snapshot.source,
+        snapshot.idempotency_key,
+    )
+    return (
+        tuple(trade_row[key] for key in (
+            "trade_id", "session_id", "trading_date", "signal_id", "direction", "status",
+            "futures_exchange", "futures_segment", "futures_instrument_type",
+            "futures_underlying", "futures_symbol", "futures_token", "futures_expiry",
+            "lot_size", "quantity", "master_fetched_at", "master_fingerprint",
+            "entry_price", "entry_at", "target_price", "exit_price", "exit_at",
+            "exit_reason", "version", "created_at", "updated_at",
+        )) == expected_trade
+        and tuple(event_row[key] for key in (
+            "event_id", "trade_id", "sequence", "idempotency_key", "event_type",
+            "occurred_at", "payload_json",
+        )) == expected_event
+        and tuple(snapshot_row[key] for key in (
+            "snapshot_id", "session_id", "trade_id", "role", "instrument_token",
+            "sampled_at", "source_at", "last_price", "freshness", "source",
+            "idempotency_key",
+        )) == expected_snapshot
+    )
+
+
+def _persistence_original_time(
+    connection: sqlite3.Connection,
+    entity_type: PersistenceEntityType,
+    entity_id: str,
+    existing_row: sqlite3.Row | None,
+    input_time: datetime,
+) -> datetime:
+    entity_column = (
+        "evaluation_id"
+        if entity_type is PersistenceEntityType.EVALUATION
+        else "signal_id"
+    )
+    prior = connection.execute(
+        """
+        SELECT original_event_at FROM persistence_attempts
+        WHERE entity_type = ? AND entity_id = ?
+        ORDER BY retry_number LIMIT 1
+        """,
+        (entity_type.value, entity_id),
+    ).fetchone()
+    if prior is not None:
+        return _parse_required(prior["original_event_at"])
+    if existing_row is not None and existing_row[entity_column] == entity_id:
+        return _parse_required(existing_row["created_at"])
+    return input_time
+
+
+def _next_persistence_attempt_number(
+    connection: sqlite3.Connection,
+    entity_type: PersistenceEntityType,
+    entity_id: str,
+    *,
+    entity_exists: bool,
+) -> int:
+    row = connection.execute(
+        """
+        SELECT MAX(retry_number) AS retry_number FROM persistence_attempts
+        WHERE entity_type = ? AND entity_id = ?
+        """,
+        (entity_type.value, entity_id),
+    ).fetchone()
+    if row["retry_number"] is None:
+        return 1 if entity_exists else 0
+    return int(row["retry_number"]) + 1
+
+
+def _insert_persistence_attempt(
+    connection: sqlite3.Connection,
+    entity_type: PersistenceEntityType,
+    entity_id: str,
+    original_event_at: datetime,
+    attempted_at: str,
+    retry_number: int,
+    outcome: PersistenceAttemptOutcome,
+    error_classification: PersistenceErrorClass | None,
+) -> None:
+    event_id = str(
+        uuid5(
+            NAMESPACE_URL,
+            f"mission04:persistence:{entity_type.value}:{entity_id}:{retry_number}",
+        )
+    )
+    connection.execute(
+        """
+        INSERT INTO persistence_attempts (
+            event_id, entity_type, entity_id, original_event_at, attempted_at,
+            attempt_type, outcome, retry_number, error_classification
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event_id,
+            entity_type.value,
+            entity_id,
+            utc_iso(original_event_at),
+            attempted_at,
+            PersistenceAttemptType.INITIAL.value
+            if retry_number == 0
+            else PersistenceAttemptType.RETRY.value,
+            outcome.value,
+            retry_number,
+            error_classification.value if error_classification is not None else None,
+        ),
+    )
+
+
+def _persistence_attempt_from_row(row: sqlite3.Row) -> PersistenceAttempt:
+    return PersistenceAttempt(
+        event_id=row["event_id"],
+        entity_type=PersistenceEntityType(row["entity_type"]),
+        entity_id=row["entity_id"],
+        original_event_at=_parse_required(row["original_event_at"]),
+        attempted_at=_parse_required(row["attempted_at"]),
+        attempt_type=PersistenceAttemptType(row["attempt_type"]),
+        outcome=PersistenceAttemptOutcome(row["outcome"]),
+        retry_number=int(row["retry_number"]),
+        error_classification=(
+            PersistenceErrorClass(row["error_classification"])
+            if row["error_classification"] is not None
+            else None
+        ),
+    )
+
+
+def _session_from_row(row: sqlite3.Row) -> TradingSession:
+    lifecycle = (
+        Mission04LifecycleState(row["lifecycle_state"])
+        if "lifecycle_state" in row.keys()
+        else Mission04LifecycleState.WAITING_FOR_SESSION
+    )
+    return TradingSession(
+        session_id=row["session_id"],
+        trading_date=date.fromisoformat(row["trading_date"]),
+        state=SessionState(row["state"]),
+        calendar_version=row["calendar_version"],
+        auth_epoch=row["auth_epoch"],
+        auth_baseline_at=_parse_optional(row["auth_baseline_at"]),
+        last_entry_candle_close_at=_parse_optional(row["last_entry_candle_close_at"]),
+        strategy_version=row["strategy_version"],
+        started_at=_parse_optional(row["started_at"]),
+        finished_at=_parse_optional(row["finished_at"]),
+        reason=row["reason"],
+        version=int(row["version"]),
+        created_at=_parse_required(row["created_at"]),
+        updated_at=_parse_required(row["updated_at"]),
+        lifecycle_state=lifecycle,
+    )
+
+
+def _contract_from_row(row: sqlite3.Row) -> SelectedFuturesContract:
+    return SelectedFuturesContract(
+        exchange=row["futures_exchange"],
+        segment=row["futures_segment"],
+        instrument_type=row["futures_instrument_type"],
+        underlying=row["futures_underlying"],
+        tradingsymbol=row["futures_symbol"],
+        instrument_token=int(row["futures_token"]),
+        expiry=date.fromisoformat(row["futures_expiry"]),
+        lot_size=int(row["lot_size"]),
+        master_fetched_at=_parse_required(row["master_fetched_at"]),
+        master_fingerprint=row["master_fingerprint"],
+    )
+
+
+def _trade_from_row(row: sqlite3.Row) -> PaperTrade:
+    reason = ExitReason(row["exit_reason"]) if row["exit_reason"] is not None else None
+    return PaperTrade(
+        trade_id=row["trade_id"],
+        session_id=row["session_id"],
+        trading_date=date.fromisoformat(row["trading_date"]),
+        signal_id=row["signal_id"],
+        direction=Direction(row["direction"]),
+        state=TradeState(row["status"]),
+        contract=_contract_from_row(row),
+        quantity=int(row["quantity"]),
+        entry_price=float(row["entry_price"]),
+        entry_at=_parse_required(row["entry_at"]),
+        target_price=float(row["target_price"]),
+        exit_price=float(row["exit_price"]) if row["exit_price"] is not None else None,
+        exit_at=_parse_optional(row["exit_at"]),
+        exit_reason=reason,
+        version=int(row["version"]),
+        created_at=_parse_required(row["created_at"]),
+        updated_at=_parse_required(row["updated_at"]),
+    )
+
+
+def _candle_from_row(row: sqlite3.Row) -> SpotCandle:
+    return SpotCandle(
+        candle_id=row["candle_id"],
+        instrument_token=int(row["instrument_token"]),
+        interval=row["interval"],
+        candle_open_at=_parse_required(row["candle_open_at"]),
+        open=float(row["open"]),
+        high=float(row["high"]),
+        low=float(row["low"]),
+        close=float(row["close"]),
+        volume=float(row["volume"]) if row["volume"] is not None else None,
+        source=row["source"],
+        received_at=_parse_required(row["received_at"]),
+    )
+
+
+def _market_snapshot_from_row(row: sqlite3.Row) -> MarketSnapshot:
+    return MarketSnapshot(
+        snapshot_id=row["snapshot_id"],
+        session_id=row["session_id"],
+        trade_id=row["trade_id"],
+        role=MarketRole(row["role"]),
+        instrument_token=int(row["instrument_token"]),
+        sampled_at=_parse_required(row["sampled_at"]),
+        source_at=_parse_optional(row["source_at"]),
+        last_price=float(row["last_price"]),
+        freshness=row["freshness"],
+        source=row["source"],
+        idempotency_key=row["idempotency_key"],
+    )
+
+
+def _trade_event_from_row(row: sqlite3.Row) -> TradeEvent:
+    return TradeEvent(
+        event_id=row["event_id"],
+        trade_id=row["trade_id"],
+        sequence=int(row["sequence"]),
+        idempotency_key=row["idempotency_key"],
+        event_type=TradeEventType(row["event_type"]),
+        occurred_at=_parse_required(row["occurred_at"]),
+        payload=json_load_object(row["payload_json"]),
+    )
+
+
+def _system_event_from_row(row: sqlite3.Row) -> SystemEvent:
+    return SystemEvent(
+        event_id=row["event_id"],
+        session_id=row["session_id"],
+        idempotency_key=row["idempotency_key"],
+        event_type=row["event_type"],
+        severity=EventSeverity(row["severity"]),
+        occurred_at=_parse_required(row["occurred_at"]),
+        payload=json_load_object(row["payload_json"]),
+    )
+
+
+def _parse_required(value: str) -> datetime:
+    from app.mission04.models import parse_utc
+
+    return parse_utc(value)
+
+
+def _parse_optional(value: str | None) -> datetime | None:
+    return _parse_required(value) if value is not None else None
+
+
+def _scheduler_task_from_row(row: sqlite3.Row) -> SchedulerTask:
+    return SchedulerTask(
+        task_key=row["task_key"],
+        trading_date=date.fromisoformat(row["trading_date"]),
+        task_name=row["task_name"],
+        status=SchedulerTaskStatus(row["status"]),
+        scheduled_at=_parse_required(row["scheduled_at"]),
+        last_attempt_at=_parse_optional(row["last_attempt_at"]),
+        completed_at=_parse_optional(row["completed_at"]),
+        attempt_count=int(row["attempt_count"]),
+        payload=json_load_object(row["payload_json"]),
+    )

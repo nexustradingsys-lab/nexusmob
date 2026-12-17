@@ -36,7 +36,78 @@ def test_production_compose_preserves_stage0_reasoning_secret():
     )
     service = compose["services"]["nexus-mobile"]
 
+    assert service["user"] == "10001:10001"
+    assert service["read_only"] is True
+    assert any(entry.startswith("/tmp:") for entry in service["tmpfs"])
+    assert {"kite_api_key", "kite_api_secret"} <= set(service["secrets"])
     assert "openai_api_key" in service["secrets"]
     assert compose["secrets"]["openai_api_key"]["file"] == (
         "/opt/nexus-mobile/secrets/openai_api_key.txt"
+    )
+    assert "mission04_diagnostic_operator_token" in service["secrets"]
+    assert compose["secrets"]["mission04_diagnostic_operator_token"]["file"] == (
+        "/opt/nexus-mobile/secrets/mission04_diagnostic_operator_token.txt"
+    )
+    assert any(volume.startswith("kite-auth:") for volume in service["volumes"])
+    assert compose["volumes"]["kite-auth"]["name"] == "nexus-mobile-kite-auth"
+
+
+def test_image_includes_only_the_mission04_calendar_files():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+
+    calendar_paths = (
+        "data/mission04/nse_equity_derivatives_calendar_2026.json",
+        "data/mission04/nse_trading_calendar_2027.json",
+    )
+
+    assert "data/**" in dockerignore
+    assert "!data/mission04/" in dockerignore
+    assert "data/mission04/**" in dockerignore
+    for path in calendar_paths:
+        assert f"!{path}" in dockerignore
+        assert path in dockerfile
+
+
+def test_image_uses_an_immutable_python_base_image():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+    assert "FROM python:3.12-slim@sha256:" in dockerfile
+
+
+def test_mission04_diagnostic_override_adds_only_diagnostic_and_telegram_secrets():
+    compose = yaml.safe_load(
+        (ROOT / "deploy" / "compose.mission04-diagnostic.override.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert set(compose) == {"services", "secrets"}
+    assert compose["services"]["nexus-mobile"] == {
+        "secrets": [
+            "mission04_diagnostic_operator_token",
+            "telegram_bot_token",
+            "telegram_chat_id",
+        ]
+    }
+    assert compose["secrets"]["mission04_diagnostic_operator_token"]["file"] == (
+        "/opt/nexus-mobile/secrets/mission04_diagnostic_operator_token.txt"
+    )
+    assert compose["secrets"]["telegram_bot_token"]["file"] == (
+        "/opt/nexus-mobile/secrets/telegram_bot_token.txt"
+    )
+    assert compose["secrets"]["telegram_chat_id"]["file"] == (
+        "/opt/nexus-mobile/secrets/telegram_chat_id.txt"
+    )
+
+
+def test_mission04_production_override_requires_an_explicit_release_image():
+    compose = yaml.safe_load(
+        (ROOT / "deploy" / "compose.option-a.mission04.override.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert compose["services"]["nexus-mobile"]["image"] == (
+        "${MISSION04_IMAGE:?Set the reviewed Mission 04 image}"
     )

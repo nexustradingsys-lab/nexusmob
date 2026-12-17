@@ -11,13 +11,26 @@ def _read_secret(env_name: str | None, secret_name: str) -> str:
     env_val = os.getenv(env_name, "").strip() if env_name else ""
     if env_val:
         return env_val
-    secrets_dir = Path(os.getenv("SECRETS_DIR", "/run/secrets"))
+    configured_secrets_dir = os.getenv("SECRETS_DIR")
+    secrets_dir = Path(configured_secrets_dir or "/run/secrets")
     secret_path = secrets_dir / secret_name
     if secret_path.is_file():
         try:
             return secret_path.read_text(encoding="utf-8").strip()
         except OSError:
-            pass
+            return ""
+    if os.name == "nt" and env_name in {"KITE_API_KEY", "KITE_API_SECRET"}:
+        local_secrets_dir = (
+            Path(configured_secrets_dir)
+            if configured_secrets_dir
+            else Path(__file__).resolve().parents[1] / "secrets"
+        )
+        local_secret_path = local_secrets_dir / f"{secret_name}.txt"
+        if local_secret_path.is_file():
+            try:
+                return local_secret_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return ""
     return ""
 
 
@@ -41,6 +54,9 @@ class Settings:
     openai_api_key: str = field(default="", repr=False)
     openai_model: str = "gpt-4.1-mini"
     openai_timeout_seconds: int = 60
+    mission04_diagnostic_operator_token: str = field(default="", repr=False)
+    telegram_bot_token: str = field(default="", repr=False)
+    telegram_chat_id: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +79,18 @@ class Settings:
             openai_api_key=_read_secret_file("openai_api_key"),
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip(),
             openai_timeout_seconds=int(os.getenv("OPENAI_TIMEOUT_SECONDS", "60")),
+            mission04_diagnostic_operator_token=_read_secret(
+                "MISSION04_DIAGNOSTIC_OPERATOR_TOKEN",
+                "mission04_diagnostic_operator_token",
+            ),
+            telegram_bot_token=_read_secret(
+                "TELEGRAM_BOT_TOKEN",
+                "telegram_bot_token",
+            ),
+            telegram_chat_id=_read_secret(
+                "TELEGRAM_CHAT_ID",
+                "telegram_chat_id",
+            ),
         )
 
     @property

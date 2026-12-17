@@ -1,5 +1,7 @@
+.git/
 .env
 secrets/
+*.tar
 .venv/
 __pycache__/
 .pytest_cache/
@@ -7,4 +9,8 @@ __pycache__/
 data/**
 !data/stage1/
 !data/stage1/runs/
+!data/mission04/
+data/mission04/**
+!data/mission04/nse_equity_derivatives_calendar_2026.json
+!data/mission04/nse_trading_calendar_2027.json
 tests/

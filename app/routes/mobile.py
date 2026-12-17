@@ -21,6 +21,11 @@ from app.config import settings
 from app.routes.daily_scanner_ui import DAILY_SCANNER_HTML
 from app.routes.intraday_scanner_ui import INTRADAY_SCANNER_HTML
 from app.routes.jarvis_ui import JARVIS_HOME_HTML, JARVIS_HOME_SCRIPT, JARVIS_STYLES
+from app.routes.mission04_ui import (
+    MISSION04_STYLES,
+    MISSION04_UI_HTML,
+    MISSION04_UI_SCRIPT,
+)
 from app.security import safe_error
 
 router = APIRouter()
@@ -196,7 +201,7 @@ MOBILE_HTML = (
     "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
     "<meta name=\"theme-color\" content=\"#050b14\"><title>Nexus · Trading Intelligence</title>"
-    f"<style>{JARVIS_STYLES}</style></head>"
+    f"<style>{JARVIS_STYLES}{MISSION04_STYLES}</style></head>"
     + JARVIS_HOME_HTML
     + """
 <main id="stage-screen" class="workspace" hidden>
@@ -237,9 +242,13 @@ MOBILE_HTML = (
     + DAILY_SCANNER_HTML
     + """</div>
 </main>
+"""
+    + MISSION04_UI_HTML
+    + """
 <footer class="nexus-footer">NEXUS · TRADING INTELLIGENCE</footer>
 <script>"""
     + JARVIS_HOME_SCRIPT
+    + MISSION04_UI_SCRIPT
     + """</script>
 <script>
 async function acquire(path,payload,status){const el=document.getElementById(status);el.textContent='Acquiring...';try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})});const text=await r.text();if(!r.ok){if(r.status===401)window.dispatchEvent(new Event('nexus:auth-expired'));let message='Request failed.';try{const error=JSON.parse(text);message=typeof error.detail==='string'?error.detail:typeof error.message==='string'?error.message:message;}catch(_){message=text||message;}throw new Error(message);}const data=JSON.parse(text);const serialized=JSON.stringify(data,null,2);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([serialized],{type:'application/json'}));a.download=r.headers.get('X-Download-Filename')||'nexus-mobile.json';a.click();URL.revokeObjectURL(a.href);if(path==='/mobile/stage0/raw'){const executionStatus=r.headers.get('X-Acquisition-Status')||data.status||'SUCCESS';const timestamp=data.execution&&data.execution.timestamp;const sourceErrors=data.audit&&data.audit.source_errors;const errorSummary=sourceErrors&&typeof sourceErrors==='object'&&!Array.isArray(sourceErrors)?Object.entries(sourceErrors).map(([source,error])=>source+': '+error).join('; '):'';el.textContent='Complete · '+executionStatus+(timestamp?' · '+timestamp:'')+(errorSummary?' · Source errors: '+errorSummary:'');}else{el.textContent='Complete';}}catch(e){el.textContent='Failed: '+e.message;}}

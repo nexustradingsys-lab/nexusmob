@@ -9,6 +9,7 @@ def safe_error(error: BaseException) -> str:
         settings.kite_api_key,
         settings.kite_api_secret,
         settings.kite_access_token,
+        getattr(settings, "mission04_diagnostic_operator_token", ""),
         getattr(settings, "openai_api_key", ""),
         get_access_token() or "",
     ):

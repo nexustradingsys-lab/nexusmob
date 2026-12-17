@@ -1,6 +1,8 @@
 import logging
 import time
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -17,6 +19,12 @@ from app.logging_config import configure_logging
 from app.routes.automation import router as automation_router
 from app.routes.daily_scanner import router as daily_scanner_router
 from app.routes.intraday_scanner import router as intraday_scanner_router
+from app.routes.mission04_diagnostic import router as mission04_diagnostic_router
+from app.mission04.database import Mission04Database
+from app.mission04.reminder_scheduler import Mission04ReminderScheduler
+from app.mission04.telegram import build_reminder_delivery
+from app.mission04.repository import Mission04Repository
+from app.routes.mission04_ui import router as mission04_ui_router
 from app.routes.mobile import router
 
 configure_logging()
@@ -30,6 +38,8 @@ async def lifespan(app: FastAPI):
     app.state.intraday_scanner_service = ScannerService(scanner_paths)
     app.state.daily_scanner_service = DailyScannerService(scanner_paths)
     app.state.sop_context_provider = SopContextProvider()
+    app.state.mission04_reminder_scheduler = None
+    app.state.mission04_repository = None
     app.state.kite_provider = None
     auth_session = KiteAuthSession(settings)
     app.state.kite_auth = auth_session
@@ -47,11 +57,56 @@ async def lifespan(app: FastAPI):
                 logger.error("Kite initialization failed category=%s", type(exc).__name__)
     else:
         logger.warning("Kite API credentials are not configured")
+    mission04_database_path = Path(
+        os.getenv(
+            "MISSION04_DATABASE_PATH",
+            str(settings.analysis_runs_path / "mission04" / "mission04.sqlite3"),
+        )
+    )
+    try:
+        mission04_database = Mission04Database(mission04_database_path)
+        mission04_repository = Mission04Repository(mission04_database)
+        app.state.mission04_repository = mission04_repository
+        bot_token = (
+            os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+            or settings.telegram_bot_token
+        )
+        chat_id = (
+            os.getenv("TELEGRAM_CHAT_ID", "").strip()
+            or settings.telegram_chat_id
+        )
+        delivery = build_reminder_delivery(
+            bot_token=bot_token,
+            chat_id=chat_id,
+        )
+
+        def auth_status(reference_at):
+            try:
+                return auth_session.initialize() is not None
+            except Exception:
+                return False
+
+        reminder_scheduler = Mission04ReminderScheduler(
+            mission04_database,
+            auth_status=auth_status,
+            delivery=delivery,
+        )
+        app.state.mission04_reminder_scheduler = reminder_scheduler
+        reminder_scheduler.start()
+    except Exception as exc:
+        logger.warning(
+            "Mission 04 reminder scheduler unavailable category=%s",
+            type(exc).__name__,
+        )
     if not settings.openai_api_key_configured:
         logger.warning(
             "OpenAI API key is unavailable; Stage 0 reasoning is disabled"
         )
     yield
+    reminder_scheduler = getattr(app.state, "mission04_reminder_scheduler", None)
+    if reminder_scheduler is not None:
+        await reminder_scheduler.stop()
+    app.state.mission04_repository = None
     app.state.kite_provider = None
     app.state.run_manager = None
     app.state.intraday_scanner_service = None
@@ -70,11 +125,20 @@ app.include_router(router)
 app.include_router(automation_router)
 app.include_router(intraday_scanner_router)
 app.include_router(daily_scanner_router)
+app.include_router(mission04_diagnostic_router)
+app.include_router(mission04_ui_router)
 
 
 @app.middleware("http")
 async def request_logging(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or str(uuid4())
+    is_mission04_diagnostic = (
+        request.url.path == "/api/mission04/market-data/diagnostic"
+    )
+    request_id = (
+        str(uuid4())
+        if is_mission04_diagnostic
+        else request.headers.get("X-Request-ID") or str(uuid4())
+    )
     request.state.request_id = request_id
     started = time.perf_counter()
     try:
@@ -83,6 +147,11 @@ async def request_logging(request: Request, call_next):
         logger.error("request_failed request_id=%s endpoint=%s category=%s", request_id, request.url.path, type(exc).__name__)
         raise
     response.headers["X-Request-ID"] = request_id
+    if is_mission04_diagnostic:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
     stage = request.url.path.split("/")[2] if request.url.path.startswith("/mobile/stage") else "mobile"
     acquisition_status = response.headers.get("X-Acquisition-Status", "FAILED" if response.status_code >= 400 else "HTTP_OK")
     logger.info("request_complete request_id=%s endpoint=%s stage=%s acquisition_status=%s source=%s execution_id=%s status=%s duration_ms=%.2f", request_id, request.url.path, stage, acquisition_status, "Kite+NSE" if stage == "stage2" else "NSE" if stage == "stage1" else "Kite+NSE", response.headers.get("X-Execution-ID", "not-attached"), response.status_code, (time.perf_counter() - started) * 1000)

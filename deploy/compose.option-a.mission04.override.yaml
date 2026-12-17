@@ -1,0 +1,34 @@
+# Prepared for review only. Pair with the active Option A file after an approved release.
+# This adds no trading-worker command or service.
+services:
+  nexus-mobile:
+    image: "${MISSION04_IMAGE:?Set the reviewed Mission 04 image}"
+    environment:
+      MISSION04_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3
+      MISSION04_CALENDAR_PATH: "${MISSION04_CALENDAR_PATH:?Set the absolute path to the selected annual calendar}"
+      MISSION04_CALENDAR_MAX_AGE_SECONDS: "${MISSION04_CALENDAR_MAX_AGE_SECONDS:?Set the approved calendar age limit}"
+      MISSION04_MASTER_MAX_AGE_SECONDS: "${MISSION04_MASTER_MAX_AGE_SECONDS:?Set the approved instrument-master age limit}"
+      MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS: "${MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS:?Set the approved futures quote age limit}"
+      MISSION04_PRICE_TICK: "${MISSION04_PRICE_TICK:?Set the validated futures price tick}"
+      MISSION04_QUOTE_CLOCK_SKEW_SECONDS: "${MISSION04_QUOTE_CLOCK_SKEW_SECONDS:?Set the approved quote clock-skew limit}"
+      MISSION04_MAX_HISTORY_RANGE_SECONDS: "${MISSION04_MAX_HISTORY_RANGE_SECONDS:?Set the approved history range}"
+      MISSION04_REGULAR_SESSION_SOURCE_REFERENCE: "${MISSION04_REGULAR_SESSION_SOURCE_REFERENCE:?Set the verified regular-session source}"
+      MISSION04_CANDLE_TIMESTAMP_SEMANTICS: "${MISSION04_CANDLE_TIMESTAMP_SEMANTICS:?Set only after verifying Kite candle timestamps}"
+      MISSION04_NAIVE_TIMESTAMP_TIMEZONE: "${MISSION04_NAIVE_TIMESTAMP_TIMEZONE:-}"
+    secrets:
+      - mission04_diagnostic_operator_token
+      - telegram_bot_token
+      - telegram_chat_id
+    volumes:
+      - type: bind
+        source: /opt/nexus-mobile/data/mission04
+        target: /opt/nexus-mobile/data/mission04
+        read_only: true
+
+secrets:
+  mission04_diagnostic_operator_token:
+    file: /opt/nexus-mobile/secrets/mission04_diagnostic_operator_token.txt
+  telegram_bot_token:
+    file: /opt/nexus-mobile/secrets/telegram_bot_token.txt
+  telegram_chat_id:
+    file: /opt/nexus-mobile/secrets/telegram_chat_id.txt

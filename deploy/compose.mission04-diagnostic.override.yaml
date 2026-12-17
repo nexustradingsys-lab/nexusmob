@@ -1,0 +1,14 @@
+services:
+  nexus-mobile:
+    secrets:
+      - mission04_diagnostic_operator_token
+      - telegram_bot_token
+      - telegram_chat_id
+
+secrets:
+  mission04_diagnostic_operator_token:
+    file: /opt/nexus-mobile/secrets/mission04_diagnostic_operator_token.txt
+  telegram_bot_token:
+    file: /opt/nexus-mobile/secrets/telegram_bot_token.txt
+  telegram_chat_id:
+    file: /opt/nexus-mobile/secrets/telegram_chat_id.txt

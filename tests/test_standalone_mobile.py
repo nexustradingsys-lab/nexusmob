@@ -23,6 +23,7 @@ from app.acquisition.nse import NseRawClient
 from app.automation import stage0_reasoning
 from app.auth import zerodha
 from app import main as main_module
+from app import config as config_module
 from app.config import Settings
 from app.routes import mobile
 from app.security import safe_error
@@ -325,7 +326,7 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
     monkeypatch.setattr(mobile, "Stage2Acquisition", lambda provider: SimpleNamespace(acquire=lambda symbols: {"schema_version": "mobile_raw_v2", "stage": 2, "symbols_requested": symbols, "symbols": [], "market_context": {"nifty": {}, "segment_indices": {}}}))
     with TestClient(app) as client:
         paths = {route.path for route in app.routes if hasattr(route, "methods")}
-        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/runs/{run_id}/stage0/preflight", "/automation/runs/{run_id}/stage0/analyze", "/automation/health", "/api/intraday-scanner/run", "/api/intraday-scanner/status", "/api/intraday-scanner/latest", "/api/intraday-scanner/history", "/api/intraday-scanner/history/{run_id}", "/api/daily-scanner/run", "/api/daily-scanner/status", "/api/daily-scanner/latest", "/api/daily-scanner/history", "/api/daily-scanner/history/{run_id}", "/api/daily-scanner/analytics"}
+        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/runs/{run_id}/stage0/preflight", "/automation/runs/{run_id}/stage0/analyze", "/automation/health", "/api/intraday-scanner/run", "/api/intraday-scanner/status", "/api/intraday-scanner/latest", "/api/intraday-scanner/history", "/api/intraday-scanner/history/{run_id}", "/api/daily-scanner/run", "/api/daily-scanner/status", "/api/daily-scanner/latest", "/api/daily-scanner/history", "/api/daily-scanner/history/{run_id}", "/api/daily-scanner/analytics", "/api/mission04/market-data/diagnostic", "/api/mission04/status"}
         assert client.get("/mobile").status_code == 200
         mobile_html = client.get("/mobile").text
         assert (
@@ -556,13 +557,18 @@ def test_safe_error_redacts_injected_secrets(monkeypatch):
             kite_api_key="key-value",
             kite_api_secret="secret-value",
             kite_access_token="token-value",
+            mission04_diagnostic_operator_token="operator-secret",
             openai_api_key="openai-secret",
         ),
     )
     message = safe_error(
-        RuntimeError("failed key-value secret-value token-value openai-secret")
+        RuntimeError(
+            "failed key-value secret-value token-value operator-secret openai-secret"
+        )
     )
-    assert message == "failed [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+    assert message == (
+        "failed [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+    )
 
 
 def test_settings_read_required_environment(monkeypatch, tmp_path):
@@ -594,6 +600,32 @@ def test_settings_read_secret_from_docker_secrets(monkeypatch, tmp_path):
     config = Settings.from_env()
     assert config.kite_api_key == "file-api-key"
     assert config.kite_api_secret == "file-api-secret"
+    assert config.kite_credentials_configured is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Local .txt secret fallback is Windows-only.")
+def test_settings_read_kite_credentials_from_local_windows_text_files(
+    monkeypatch, tmp_path
+):
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "kite_api_key.txt").write_text("local-test-key\n", encoding="utf-8")
+    (secrets_dir / "kite_api_secret.txt").write_text(
+        "local-test-secret\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        config_module,
+        "__file__",
+        str(tmp_path / "app" / "config.py"),
+    )
+    monkeypatch.delenv("KITE_API_KEY", raising=False)
+    monkeypatch.delenv("KITE_API_SECRET", raising=False)
+    monkeypatch.delenv("SECRETS_DIR", raising=False)
+
+    config = Settings.from_env()
+
+    assert config.kite_api_key == "local-test-key"
+    assert config.kite_api_secret == "local-test-secret"
     assert config.kite_credentials_configured is True
 
 
