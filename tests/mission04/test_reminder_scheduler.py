@@ -8,10 +8,13 @@ import pytest
 
 from app.mission04.database import Mission04Database
 from app.mission04.reminder import (
+    OperatorAlertContent,
     ReminderContent,
     ReminderDeliveryError,
 )
 from app.mission04.reminder_scheduler import Mission04ReminderScheduler
+from app.mission04.models import EventSeverity
+from tests.mission04.conftest import make_system_event
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -133,6 +136,39 @@ def test_2026_open_day_legacy_calendar_delivers_reminder(tmp_path):
     assert delivery.messages[0].calendar_status.value == "OPEN"
 
 
+def test_2026_operator_confirmed_open_day_reminder_reports_provenance(tmp_path):
+    now = datetime(2026, 12, 21, 9, 10, tzinfo=IST).astimezone(timezone.utc)
+    calendar_dir = tmp_path / "calendars"
+    calendar_dir.mkdir()
+    artifact = json.loads(
+        Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    artifact["verified_at"] = now.isoformat()
+    (calendar_dir / "nse_equity_derivatives_calendar_2026.json").write_text(
+        json.dumps(artifact),
+        encoding="utf-8",
+    )
+    delivery = _Delivery()
+    service, _, _ = _scheduler(
+        tmp_path,
+        now=now,
+        authenticated=False,
+        delivery=delivery,
+        calendar_dir=calendar_dir,
+    )
+
+    assert asyncio.run(service.evaluate_once(catch_up=True)) is True
+    reminder = delivery.messages[0]
+    assert "open by operator confirmation (OPERATOR_CONFIRMED)" in reminder.message
+    assert "Operator explicitly confirmed December 21, 2026 as a market-open day." in (
+        reminder.message
+    )
+    task = service.repository.scheduler_task(date(2026, 12, 21), "POWER_UP_REMINDER")
+    assert task.payload["calendar_verification_classification"] == "OPERATOR_CONFIRMED"
+
+
 def test_provisional_calendar_reminder_does_not_claim_market_open(tmp_path):
     now = datetime(2027, 1, 25, 10, 0, tzinfo=IST).astimezone(timezone.utc)
     delivery = _Delivery()
@@ -151,6 +187,202 @@ def test_provisional_calendar_reminder_does_not_claim_market_open(tmp_path):
     assert "market session is open" not in reminder.message
     task = service.repository.scheduler_task(date(2027, 1, 25), "POWER_UP_REMINDER")
     assert task.payload["calendar_provisional"] == "true"
+
+
+def test_recovery_alert_is_delivered_once_by_application_scheduler(tmp_path):
+    now = datetime(2026, 12, 19, 8, 0, tzinfo=IST).astimezone(timezone.utc)
+    delivery = _Delivery()
+    service, database, _ = _scheduler(
+        tmp_path,
+        now=now,
+        delivery=delivery,
+    )
+    event = make_system_event(
+        event_id="recovery-alert-event",
+        idempotency_key="recovery-alert-key",
+        event_type="RECOVERY_REQUIRED",
+        severity=EventSeverity.ERROR,
+        payload={
+            "trade_id": "paper-trade-1",
+            "reason": "FUTURES_MASTER_UNVERIFIED",
+            "paper_only": True,
+            "unapproved_field": "must not be included",
+        },
+    )
+    service.repository.persist_system_event(event)
+
+    assert asyncio.run(service.evaluate_once()) is True
+    assert len(delivery.messages) == 1
+    alert = delivery.messages[0]
+    assert isinstance(alert, OperatorAlertContent)
+    assert "RECOVERY_REQUIRED (PAPER ONLY)" in alert.message
+    assert "paper-trade-1" in alert.message
+    assert "FUTURES_MASTER_UNVERIFIED" in alert.message
+    assert "unapproved_field" not in alert.message
+    assert service.repository.pending_recovery_alerts() == ()
+
+    with database.connection(read_only=True) as connection:
+        row = connection.execute(
+            "SELECT notification_state FROM system_events WHERE event_id = ?",
+            (event.event_id,),
+        ).fetchone()
+    assert row["notification_state"] == "SENT"
+    assert asyncio.run(service.evaluate_once()) is False
+    assert len(delivery.messages) == 1
+
+
+def test_recovery_alerts_are_queried_after_acquiring_the_delivery_lease(
+    tmp_path,
+    monkeypatch,
+):
+    now = datetime(2026, 12, 19, 8, 0, tzinfo=IST).astimezone(timezone.utc)
+    service, _, _ = _scheduler(tmp_path, now=now)
+    calls = []
+    acquire = service.repository.acquire_worker_lease
+    pending = service.repository.pending_recovery_alerts
+
+    def acquire_recorded(*args, **kwargs):
+        calls.append("lease")
+        return acquire(*args, **kwargs)
+
+    def pending_recorded(*args, **kwargs):
+        calls.append("query")
+        return pending(*args, **kwargs)
+
+    monkeypatch.setattr(service.repository, "acquire_worker_lease", acquire_recorded)
+    monkeypatch.setattr(service.repository, "pending_recovery_alerts", pending_recorded)
+
+    asyncio.run(service.evaluate_once())
+
+    assert calls[:2] == ["lease", "query"]
+
+
+def test_failed_recovery_alert_is_recorded_without_secret_logging(tmp_path, caplog):
+    now = datetime(2026, 12, 19, 8, 0, tzinfo=IST).astimezone(timezone.utc)
+    delivery = _Delivery(error=ReminderDeliveryError("Telegram unavailable."))
+    service, database, _ = _scheduler(
+        tmp_path,
+        now=now,
+        delivery=delivery,
+    )
+    event = make_system_event(
+        event_id="recovery-alert-failure-event",
+        idempotency_key="recovery-alert-failure-key",
+        event_type="RECOVERY_REQUIRED",
+        severity=EventSeverity.ERROR,
+        payload={"trade_id": "paper-trade-2", "reason": "AUTHENTICATION_UNAVAILABLE"},
+    )
+    service.repository.persist_system_event(event)
+
+    assert asyncio.run(service.evaluate_once()) is False
+    assert len(delivery.messages) == 1
+    with database.connection(read_only=True) as connection:
+        row = connection.execute(
+            """
+            SELECT notification_state, notification_attempt_count,
+                notification_next_attempt_at
+            FROM system_events WHERE event_id = ?
+            """,
+            (event.event_id,),
+        ).fetchone()
+    assert row["notification_state"] == "FAILED"
+    assert row["notification_attempt_count"] == 1
+    assert row["notification_next_attempt_at"] is not None
+    assert service.repository.pending_recovery_alerts() == ()
+    assert "recovery alert delivery failed" in caplog.text
+
+
+def test_failed_recovery_alert_retries_with_capped_backoff_until_sent(tmp_path):
+    now = datetime(2026, 12, 19, 8, 0, tzinfo=IST).astimezone(timezone.utc)
+    clock = _Clock(now)
+    delivery = _Delivery(error=ReminderDeliveryError("Telegram unavailable."))
+    service, database, _ = _scheduler(
+        tmp_path,
+        now=now,
+        delivery=delivery,
+    )
+    service.clock = clock
+    service.repository._clock = clock
+    event = make_system_event(
+        event_id="recovery-alert-retry-event",
+        idempotency_key="recovery-alert-retry-key",
+        event_type="RECOVERY_REQUIRED",
+        severity=EventSeverity.CRITICAL,
+        payload={"trade_id": "paper-trade-3", "reason": "RECOVERY_UNVERIFIED"},
+    )
+    service.repository.persist_system_event(event)
+
+    assert asyncio.run(service.evaluate_once()) is False
+    assert service.repository.pending_recovery_alerts() == ()
+
+    clock.value = now + timedelta(seconds=29)
+    assert asyncio.run(service.evaluate_once()) is False
+    assert len(delivery.messages) == 1
+
+    clock.value = now + timedelta(seconds=30)
+    assert asyncio.run(service.evaluate_once()) is False
+    with database.connection(read_only=True) as connection:
+        row = connection.execute(
+            """
+            SELECT notification_state, notification_attempt_count,
+                notification_next_attempt_at
+            FROM system_events WHERE event_id = ?
+            """,
+            (event.event_id,),
+        ).fetchone()
+    assert row["notification_state"] == "FAILED"
+    assert row["notification_attempt_count"] == 2
+    assert row["notification_next_attempt_at"] is not None
+    assert service.repository.pending_recovery_alerts() == ()
+
+    next_retry_at = None
+    for expected_attempt_count in range(3, 8):
+        with database.connection(read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT notification_attempt_count, notification_next_attempt_at
+                FROM system_events WHERE event_id = ?
+                """,
+                (event.event_id,),
+            ).fetchone()
+        retry_at = datetime.fromisoformat(
+            row["notification_next_attempt_at"].replace("Z", "+00:00")
+        )
+        clock.value = retry_at
+        assert asyncio.run(service.evaluate_once()) is False
+        with database.connection(read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT notification_attempt_count, notification_next_attempt_at
+                FROM system_events WHERE event_id = ?
+                """,
+                (event.event_id,),
+            ).fetchone()
+        assert row["notification_attempt_count"] == expected_attempt_count
+        if expected_attempt_count == 7:
+            next_retry_at = datetime.fromisoformat(
+                row["notification_next_attempt_at"].replace("Z", "+00:00")
+            )
+            assert next_retry_at == retry_at + timedelta(minutes=30)
+
+    delivery.error = None
+    assert next_retry_at is not None
+    clock.value = next_retry_at
+    assert asyncio.run(service.evaluate_once()) is True
+    assert len(delivery.messages) == 8
+    assert service.repository.pending_recovery_alerts() == ()
+    with database.connection(read_only=True) as connection:
+        row = connection.execute(
+            """
+            SELECT notification_state, notification_attempt_count,
+                notification_next_attempt_at
+            FROM system_events WHERE event_id = ?
+            """,
+            (event.event_id,),
+        ).fetchone()
+    assert row["notification_state"] == "SENT"
+    assert row["notification_attempt_count"] == 8
+    assert row["notification_next_attempt_at"] is None
 
 
 @pytest.mark.parametrize(

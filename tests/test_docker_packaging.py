@@ -121,3 +121,42 @@ def test_mission04_production_override_requires_an_explicit_release_image():
         "target": "/opt/nexus-mobile/data/mission04",
         "read_only": True,
     } in service["volumes"]
+
+
+def test_mission04_worker_compose_service_is_explicitly_opt_in_and_paper_only():
+    compose = yaml.safe_load(
+        (
+            ROOT
+            / "deploy"
+            / "compose.option-a.mission04.worker.override.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    service = compose["services"]["mission04-paper-worker"]
+
+    assert service["profiles"] == ["mission04-worker"]
+    assert service["restart"] == "no"
+    assert service["stop_grace_period"] == "5m"
+    assert service["command"] == ["python", "-m", "app.mission04", "worker"]
+    assert service["read_only"] is True
+    assert "env_file" not in service
+    assert service["healthcheck"] == {"disable": True}
+    assert set(service["secrets"]) == {"kite_api_key", "kite_api_secret"}
+    assert service["volumes"] == [
+        {
+            "type": "volume",
+            "source": "kite-auth",
+            "target": "/var/lib/nexus-mobile/auth",
+            "read_only": True,
+        },
+        {
+            "type": "volume",
+            "source": "analysis-runs",
+            "target": "/var/lib/nexus-mobile/analysis/runs",
+        },
+        {
+            "type": "bind",
+            "source": "/opt/nexus-mobile/calendars",
+            "target": "/opt/nexus-mobile/data/mission04",
+            "read_only": True,
+        },
+    ]

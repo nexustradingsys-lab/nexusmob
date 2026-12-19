@@ -98,6 +98,17 @@ class KiteInstrumentMasterSnapshot:
 
 
 @dataclass(frozen=True)
+class RawKiteInstrumentMasterSnapshot:
+    records: tuple[Mapping[str, object], ...]
+    fetched_at: datetime
+
+    def __post_init__(self) -> None:
+        require_aware(self.fetched_at, "fetched_at")
+        if not isinstance(self.records, tuple):
+            raise TypeError("Raw instrument-master records must be supplied as a tuple.")
+
+
+@dataclass(frozen=True)
 class RawHistoricalCandleSample:
     instrument: SpotInstrument
     fetched_at: datetime
@@ -154,19 +165,51 @@ class KiteReadOnlyMarketDataAdapter:
         auth_session: KiteAuthSession,
         *,
         clock: Callable[[], datetime],
-        policy: KiteMarketDataPolicy,
+        policy: KiteMarketDataPolicy | None = None,
+        diagnostic_only: bool = False,
         futures_metadata_resolver: FuturesMetadataResolver | None = None,
         deadline_at: float | None = None,
     ) -> None:
+        if not isinstance(diagnostic_only, bool):
+            raise TypeError("diagnostic_only must be a bool.")
+        if diagnostic_only and policy is not None:
+            raise ValueError("A diagnostic-only adapter cannot accept trading policy.")
+        if not diagnostic_only and policy is None:
+            raise ValueError("Trading market-data operations require an explicit policy.")
         self._auth_session = auth_session
         self._clock = clock
-        self.policy = policy
+        self._policy = policy
+        self._diagnostic_only = diagnostic_only
         self._futures_metadata_resolver = futures_metadata_resolver
         self._deadline_at = deadline_at
         self._client: _KiteReadOnlyClientView | None = None
         self._authenticated = False
         self._session_epoch: str | None = None
         self._master: KiteInstrumentMasterSnapshot | None = None
+
+    @classmethod
+    def for_instrument_master_diagnostic(
+        cls,
+        auth_session: KiteAuthSession,
+        *,
+        clock: Callable[[], datetime],
+        deadline_at: float | None = None,
+    ) -> KiteReadOnlyMarketDataAdapter:
+        return cls(
+            auth_session,
+            clock=clock,
+            diagnostic_only=True,
+            deadline_at=deadline_at,
+        )
+
+    @property
+    def policy(self) -> KiteMarketDataPolicy:
+        policy = self._policy
+        if policy is None:
+            raise MarketDataMalformedError(
+                "Trading market-data policy is unavailable in diagnostic-only mode."
+            )
+        return policy
 
     def verify(self, reference_at: datetime):
         from app.mission04.worker import AuthenticationStatus
@@ -190,6 +233,10 @@ class KiteReadOnlyMarketDataAdapter:
         return AuthenticationStatus(True, reference_at, self._session_epoch)
 
     def fetch_master(self, reference_at: datetime) -> KiteInstrumentMasterSnapshot:
+        if self._diagnostic_only:
+            raise MarketDataMalformedError(
+                "Canonical trading master access is unavailable in diagnostic-only mode."
+            )
         require_aware(reference_at, "reference_at")
         response = self._call("instruments")
         if not isinstance(response, Sequence) or isinstance(response, (str, bytes)):
@@ -225,6 +272,35 @@ class KiteReadOnlyMarketDataAdapter:
             self._master = None
             raise
         return snapshot
+
+    def fetch_raw_instrument_master_for_diagnostic(
+        self, reference_at: datetime
+    ) -> RawKiteInstrumentMasterSnapshot:
+        """Read raw rows for the sanitized diagnostic, not trading selection."""
+        if not self._diagnostic_only:
+            raise MarketDataMalformedError(
+                "Raw instrument-master reads require a diagnostic-only adapter."
+            )
+        require_aware(reference_at, "reference_at")
+        response = self._call("instruments")
+        if not isinstance(response, Sequence) or isinstance(response, (str, bytes)):
+            raise MarketDataMalformedError(
+                "Kite instruments response must be a sequence of instrument records."
+            )
+        if not response:
+            raise MarketDataUnavailableError("Kite returned an empty instrument master.")
+
+        records: list[Mapping[str, object]] = []
+        for index, record in enumerate(response):
+            if not isinstance(record, Mapping):
+                raise MarketDataMalformedError(
+                    f"Kite instrument record {index} is not a mapping."
+                )
+            records.append(record)
+        return RawKiteInstrumentMasterSnapshot(
+            records=tuple(records),
+            fetched_at=self._now(),
+        )
 
     def fetch_historical_spot_candles(
         self,

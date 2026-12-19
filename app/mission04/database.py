@@ -9,7 +9,7 @@ from typing import Generator
 
 
 DEFAULT_DATABASE_PATH = Path("/var/lib/nexus-mobile/mission04/mission04.sqlite3")
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 6
 
 
 class Mission04DatabaseError(RuntimeError):
@@ -271,6 +271,24 @@ SET claim_expires_at = last_attempt_at
 WHERE status = 'RUNNING' AND claim_expires_at IS NULL;
 """
 
+_MIGRATION_5 = """
+ALTER TABLE worker_leases ADD COLUMN released_at TEXT
+    CHECK (released_at IS NULL OR substr(released_at, -1) = 'Z');
+"""
+
+_MIGRATION_6 = """
+ALTER TABLE system_events ADD COLUMN notification_attempt_count INTEGER NOT NULL
+    DEFAULT 0 CHECK (notification_attempt_count >= 0);
+ALTER TABLE system_events ADD COLUMN notification_last_attempt_at TEXT
+    CHECK (notification_last_attempt_at IS NULL OR substr(notification_last_attempt_at, -1) = 'Z');
+ALTER TABLE system_events ADD COLUMN notification_next_attempt_at TEXT
+    CHECK (notification_next_attempt_at IS NULL OR substr(notification_next_attempt_at, -1) = 'Z');
+
+UPDATE system_events
+SET notification_attempt_count = 1
+WHERE notification_state = 'FAILED';
+"""
+
 
 class Mission04Database:
     def __init__(
@@ -283,7 +301,9 @@ class Mission04Database:
             raise ValueError("busy_timeout_ms cannot be negative.")
         self.path = Path(path).expanduser().resolve()
         self.busy_timeout_ms = busy_timeout_ms
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "posix":
+            os.chmod(self.path.parent, 0o700)
         self._migrate()
 
     @contextmanager
@@ -317,6 +337,20 @@ class Mission04Database:
             yield connection
         finally:
             connection.close()
+            if not read_only:
+                self._secure_storage_permissions()
+
+    def _secure_storage_permissions(self) -> None:
+        if os.name != "posix":
+            return
+        os.chmod(self.path.parent, 0o700)
+        for path in (
+            self.path,
+            Path(f"{self.path}-wal"),
+            Path(f"{self.path}-shm"),
+        ):
+            if path.exists():
+                os.chmod(path, 0o600)
 
     @contextmanager
     def transaction(
@@ -411,6 +445,12 @@ class Mission04Database:
                         version = 3
                     if version == 3:
                         self._apply_migration_4(connection)
+                        version = 4
+                    if version == 4:
+                        self._apply_migration_5(connection)
+                        version = 5
+                    if version == 5:
+                        self._apply_migration_6(connection)
                     connection.commit()
                 except BaseException:
                     connection.rollback()
@@ -477,6 +517,26 @@ class Mission04Database:
         connection.execute(
             "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
             (4, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_5(connection: sqlite3.Connection) -> None:
+        for statement in _MIGRATION_5.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (5, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_6(connection: sqlite3.Connection) -> None:
+        for statement in _MIGRATION_6.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (6, _migration_timestamp()),
         )
 
 

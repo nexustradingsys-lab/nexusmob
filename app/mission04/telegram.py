@@ -5,7 +5,11 @@ import os
 
 import requests
 
-from app.mission04.reminder import ReminderContent, ReminderDeliveryError
+from app.mission04.reminder import (
+    OperatorAlertContent,
+    ReminderContent,
+    ReminderDeliveryError,
+)
 
 
 @dataclass(frozen=True)
@@ -31,14 +35,14 @@ class TelegramReminderDelivery:
         )
         self.session = session or requests.Session()
 
-    def emit(self, reminder: ReminderContent) -> None:
+    def emit(self, content: ReminderContent | OperatorAlertContent) -> None:
         if not self.config.bot_token or not self.config.chat_id:
             raise ReminderDeliveryError("Telegram delivery is not configured.")
         if self.config.timeout_seconds <= 0:
             raise ReminderDeliveryError("Telegram timeout is invalid.")
 
         url = f"https://api.telegram.org/bot{self.config.bot_token}/sendMessage"
-        payload = {"chat_id": self.config.chat_id, "text": reminder.message}
+        payload = {"chat_id": self.config.chat_id, "text": content.message}
         try:
             response = self.session.post(
                 url,

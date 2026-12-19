@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Iterable, Mapping, Protocol, Sequence
+from typing import Callable, Iterable, Mapping, Protocol, Sequence
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.mission04.calendar import CalendarStatus, TradingCalendar
 from app.mission04.candle_engine import (
+    CandleEngineError,
     CandleSelectionResult,
     TradingSessionWindow,
     normalize_batch,
@@ -17,11 +18,17 @@ from app.mission04.dwma_strategy import prepare_strategy_input
 from app.mission04.entry_engine import evaluate_latest_pair, persist_strategy_evaluation
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
+    RegistryResolutionError,
     SelectedContract,
     resolve_instrument_registry,
 )
-from app.mission04.market_data import HistoricalCandleBatch, SpotMarketDataProvider
+from app.mission04.market_data import (
+    HistoricalCandleBatch,
+    MarketDataError,
+    SpotMarketDataProvider,
+)
 from app.mission04.models import (
+    EventSeverity,
     Mission04LifecycleState,
     SessionState,
     TradeState,
@@ -36,7 +43,12 @@ from app.mission04.paper_execution import (
 )
 from app.mission04.repository import Mission04Repository
 from app.mission04.scheduler import Mission04Scheduler
-from app.mission04.trade_monitor import MonitorStatus, monitor_open_trade
+from app.mission04.trade_monitor import (
+    MonitorStatus,
+    monitor_open_trade,
+    require_trade_recovery,
+)
+from app.mission04.trade_events import persist_execution_event
 from app.mission04.reminder import Mission04Reminder
 from app.mission04.repository import StaleWorkerLeaseError
 
@@ -163,45 +175,103 @@ class Mission04Worker:
         return self._lease
 
     def stop(self) -> None:
+        lease = self._lease
         self._lease = None
+        if lease is not None and not self.repository.release_worker_lease(lease):
+            raise StaleWorkerLeaseError(
+                "Worker lease could not be released because it is stale."
+            )
 
     def run_forever(
         self,
         *,
-        stop_requested,
-        wait,
+        stop_requested: Callable[[], bool],
+        wait: Callable[[float], object],
         max_consecutive_failures: int = 5,
     ) -> None:
         if max_consecutive_failures < 1:
             raise ValueError("max_consecutive_failures must be positive.")
         failures = 0
-        while not stop_requested():
-            try:
-                self.run_cycle()
-                failures = 0
-            except StaleWorkerLeaseError:
-                self._lease = None
-                raise
-            except Exception as exc:
-                failures += 1
-                if failures >= max_consecutive_failures:
-                    raise WorkerRunError(
-                        "Mission 04 worker stopped after repeated cycle failures.",
-                        error_category=type(exc).__name__,
-                        retries=failures,
-                    ) from exc
-                wait(min(30 * (2 ** (failures - 1)), 300))
-                continue
-            trading_date = self.trading_date()
-            trade = self.repository.get_trade_by_date(trading_date)
-            if trade is not None and trade.state in (
-                TradeState.OPEN,
-                TradeState.RECOVERY_REQUIRED,
-            ):
-                wait(30)
+        try:
+            self.start()
+            while not stop_requested():
+                try:
+                    self.run_cycle()
+                    failures = 0
+                except StaleWorkerLeaseError:
+                    self._lease = None
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    if failures >= max_consecutive_failures:
+                        raise WorkerRunError(
+                            "Mission 04 worker stopped after repeated cycle failures.",
+                            error_category=type(exc).__name__,
+                            retries=failures,
+                        ) from exc
+                    self._wait_with_lease(
+                        stop_requested=stop_requested,
+                        wait=wait,
+                        seconds=min(30 * (2 ** (failures - 1)), 300),
+                    )
+                    continue
+                trading_date = self.trading_date()
+                trade = self.repository.get_trade_by_date(trading_date)
+                seconds = (
+                    30
+                    if trade is not None
+                    and trade.state
+                    in (TradeState.OPEN, TradeState.RECOVERY_REQUIRED)
+                    else self._seconds_until_next_cycle(self.clock())
+                )
+                self._wait_with_lease(
+                    stop_requested=stop_requested,
+                    wait=wait,
+                    seconds=seconds,
+                )
+        finally:
+            self.stop()
+
+    @staticmethod
+    def _seconds_until_next_cycle(reference_at: datetime) -> float:
+        require_aware(reference_at, "reference_at")
+        local = reference_at.astimezone(_IST)
+        local_time = local.timetz().replace(tzinfo=None)
+        if local_time < time(9, 10):
+            target = datetime.combine(local.date(), time(9, 10), _IST)
+        elif local_time < time(9, 45):
+            target = min(
+                local + timedelta(minutes=15),
+                datetime.combine(local.date(), time(9, 45), _IST),
+            )
+        else:
+            next_quarter = ((local.minute // 15) + 1) * 15
+            if next_quarter == 60:
+                target = local.replace(
+                    minute=0, second=0, microsecond=0
+                ) + timedelta(hours=1)
             else:
-                wait(15 * 60)
-        self.stop()
+                target = local.replace(
+                    minute=next_quarter, second=0, microsecond=0
+                )
+        return max((target - local).total_seconds(), 0.001)
+
+    def _wait_with_lease(
+        self,
+        *,
+        stop_requested: Callable[[], bool],
+        wait: Callable[[float], object],
+        seconds: float,
+    ) -> None:
+        remaining = seconds
+        heartbeat_interval = self.lease_duration.total_seconds() / 2
+        while remaining > 0 and not stop_requested():
+            self.start()
+            interval = min(remaining, heartbeat_interval)
+            stopped = wait(interval)
+            remaining -= interval
+            if stopped is True:
+                return
 
     def status(self) -> Mission04StatusReadModel:
         now = self.clock()
@@ -285,6 +355,66 @@ class Mission04Worker:
                 lease=lease,
                 authenticated=authenticated,
             )
+        unresolved_trades = self.repository.unresolved_trades()
+        if unresolved_trades and (
+            len(unresolved_trades) > 1
+            or any(trade.trading_date != trading_date for trade in unresolved_trades)
+        ):
+            reason = (
+                "Multiple unresolved paper positions require operator recovery."
+                if len(unresolved_trades) > 1
+                else "An unresolved paper position from a prior trading date "
+                "blocks new entries until operator recovery."
+            )
+            sessions = []
+            for unresolved_trade in unresolved_trades:
+                if unresolved_trade.state is TradeState.OPEN:
+                    self.repository.mark_trade_recovery_required(
+                        unresolved_trade.trade_id,
+                        event_id=(
+                            f"stale-position-recovery:{unresolved_trade.trade_id}:"
+                            f"{trading_date.isoformat()}"
+                        ),
+                        idempotency_key=(
+                            f"mission04:stale-position-recovery:"
+                            f"{unresolved_trade.trade_id}:{trading_date.isoformat()}"
+                        ),
+                        occurred_at=now,
+                        reason=reason,
+                        lease=lease,
+                    )
+                recovered_trade = self.repository.get_trade(unresolved_trade.trade_id)
+                session = self.repository.get_session(unresolved_trade.session_id)
+                if recovered_trade is None or session is None:
+                    raise WorkerRunError(
+                        "Unresolved paper position disappeared during recovery.",
+                        error_category="persistence",
+                        retries=0,
+                    )
+                session = self._update_lifecycle(
+                    session,
+                    Mission04LifecycleState.RECOVERY_REQUIRED,
+                    now,
+                    reason=reason,
+                )
+                persist_execution_event(
+                    self.repository,
+                    session_id=session.session_id,
+                    event_type="RECOVERY_REQUIRED",
+                    idempotency_key=(
+                        f"mission04:stale-position-alert:{recovered_trade.trade_id}:"
+                        f"{trading_date.isoformat()}"
+                    ),
+                    occurred_at=recovered_trade.updated_at,
+                    severity=EventSeverity.ERROR,
+                    payload={
+                        "trade_id": recovered_trade.trade_id,
+                        "reason": reason,
+                        "paper_only": True,
+                    },
+                )
+                sessions.append(session)
+            return sessions[0]
         session = self.ensure_session()
         if session.trading_date != trading_date:
             return session
@@ -309,18 +439,20 @@ class Mission04Worker:
                 TradeState.OPEN,
                 TradeState.RECOVERY_REQUIRED,
             ):
-                if trade.state is TradeState.OPEN:
-                    self.repository.mark_trade_recovery_required(
-                        trade.trade_id,
-                        event_id=f"calendar-recovery:{trade.trade_id}:{now.isoformat()}",
-                        idempotency_key=f"calendar-recovery:{trade.trade_id}:{now.isoformat()}",
-                        occurred_at=now,
-                        reason="Trading calendar cannot be verified for open-position monitoring.",
-                        lease=lease,
+                require_trade_recovery(
+                    self.repository,
+                    trade,
+                    decision_at=now,
+                    lease=lease,
+                    reason="CALENDAR_UNVERIFIED",
+                )
+                session = self.repository.get_session(session.session_id)
+                if session is None:
+                    raise WorkerRunError(
+                        "Trading session disappeared during recovery.",
+                        error_category="persistence",
+                        retries=0,
                     )
-                    session = self.repository.get_session(session.session_id)
-                    if session is None:
-                        raise WorkerRunError("Trading session disappeared during recovery.")
                 return self._update_lifecycle(
                     session,
                     Mission04LifecycleState.RECOVERY_REQUIRED,
@@ -388,35 +520,54 @@ class Mission04Worker:
                 reason="No re-entry after the 14:30 cutoff.",
             )
 
-        auth = self.authentication.verify(now)
+        authentication_error: str | None = None
+        try:
+            auth = self.authentication.verify(now)
+        except MarketDataError as exc:
+            authentication_error = type(exc).__name__
+            auth = AuthenticationStatus(False, None, None)
         if not auth.authenticated:
             if existing_trade is not None and existing_trade.state in (
                 TradeState.OPEN,
                 TradeState.RECOVERY_REQUIRED,
             ):
-                if existing_trade.state is TradeState.OPEN:
-                    self.repository.mark_trade_recovery_required(
-                        existing_trade.trade_id,
-                        event_id=f"auth-recovery:{existing_trade.trade_id}:{now.isoformat()}",
-                        idempotency_key=f"auth-recovery:{existing_trade.trade_id}:{now.isoformat()}",
-                        occurred_at=now,
-                        reason="Authentication expired while a paper position was open.",
-                        lease=lease,
+                reason = (
+                    f"AUTHENTICATION_UNVERIFIED:{authentication_error}"
+                    if authentication_error
+                    else "AUTHENTICATION_UNAVAILABLE"
+                )
+                recovery = require_trade_recovery(
+                    self.repository,
+                    existing_trade,
+                    decision_at=now,
+                    lease=lease,
+                    reason=reason,
+                )
+                session = self.repository.get_session(session.session_id)
+                if session is None:
+                    raise WorkerRunError(
+                        "Trading session disappeared during recovery.",
+                        error_category="persistence",
+                        retries=0,
                     )
-                    session = self.repository.get_session(session.session_id)
-                    if session is None:
-                        raise WorkerRunError("Trading session disappeared during recovery.")
                 return self._update_lifecycle(
                     session,
                     Mission04LifecycleState.RECOVERY_REQUIRED,
                     now,
-                    reason="Authentication must be re-established before monitoring resumes.",
+                    reason=(
+                        recovery.recovery_reason
+                        or "Authentication must be re-established before monitoring resumes."
+                    ),
                 )
             return self._update_lifecycle(
                 session,
                 Mission04LifecycleState.WAITING_FOR_AUTH,
                 now,
-                reason="Verified Kite authentication is unavailable.",
+                reason=(
+                    f"Kite authentication verification failed ({authentication_error})."
+                    if authentication_error
+                    else "Verified Kite authentication is unavailable."
+                ),
             )
         if existing_trade is not None:
             if (
@@ -477,14 +628,36 @@ class Mission04Worker:
         trading_date = session.trading_date
         trade = self.repository.get_trade_by_date(trading_date)
         if trade is not None:
-            registry = self._selected_registry(trading_date, now)
-            if now.astimezone(_IST).timetz().replace(tzinfo=None) >= time(15, 0):
-                spot_selection = CandleSelectionResult((), (), ())
-            else:
-                spot_selection = self._completed_spot_selection(
-                    trading_date,
-                    window,
+            try:
+                registry = self._selected_registry(trading_date, now)
+                if now.astimezone(_IST).timetz().replace(tzinfo=None) >= time(15, 0):
+                    spot_selection = CandleSelectionResult((), (), ())
+                else:
+                    spot_selection = self._completed_spot_selection(
+                        trading_date,
+                        window,
+                        now,
+                    )
+            except (CandleEngineError, MarketDataError, RegistryResolutionError) as exc:
+                result = require_trade_recovery(
+                    self.repository,
+                    trade,
+                    decision_at=now,
+                    lease=lease,
+                    reason=f"OPEN_POSITION_DATA_UNVERIFIED:{type(exc).__name__}",
+                )
+                session = self.repository.get_session(session.session_id)
+                if session is None:
+                    raise WorkerRunError(
+                        "Trading session disappeared during position recovery.",
+                        error_category="persistence",
+                        retries=0,
+                    )
+                return self._update_lifecycle(
+                    session,
+                    Mission04LifecycleState.RECOVERY_REQUIRED,
                     now,
+                    reason=result.recovery_reason or "Open-position data is unverified.",
                 )
             result = monitor_open_trade(
                 self.repository,

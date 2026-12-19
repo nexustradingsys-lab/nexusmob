@@ -243,7 +243,7 @@ def test_2026_legacy_calendar_file_identifies_open_day(tmp_path):
     ) is False
 
 
-def test_2026_operator_instructed_remainder_matches_requested_dates():
+def test_2026_operator_confirmed_open_day_preserves_calendar_dates_and_provenance():
     artifact = json.loads(
         Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
             encoding="utf-8"
@@ -256,7 +256,14 @@ def test_2026_operator_instructed_remainder_matches_requested_dates():
         "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
     )
     assert "not independently verified NSE data" in artifact["source_description"]
+    confirmation = artifact["operator_confirmations"][0]
+    assert confirmation == {
+        "date": "2026-12-21",
+        "classification": "OPERATOR_CONFIRMED",
+        "reason": "Operator explicitly confirmed December 21, 2026 as a market-open day.",
+    }
     expected = {
+        date(2026, 12, 21): CalendarStatus.OPEN,
         date(2026, 12, 24): CalendarStatus.OPEN,
         date(2026, 12, 25): CalendarStatus.CLOSED,
         date(2026, 12, 28): CalendarStatus.OPEN,
@@ -270,6 +277,48 @@ def test_2026_operator_instructed_remainder_matches_requested_dates():
         result = calendar.evaluate(trading_date, checked_at=checked_at)
         assert result.status is expected_status
         assert result.calendar_version == artifact["calendar_version"]
+    confirmed = calendar.evaluate(date(2026, 12, 21), checked_at=checked_at)
+    assert confirmed.provisional is False
+    assert confirmed.verification_classification == "OPERATOR_CONFIRMED"
+    assert confirmed.verification_reason == confirmation["reason"]
+    assert artifact["open_dates"].count("2026-12-21") == 1
+    assert artifact["closed_dates"].count("2026-12-21") == 0
+    assert artifact["closed_dates"].count("2026-12-25") == 1
+
+
+@pytest.mark.parametrize(
+    "confirmation",
+    [
+        {
+            "date": "2026-12-21",
+            "classification": "UNVERIFIED",
+            "reason": "Not an operator confirmation.",
+        },
+        {
+            "date": "2026-12-25",
+            "classification": "OPERATOR_CONFIRMED",
+            "reason": "A closed date cannot be operator-confirmed open.",
+        },
+        {
+            "date": "2027-01-04",
+            "classification": "OPERATOR_CONFIRMED",
+            "reason": "A confirmation must be in the calendar year.",
+        },
+    ],
+)
+def test_invalid_operator_confirmation_fails_calendar_closed(tmp_path, confirmation):
+    artifact = json.loads(
+        Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    checked_at = datetime.fromisoformat(artifact["verified_at"]) + timedelta(minutes=1)
+    artifact["operator_confirmations"] = [confirmation]
+    calendar = TradingCalendar(artifact, max_age=timedelta(days=7))
+
+    result = calendar.evaluate(date(2026, 12, 21), checked_at=checked_at)
+
+    assert result.status is CalendarStatus.UNVERIFIED
 
 
 def test_2026_legacy_calendar_stale_artifact_fails_closed(tmp_path):

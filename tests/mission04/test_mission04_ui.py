@@ -69,6 +69,11 @@ def test_status_endpoint_renders_redacted_unavailable_state(tmp_path):
     assert payload["calendar"]["year_2026"]["source_classification"] == (
         "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
     )
+    assert payload["calendar"]["year_2026"]["operator_confirmation"] == {
+        "date": "2026-12-21",
+        "classification": "OPERATOR_CONFIRMED",
+        "reason": "Operator explicitly confirmed December 21, 2026 as a market-open day.",
+    }
     assert payload["calendar"]["type"] == (
         "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
     )
@@ -105,6 +110,7 @@ def test_dashboard_calendar_helper_reports_requested_open_and_closed_dates():
         mission04_ui._CALENDAR_2026_SOURCE_CLASSIFICATION
     )
     expected = {
+        datetime(2026, 12, 21).date(): ("OPEN", False),
         datetime(2026, 12, 24).date(): ("OPEN", False),
         datetime(2026, 12, 25).date(): ("CLOSED", False),
         datetime(2026, 12, 28).date(): ("OPEN", False),
@@ -117,6 +123,16 @@ def test_dashboard_calendar_helper_reports_requested_open_and_closed_dates():
         assert result is not None
         assert result.status.value == status
         assert result.provisional is provisional
+
+    confirmed = mission04_ui._calendar_result(
+        datetime(2026, 12, 21).date(),
+        checked_at,
+    )
+    assert confirmed is not None
+    assert confirmed.verification_classification == "OPERATOR_CONFIRMED"
+    assert confirmed.verification_reason == (
+        "Operator explicitly confirmed December 21, 2026 as a market-open day."
+    )
 
 
 def test_status_endpoint_without_repository_returns_unavailable():
@@ -226,6 +242,7 @@ def test_mission04_ui_is_read_only_and_has_no_trading_controls():
     assert "mission04-calendar-2026" in MISSION04_UI_SCRIPT
     assert "mission04-calendar-2027" in MISSION04_UI_SCRIPT
     assert "calendar2026.source_classification" in MISSION04_UI_SCRIPT
+    assert "calendar2026.operator_confirmation" in MISSION04_UI_SCRIPT
     assert "mission04-trading-eligibility" in MISSION04_UI_SCRIPT
     assert "NO SCAN YET" in MISSION04_UI_SCRIPT
     assert "mission04-last-reminder-evaluation" in MISSION04_UI_SCRIPT

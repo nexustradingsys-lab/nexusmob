@@ -1,0 +1,7 @@
+# Candidate override only. Pair with the active Option A Compose file for review;
+# do not apply until the rendered configuration and image ID are verified.
+services:
+  nexus-mobile:
+    image: "sha256:36ca3b235d74d75ac206cfb2a5fe4d739fcee65b9b39c17f1951d20a4c9db4ec"
+    working_dir: /opt/nexus-mobile
+    command: ["python", "-m", "app"]

@@ -1097,6 +1097,17 @@ class Mission04Repository:
             ).fetchone()
         return _trade_from_row(row) if row is not None else None
 
+    def unresolved_trades(self) -> tuple[PaperTrade, ...]:
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM paper_trades
+                WHERE status IN ('OPEN', 'RECOVERY_REQUIRED')
+                ORDER BY trading_date, created_at, trade_id
+                """
+            ).fetchall()
+        return tuple(_trade_from_row(row) for row in rows)
+
     def latest_trade_snapshot(
         self,
         trade_id: str,
@@ -1295,6 +1306,89 @@ class Mission04Repository:
                 ).fetchall()
         return tuple(_system_event_from_row(row) for row in rows)
 
+    def pending_recovery_alerts(self, *, limit: int = 100) -> tuple[SystemEvent, ...]:
+        if limit < 1 or limit > 500:
+            raise ValueError("limit must be between 1 and 500.")
+        now = utc_iso(self._clock())
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM system_events
+                WHERE event_type = 'RECOVERY_REQUIRED'
+                    AND severity IN ('ERROR', 'CRITICAL')
+                    AND (
+                        notification_state = 'PENDING'
+                        OR (
+                            notification_state = 'FAILED'
+                            AND (
+                                notification_next_attempt_at IS NULL
+                                OR notification_next_attempt_at <= ?
+                            )
+                        )
+                    )
+                ORDER BY occurred_at, event_id
+                LIMIT ?
+                """,
+                (now, limit),
+            ).fetchall()
+        return tuple(_system_event_from_row(row) for row in rows)
+
+    def update_recovery_alert_state(
+        self,
+        event_id: str,
+        *,
+        state: str,
+        attempted_at: datetime,
+        lease: WorkerLease,
+    ) -> bool:
+        if state not in {"SENT", "FAILED"}:
+            raise ValueError("Recovery alert state must be SENT or FAILED.")
+        attempted_at_value = utc_iso(attempted_at)
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                """
+                SELECT event_type, notification_state, notification_attempt_count
+                FROM system_events WHERE event_id = ?
+                """,
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown recovery alert event: {event_id}")
+            if row["event_type"] != "RECOVERY_REQUIRED":
+                raise RepositoryError("Only recovery events have alert delivery state.")
+            if row["notification_state"] == "SENT":
+                if state == "SENT":
+                    return False
+                raise ConcurrentUpdateError("Recovery alert state changed concurrently.")
+            if row["notification_state"] not in {"PENDING", "FAILED"}:
+                raise ConcurrentUpdateError("Recovery alert state changed concurrently.")
+
+            attempt_count = int(row["notification_attempt_count"]) + 1
+            if state == "FAILED":
+                retry_delay = min(
+                    timedelta(seconds=30) * (2 ** min(attempt_count - 1, 6)),
+                    timedelta(minutes=30),
+                )
+                next_attempt_at = utc_iso(attempted_at + retry_delay)
+            else:
+                next_attempt_at = None
+            updated = connection.execute(
+                """
+                UPDATE system_events
+                SET notification_state = ?,
+                    notification_attempt_count = ?,
+                    notification_last_attempt_at = ?,
+                    notification_next_attempt_at = ?
+                WHERE event_id = ? AND event_type = 'RECOVERY_REQUIRED'
+                    AND notification_state IN ('PENDING', 'FAILED')
+                """,
+                (state, attempt_count, attempted_at_value, next_attempt_at, event_id),
+            )
+            if updated.rowcount == 1:
+                return True
+            raise ConcurrentUpdateError("Recovery alert state changed concurrently.")
+
     def dashboard(self, trading_date: date) -> DashboardReadModel:
         with self.database.connection(read_only=True) as connection:
             session_row = connection.execute(
@@ -1341,7 +1435,11 @@ class Mission04Repository:
                 "SELECT * FROM worker_leases WHERE lease_name = ?",
                 (lease_name,),
             ).fetchone()
-            if row is not None and row["expires_at"] > now_text:
+            if (
+                row is not None
+                and row["released_at"] is None
+                and row["expires_at"] > now_text
+            ):
                 raise LeaseUnavailableError(
                     f"Worker lease {lease_name!r} is held by another active owner."
                 )
@@ -1361,7 +1459,7 @@ class Mission04Repository:
                     """
                     UPDATE worker_leases
                     SET owner_id = ?, fencing_token = ?, acquired_at = ?,
-                        heartbeat_at = ?, expires_at = ?
+                        heartbeat_at = ?, expires_at = ?, released_at = NULL
                     WHERE lease_name = ?
                     """,
                     (owner_id, token, now_text, now_text, utc_iso(expires_at), lease_name),
@@ -1369,19 +1467,23 @@ class Mission04Repository:
         return WorkerLease(lease_name, owner_id, token, now, now, expires_at)
 
     def release_worker_lease(self, lease: WorkerLease) -> bool:
+        now_text = utc_iso(self._clock())
         with self.database.transaction() as connection:
-            deleted = connection.execute(
+            released = connection.execute(
                 """
-                DELETE FROM worker_leases
+                UPDATE worker_leases
+                SET released_at = ?
                 WHERE lease_name = ? AND owner_id = ? AND fencing_token = ?
+                    AND released_at IS NULL
                 """,
                 (
+                    now_text,
                     lease.lease_name,
                     lease.owner_id,
                     lease.fencing_token,
                 ),
             )
-            return deleted.rowcount == 1
+            return released.rowcount == 1
 
     def heartbeat_worker_lease(
         self,
@@ -1400,7 +1502,7 @@ class Mission04Repository:
                 UPDATE worker_leases
                 SET heartbeat_at = ?, expires_at = ?
                 WHERE lease_name = ? AND owner_id = ? AND fencing_token = ?
-                    AND expires_at > ?
+                    AND expires_at > ? AND released_at IS NULL
                 """,
                 (
                     now_text,
@@ -1828,7 +1930,8 @@ class Mission04Repository:
         lease: WorkerLease,
     ) -> None:
         row = connection.execute(
-            "SELECT owner_id, fencing_token, expires_at FROM worker_leases WHERE lease_name = ?",
+            "SELECT owner_id, fencing_token, expires_at, released_at "
+            "FROM worker_leases WHERE lease_name = ?",
             (lease.lease_name,),
         ).fetchone()
         at_text = utc_iso(self._clock())
@@ -1836,6 +1939,7 @@ class Mission04Repository:
             row is None
             or row["owner_id"] != lease.owner_id
             or int(row["fencing_token"]) != lease.fencing_token
+            or row["released_at"] is not None
             or row["expires_at"] <= at_text
         ):
             raise StaleWorkerLeaseError("Worker lease is expired or has been superseded.")

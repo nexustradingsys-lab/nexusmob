@@ -125,6 +125,20 @@ def test_runtime_configuration_accepts_verified_candle_open(monkeypatch, tmp_pat
     assert runtime.policy.naive_timestamp_timezone is None
 
 
+def test_runtime_configuration_never_extends_calendar_freshness_past_seven_days(
+    monkeypatch, tmp_path
+):
+    _configure_operator(monkeypatch)
+    _configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MISSION04_CALENDAR_MAX_AGE_SECONDS", "604801")
+
+    with pytest.raises(
+        mission04_diagnostic.DiagnosticConfigurationError,
+        match="cannot exceed seven days",
+    ):
+        mission04_diagnostic._runtime_configuration()
+
+
 def _diagnostic_result() -> MarketDataDiagnosticResult:
     return MarketDataDiagnosticResult(
         status="VALIDATED",

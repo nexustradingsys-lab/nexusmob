@@ -1,0 +1,52 @@
+# Explicit opt-in only. This profile is excluded from normal production startup.
+services:
+  mission04-paper-worker:
+    image: "${MISSION04_IMAGE:?Set the reviewed Mission 04 image}"
+    container_name: nexus-mobile-mission04-paper-worker
+    profiles:
+      - mission04-worker
+    command: ["python", "-m", "app.mission04", "worker"]
+    working_dir: /opt/nexus-mobile
+    restart: "no"
+    stop_grace_period: 5m
+    init: true
+    user: "10001:10001"
+    environment:
+      MISSION04_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3
+      MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
+      MISSION04_CALENDAR_MAX_AGE_SECONDS: "${MISSION04_CALENDAR_MAX_AGE_SECONDS:?Set the approved calendar age limit}"
+      MISSION04_MASTER_MAX_AGE_SECONDS: "${MISSION04_MASTER_MAX_AGE_SECONDS:?Set the approved instrument-master age limit}"
+      MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS: "${MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS:?Set the approved futures quote age limit}"
+      MISSION04_PRICE_TICK: "${MISSION04_PRICE_TICK:?Set the validated futures price tick}"
+      MISSION04_QUOTE_CLOCK_SKEW_SECONDS: "${MISSION04_QUOTE_CLOCK_SKEW_SECONDS:?Set the approved quote clock-skew limit}"
+      MISSION04_MAX_HISTORY_RANGE_SECONDS: "${MISSION04_MAX_HISTORY_RANGE_SECONDS:?Set the approved history range}"
+      MISSION04_REGULAR_SESSION_SOURCE_REFERENCE: "${MISSION04_REGULAR_SESSION_SOURCE_REFERENCE:?Set the verified regular-session source}"
+      MISSION04_CANDLE_TIMESTAMP_SEMANTICS: "${MISSION04_CANDLE_TIMESTAMP_SEMANTICS:?Set only after verifying Kite candle timestamps}"
+      MISSION04_NAIVE_TIMESTAMP_TIMEZONE: "${MISSION04_NAIVE_TIMESTAMP_TIMEZONE:-}"
+      MOBILE_AUTH_SESSION_PATH: /var/lib/nexus-mobile/auth/zerodha_session.json
+    secrets:
+      - kite_api_key
+      - kite_api_secret
+    volumes:
+      - type: volume
+        source: kite-auth
+        target: /var/lib/nexus-mobile/auth
+        read_only: true
+      - type: volume
+        source: analysis-runs
+        target: /var/lib/nexus-mobile/analysis/runs
+      - type: bind
+        source: /opt/nexus-mobile/calendars
+        target: /opt/nexus-mobile/data/mission04
+        read_only: true
+    networks:
+      - nexus-mobile_default
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      disable: true

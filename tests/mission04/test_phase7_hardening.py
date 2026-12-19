@@ -6,7 +6,11 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.mission04.candle_engine import NormalizedSpotCandle
-from app.mission04.database import Mission04Database, _MIGRATION_1
+from app.mission04.database import (
+    CURRENT_SCHEMA_VERSION,
+    Mission04Database,
+    _MIGRATION_1,
+)
 from app.mission04.instrument_registry import SpotInstrument
 from app.mission04.models import (
     PersistenceErrorClass,
@@ -339,7 +343,7 @@ def test_schema_v1_fixture_migrates_preserving_records(tmp_path):
     connection.close()
 
     database = Mission04Database(path)
-    assert database.schema_version() == 4
+    assert database.schema_version() == CURRENT_SCHEMA_VERSION
     database.integrity_check()
     with database.connection(read_only=True) as reopened:
         evaluation = reopened.execute(
@@ -358,4 +362,4 @@ def test_schema_v1_fixture_migrates_preserving_records(tmp_path):
     assert session["session_id"] == "s1"
 
     reopened = Mission04Database(path)
-    assert reopened.schema_version() == 4
+    assert reopened.schema_version() == CURRENT_SCHEMA_VERSION

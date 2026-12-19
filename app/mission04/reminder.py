@@ -23,13 +23,18 @@ class ReminderContent:
     message: str
 
 
+@dataclass(frozen=True)
+class OperatorAlertContent:
+    message: str
+
+
 class ReminderDelivery(Protocol):
-    def emit(self, reminder: ReminderContent) -> None: ...
+    def emit(self, content: ReminderContent | OperatorAlertContent) -> None: ...
 
 
 class ConsoleReminderDelivery:
-    def emit(self, reminder: ReminderContent) -> None:
-        print(reminder.message)
+    def emit(self, content: ReminderContent | OperatorAlertContent) -> None:
+        print(content.message)
 
 
 class Mission04Reminder:
@@ -64,6 +69,12 @@ class Mission04Reminder:
                 f"{result.status.value.lower()} by a provisional calendar; trading "
                 "eligibility is unconfirmed."
             )
+        elif result.status is CalendarStatus.OPEN and result.verification_classification:
+            message = (
+                f"Mission 04 power-up reminder: {trading_date.isoformat()} is open by "
+                f"operator confirmation ({result.verification_classification}): "
+                f"{result.verification_reason}"
+            )
         elif result.status is CalendarStatus.OPEN:
             message = f"Mission 04 power-up reminder: market session is open for {trading_date.isoformat()}."
         elif result.status is CalendarStatus.CLOSED:
@@ -82,6 +93,9 @@ class Mission04Reminder:
                     "calendar_status": result.status.value,
                     "calendar_reason": result.reason,
                     "calendar_provisional": str(result.provisional).lower(),
+                    "calendar_verification_classification": (
+                        result.verification_classification or ""
+                    ),
                     "delivery": "FAILED",
                     "delivery_error": "telegram_delivery_failed",
                 }
@@ -89,6 +103,9 @@ class Mission04Reminder:
                 "calendar_status": result.status.value,
                 "calendar_reason": result.reason,
                 "calendar_provisional": str(result.provisional).lower(),
+                "calendar_verification_classification": (
+                    result.verification_classification or ""
+                ),
                 "delivery": "EMITTED",
             }
 

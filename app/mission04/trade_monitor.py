@@ -814,18 +814,23 @@ def _require_recovery(
     lease: WorkerLease,
     reason: str,
 ) -> MonitorResult:
+    if trade.state is TradeState.RECOVERY_REQUIRED:
+        return MonitorResult(
+            MonitorStatus.RECOVERY_REQUIRED,
+            trade.trade_id,
+            recovery_reason=reason,
+        )
     event_key = (
         f"mission04:recovery-required:{trade.trade_id}:{reason}:{utc_iso(decision_at)}"
     )
-    if trade.state is TradeState.OPEN:
-        repository.mark_trade_recovery_required(
-            trade.trade_id,
-            event_id=_stable_id("recovery-required", trade.trade_id, reason, utc_iso(decision_at)),
-            idempotency_key=event_key,
-            occurred_at=decision_at,
-            reason=reason,
-            lease=lease,
-        )
+    repository.mark_trade_recovery_required(
+        trade.trade_id,
+        event_id=_stable_id("recovery-required", trade.trade_id, reason, utc_iso(decision_at)),
+        idempotency_key=event_key,
+        occurred_at=decision_at,
+        reason=reason,
+        lease=lease,
+    )
     persist_execution_event(
         repository,
         session_id=trade.session_id,
@@ -843,6 +848,29 @@ def _require_recovery(
         MonitorStatus.RECOVERY_REQUIRED,
         trade.trade_id,
         recovery_reason=reason,
+    )
+
+
+def require_trade_recovery(
+    repository: Mission04Repository,
+    trade: PaperTrade,
+    *,
+    decision_at: datetime,
+    lease: WorkerLease,
+    reason: str,
+) -> MonitorResult:
+    if trade.state is TradeState.RECOVERY_REQUIRED:
+        return MonitorResult(
+            MonitorStatus.RECOVERY_REQUIRED,
+            trade.trade_id,
+            recovery_reason=reason,
+        )
+    return _require_recovery(
+        repository,
+        trade,
+        decision_at=decision_at,
+        lease=lease,
+        reason=reason,
     )
 
 

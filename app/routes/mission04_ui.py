@@ -20,6 +20,11 @@ _CALENDAR_MAX_AGE = timedelta(days=7)
 _CALENDAR_2026_SOURCE_CLASSIFICATION = (
     "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
 )
+_CALENDAR_2026_OPERATOR_CONFIRMATION = {
+    "date": "2026-12-21",
+    "classification": "OPERATOR_CONFIRMED",
+    "reason": "Operator explicitly confirmed December 21, 2026 as a market-open day.",
+}
 
 
 def _calendar_result(
@@ -174,6 +179,7 @@ def mission04_status(request: Request):
             "year_2026": {
                 "status": year_2026_status,
                 "source_classification": _CALENDAR_2026_SOURCE_CLASSIFICATION,
+                "operator_confirmation": _CALENDAR_2026_OPERATOR_CONFIRMATION,
                 "designation": (
                     "CURRENT YEAR"
                     if today.year == 2026
@@ -188,6 +194,16 @@ def mission04_status(request: Request):
                 "date": today.isoformat(),
                 "status": eligibility_status,
                 "calendar_year": today.year,
+                "verification_classification": (
+                    current_year_result.verification_classification
+                    if current_year_result is not None
+                    else None
+                ),
+                "verification_reason": (
+                    current_year_result.verification_reason
+                    if current_year_result is not None
+                    else None
+                ),
             },
             "status": eligibility_status,
             "type": (
@@ -339,12 +355,20 @@ MISSION04_UI_SCRIPT = """
       const source2026=calendar2026.source_classification
         ? ' · '+calendar2026.source_classification.replace(/_/g,' ')
         : '';
+      const operatorConfirmation=calendar2026.operator_confirmation;
+      const confirmationLabel=operatorConfirmation
+        ? ' · '+operatorConfirmation.classification.replace(/_/g,' ')+' ('+operatorConfirmation.date+')'
+        : '';
       byId('mission04-calendar-2026').textContent=calendar2026.designation
-        ? calendar2026.designation+' · '+(calendar2026.status || 'UNAVAILABLE')+source2026
+        ? calendar2026.designation+' · '+(calendar2026.status || 'UNAVAILABLE')+source2026+confirmationLabel
         : 'UNAVAILABLE';
       byId('mission04-calendar-2027').textContent=calendar2027.status || 'UNAVAILABLE';
       byId('mission04-trading-eligibility').textContent=eligibility.date
         ? eligibility.date+' · '+(eligibility.status || 'UNAVAILABLE')
+          +(eligibility.verification_classification
+            ? ' · '+eligibility.verification_classification.replace(/_/g,' ')+': '
+              +eligibility.verification_reason
+            : '')
         : 'UNAVAILABLE';
       byId('mission04-last-trading-evaluation').textContent=data.last_trading_evaluation || 'UNAVAILABLE';
       byId('mission04-last-reminder-evaluation').textContent=data.last_successful_reminder_evaluation || 'UNAVAILABLE';

@@ -38,6 +38,8 @@ class CalendarResult:
     calendar_version: str | None = None
     special_session: SpecialSession | None = None
     provisional: bool = False
+    verification_classification: str | None = None
+    verification_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class _CalendarArtifact:
     open_dates: frozenset[date]
     closed_dates: frozenset[date]
     special_sessions: Mapping[date, SpecialSession]
+    operator_confirmations: Mapping[date, tuple[str, str]]
 
 
 class TradingCalendar:
@@ -159,9 +162,12 @@ class TradingCalendar:
                 artifact.version,
             )
         if trading_date in artifact.open_dates:
+            confirmation = artifact.operator_confirmations.get(trading_date)
             return CalendarResult(
                 CalendarStatus.OPEN, trading_date, "date is explicitly listed as an open trading day",
                 artifact.version,
+                verification_classification=confirmation[0] if confirmation else None,
+                verification_reason=confirmation[1] if confirmation else None,
             )
         return self._unverified(
             trading_date,
@@ -248,6 +254,11 @@ def _parse_artifact(raw: object) -> _CalendarArtifact:
 
     open_dates = _parse_date_list(raw.get("open_dates"), "open_dates", year)
     closed_dates = _parse_date_list(raw.get("closed_dates"), "closed_dates", year)
+    operator_confirmations = _parse_operator_confirmations(
+        raw.get("operator_confirmations", []),
+        year,
+        open_dates,
+    )
     special_sessions = _parse_special_sessions(raw.get("special_sessions"), year)
     if open_dates & closed_dates:
         raise ValueError("a date cannot be both explicitly open and closed")
@@ -270,6 +281,7 @@ def _parse_artifact(raw: object) -> _CalendarArtifact:
         open_dates=frozenset(open_dates),
         closed_dates=frozenset(closed_dates),
         special_sessions=special_sessions,
+        operator_confirmations=operator_confirmations,
     )
 
 
@@ -282,6 +294,32 @@ def _parse_date_list(raw: object, field: str, year: int) -> set[date]:
     if any(item.year != year for item in values):
         raise ValueError(f"{field} contains a date outside calendar_year")
     return set(values)
+
+
+def _parse_operator_confirmations(
+    raw: object,
+    year: int,
+    open_dates: set[date],
+) -> dict[date, tuple[str, str]]:
+    if not isinstance(raw, list):
+        raise ValueError("operator_confirmations must be a list")
+    confirmations: dict[date, tuple[str, str]] = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise ValueError("operator confirmation entries must be objects")
+        confirmed_date = _parse_date(item.get("date"), "operator confirmation date")
+        if confirmed_date.year != year:
+            raise ValueError("operator confirmation is outside calendar_year")
+        if confirmed_date not in open_dates:
+            raise ValueError("operator confirmations must refer to an explicitly open date")
+        if confirmed_date in confirmations:
+            raise ValueError("operator_confirmations contains duplicate dates")
+        classification = _required_string(item, "classification")
+        if classification != "OPERATOR_CONFIRMED":
+            raise ValueError("operator confirmation classification is invalid")
+        reason = _required_string(item, "reason")
+        confirmations[confirmed_date] = (classification, reason)
+    return confirmations
 
 
 def _parse_special_sessions(raw: object, year: int) -> dict[date, SpecialSession]:

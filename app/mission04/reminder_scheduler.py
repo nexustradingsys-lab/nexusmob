@@ -2,22 +2,32 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
+import logging
 from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 from app.mission04.calendar import TradingCalendar, is_trading_day
 from app.mission04.database import Mission04Database
-from app.mission04.reminder import Mission04Reminder, ReminderDelivery
-from app.mission04.repository import Mission04Repository
+from app.mission04.reminder import (
+    Mission04Reminder,
+    OperatorAlertContent,
+    ReminderDelivery,
+    ReminderDeliveryError,
+)
+from app.mission04.repository import (
+    LeaseUnavailableError,
+    Mission04Repository,
+)
 
 
 _IST = ZoneInfo("Asia/Kolkata")
 _REMINDER_TIME = time(9, 10)
+_LOGGER = logging.getLogger(__name__)
 
 
 class Mission04ReminderScheduler:
-    """Reminder-only scheduler; it never creates or starts the trading worker."""
+    """Deliver operator notifications without creating or starting the worker."""
 
     def __init__(
         self,
@@ -69,15 +79,16 @@ class Mission04ReminderScheduler:
         now = self.clock()
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return False
+        alert_sent = self._dispatch_recovery_alerts(now)
         local = now.astimezone(_IST)
         trading_date = local.date()
         local_time = local.timetz().replace(tzinfo=None)
         if local_time < _REMINDER_TIME:
-            return False
+            return alert_sent
         if catch_up and trading_date in self._catch_up_dates:
-            return False
+            return alert_sent
         if trading_date in self._catch_up_dates:
-            return False
+            return alert_sent
         if not is_trading_day(
             trading_date,
             calendar_dir=self.calendar_dir,
@@ -85,17 +96,21 @@ class Mission04ReminderScheduler:
         ):
             if catch_up:
                 self._catch_up_dates.add(trading_date)
-            return False
+            return alert_sent
 
         if catch_up:
             self._catch_up_dates.add(trading_date)
 
         try:
             authenticated = bool(self.auth_status(now))
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning(
+                "Mission 04 reminder authentication check failed category=%s",
+                type(exc).__name__,
+            )
             authenticated = False
         if authenticated:
-            return False
+            return alert_sent
 
         calendar = self._calendar_for(trading_date)
         reminder = Mission04Reminder(self.repository, calendar, self.delivery)
@@ -105,14 +120,69 @@ class Mission04ReminderScheduler:
             lease_name="mission04-reminder-scheduler",
         )
         try:
-            return reminder.emit_once(
+            reminder_sent = reminder.emit_once(
                 trading_date,
                 checked_at=now,
                 lease=lease,
                 authenticated=False,
             )
+            return alert_sent or reminder_sent
         finally:
             self.repository.release_worker_lease(lease)
+
+    def _dispatch_recovery_alerts(self, attempted_at: datetime) -> bool:
+        try:
+            lease = self.repository.acquire_worker_lease(
+                "mission04-recovery-alerts",
+                lease_duration=timedelta(minutes=5),
+                lease_name="mission04-recovery-alerts",
+            )
+        except LeaseUnavailableError:
+            return False
+
+        sent = False
+        try:
+            events = self.repository.pending_recovery_alerts(limit=100)
+            for event in events:
+                trade_id = event.payload.get("trade_id")
+                reason = event.payload.get("reason")
+                trade_text = trade_id.strip() if isinstance(trade_id, str) else ""
+                reason_text = reason.strip() if isinstance(reason, str) else ""
+                if not trade_text:
+                    trade_text = "unavailable"
+                if not reason_text:
+                    reason_text = "recovery verification failed"
+                content = OperatorAlertContent(
+                    message=(
+                        "Mission 04 RECOVERY_REQUIRED (PAPER ONLY)\n"
+                        f"Trade ID: {trade_text}\nReason: {reason_text[:240]}"
+                    )
+                )
+                try:
+                    self.delivery.emit(content)
+                except ReminderDeliveryError as exc:
+                    self.repository.update_recovery_alert_state(
+                        event.event_id,
+                        state="FAILED",
+                        attempted_at=attempted_at,
+                        lease=lease,
+                    )
+                    _LOGGER.warning(
+                        "Mission 04 recovery alert delivery failed event_id=%s category=%s",
+                        event.event_id,
+                        type(exc).__name__,
+                    )
+                else:
+                    self.repository.update_recovery_alert_state(
+                        event.event_id,
+                        state="SENT",
+                        attempted_at=attempted_at,
+                        lease=lease,
+                    )
+                    sent = True
+        finally:
+            self.repository.release_worker_lease(lease)
+        return sent
 
     def _calendar_for(self, trading_date: date) -> TradingCalendar:
         path = self.calendar_dir / f"nse_trading_calendar_{trading_date.year}.json"
@@ -132,8 +202,11 @@ class Mission04ReminderScheduler:
     async def _run(self) -> None:
         try:
             await self.evaluate_once(catch_up=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.error(
+                "Mission 04 reminder scheduler initial evaluation failed category=%s",
+                type(exc).__name__,
+            )
         while not self._stop_event.is_set():
             try:
                 await asyncio.wait_for(
@@ -146,5 +219,9 @@ class Mission04ReminderScheduler:
                 break
             try:
                 await self.evaluate_once(catch_up=False)
-            except Exception:
+            except Exception as exc:
+                _LOGGER.error(
+                    "Mission 04 reminder scheduler evaluation failed category=%s",
+                    type(exc).__name__,
+                )
                 continue

@@ -54,6 +54,114 @@ def test_schema_creation_migration_and_reopen_is_idempotent(tmp_path):
     }.issubset(tables)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes are required")
+def test_database_and_sqlite_sidecars_use_private_permissions(tmp_path):
+    database = Mission04Database(tmp_path / "mission04" / "mission04.sqlite3")
+
+    with database.transaction() as connection:
+        connection.execute("CREATE TABLE permission_probe (value TEXT NOT NULL)")
+
+    assert database.path.parent.stat().st_mode & 0o777 == 0o700
+    assert database.path.stat().st_mode & 0o777 == 0o600
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{database.path}{suffix}")
+        if sidecar.exists():
+            assert sidecar.stat().st_mode & 0o777 == 0o600
+
+
+def test_schema_v4_migration_adds_durable_worker_lease_release_marker(tmp_path):
+    path = tmp_path / "mission04-v4.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO schema_version(version, applied_at) VALUES (4, '2026-12-16T00:00:00Z')"
+    )
+    connection.execute(
+        """
+        CREATE TABLE system_events (
+            event_id TEXT PRIMARY KEY,
+            notification_state TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE worker_leases (
+            lease_name TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            fencing_token INTEGER NOT NULL,
+            acquired_at TEXT NOT NULL,
+            heartbeat_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            CHECK (julianday(expires_at) > julianday(heartbeat_at))
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO worker_leases
+        VALUES ('mission04', 'prior-owner', 7, '2026-12-16T00:00:00Z',
+                '2026-12-16T00:01:00Z', '2026-12-16T00:06:00Z')
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    database = Mission04Database(path)
+
+    assert database.schema_version() == CURRENT_SCHEMA_VERSION
+    with database.connection(read_only=True) as migrated:
+        lease = migrated.execute(
+            "SELECT owner_id, fencing_token, released_at "
+            "FROM worker_leases WHERE lease_name = 'mission04'"
+        ).fetchone()
+    assert lease["owner_id"] == "prior-owner"
+    assert lease["fencing_token"] == 7
+    assert lease["released_at"] is None
+
+
+def test_schema_v5_migration_adds_retry_state_for_failed_recovery_alerts(tmp_path):
+    path = tmp_path / "mission04-v5.sqlite3"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO schema_version(version, applied_at) VALUES (5, '2026-12-16T00:00:00Z')"
+    )
+    connection.execute(
+        """
+        CREATE TABLE system_events (
+            event_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            notification_state TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO system_events VALUES ('failed-recovery', 'RECOVERY_REQUIRED', 'FAILED')"
+    )
+    connection.commit()
+    connection.close()
+
+    database = Mission04Database(path)
+
+    assert database.schema_version() == CURRENT_SCHEMA_VERSION
+    with database.connection(read_only=True) as migrated:
+        event = migrated.execute(
+            """
+            SELECT notification_attempt_count, notification_last_attempt_at,
+                notification_next_attempt_at
+            FROM system_events WHERE event_id = 'failed-recovery'
+            """
+        ).fetchone()
+    assert event["notification_attempt_count"] == 1
+    assert event["notification_last_attempt_at"] is None
+    assert event["notification_next_attempt_at"] is None
+
+
 def test_online_backup_restore_preserves_committed_database_state(tmp_path):
     source = Mission04Database(tmp_path / "source.sqlite3")
     with source.transaction() as connection:
