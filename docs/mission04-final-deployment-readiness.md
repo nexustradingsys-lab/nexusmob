@@ -10,18 +10,24 @@ message, or broker order was executed.
 ## Release source and image
 
 - Repository branch: `feature/mission04-production`
-- HEAD: `3e455202afc188e4f0100485f5f091e2ee24c454`
-- The worktree contains Mission 04 source, test, documentation, and deployment
-  changes plus unrelated/untracked files. The release files are staged; the
-  unrelated archives and stray root document remain unstaged and untouched.
-- The previously recorded local images were built before the latest worktree
-  changes and are not valid release artifacts for this source.
-- A new AMD64 image will be built from the committed, reviewed source; its
-  exact Git source revision, sanitized build-context hash, tag, image ID, and
-  local digest will be recorded after the build.
+- Release source commit: `1e8d34671a9d471482fd89bd0bdb42821a4a2c58`
+- The 42-file Mission 04 release commit is pushed to `origin` and the remote
+  branch SHA was verified. Unrelated root documentation and three untracked
+  tar archives remain untouched and were not committed.
+- Fresh local AMD64 image:
+  - Tag: `nexus-mobile:mission04-release-1e8d3467`
+  - Image ID: `sha256:f7bed4c908ae074c92a6d52c675b800f786280322b787919a5a89cffec8fe1c2`
+  - Build digest: `sha256:f7bed4c908ae074c92a6d52c675b800f786280322b787919a5a89cffec8fe1c2`
+  - Platform: `linux/amd64`
+  - OCI revision label: `1e8d34671a9d471482fd89bd0bdb42821a4a2c58`
+  - Sanitized build-context SHA-256: `8b79a52c61e8627294c3eb168c9162266bbc1267e9f3394835feddbdd9e00d95`
+  - Build context contained 94 allowlisted files. Build used
+    `docker buildx build --platform linux/amd64 --pull --no-cache --load`.
+- The image is local only; it was not pushed to a registry or transferred to
+  OCI. The existing production container remains unchanged.
 - The external `kite_scanner` build input is not a Git submodule or tracked
-  repository in this checkout. Only its allowlisted package files will be
-  copied into a sanitized build context and hashed. The raw sibling directory,
+  repository in this checkout. Only its allowlisted package files were copied
+  into the sanitized build context and hashed. The raw sibling directory,
   `.env`, session files, caches, tests, and tar archives are excluded.
 - Registry publication and OCI transfer have not been performed. A local
   image digest does not prove production availability.
@@ -32,12 +38,12 @@ message, or broker order was executed.
   retry fixes: **744 passed, 1 skipped**. The skip is the POSIX
   permission test on Windows; the same database directory/file modes were
   verified inside the Linux image.
-- `python -m compileall -q app tests`: passed.
-- `git diff --check`: passed.
-- Offline image CLI/import/calendar/secret-exclusion/database-mode smoke checks:
-  passed. The application health check and `/mobile` endpoint returned healthy
-  / HTTP 200 in an isolated `--network none` container with no secrets and
-  temporary storage paths. Its command was `python -m app`; no worker was
+- `python -m compileall -q app\mission04 tests\mission04`: passed.
+- `git diff --check` and `git diff --cached --check`: passed before commit.
+- Offline image CLI help, required module imports, schema version 6, and the
+  image health check passed. `/mobile` returned HTTP 200 in an isolated
+  `--network none` container with temporary storage; no credentials were
+  mounted, no external API calls could be made, and no paper worker was
   started.
 - Local Compose 5.8.1 rendered the production-template-plus-overlays using
   placeholders only. Structural checks passed for the app runtime/security
@@ -177,7 +183,8 @@ sources.
   existing external `nexus-mobile-analysis-runs` volume.
 - POSIX database initialization enforces mode `0700` on its dedicated
   directory and `0600` on the database and SQLite sidecars.
-- Schema migrations 1–6 run transactionally at initialization. A database
+- Schema migrations 1–6 run transactionally at initialization. Migration 6
+  adds durable recovery-alert attempt/backoff state. A database
   newer than the supported schema is rejected. No production Mission 04
   database exists yet.
 - Existing encrypted backup:
