@@ -24,6 +24,7 @@ from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
     RegistryResolutionError,
     resolve_instrument_registry,
+    resolve_prepared_registry,
 )
 from app.mission04.kite_market_data import (
     CandleTimestampSemantics,
@@ -171,13 +172,21 @@ def run_market_data_diagnostic(
             master: KiteInstrumentMasterSnapshot = adapter.fetch_master(checked_at)
         with _timed_stage("registry_resolution", stage_timings):
             resolved_at = _read_clock(clock)
-            registry = resolve_instrument_registry(
-                master.records,
-                trading_at=resolved_at,
-                master_fetched_at=master.fetched_at,
-                reference_at=resolved_at,
-                freshness_policy=freshness_policy,
-            )
+            if master.prepared_registry is not None:
+                registry = resolve_prepared_registry(
+                    master.prepared_registry,
+                    trading_at=resolved_at,
+                    reference_at=resolved_at,
+                    freshness_policy=freshness_policy,
+                )
+            else:
+                registry = resolve_instrument_registry(
+                    master.records,
+                    trading_at=resolved_at,
+                    master_fetched_at=master.fetched_at,
+                    reference_at=resolved_at,
+                    freshness_policy=freshness_policy,
+                )
     except (MarketDataError, RegistryResolutionError, ValueError) as exc:
         return build_result(
             status="BLOCKED",

@@ -423,8 +423,8 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
 
     def run(adapter, calendar, **kwargs):
         assert isinstance(adapter, KiteReadOnlyMarketDataAdapter)
-        assert adapter._cached_master_records
-        assert adapter._cached_master_fetched_at is not None
+        assert adapter._prepared_master is not None
+        assert adapter._prepared_master.prepared_registry is not None
         assert calendar is not None
         assert kwargs["authentication_baseline_at"] == kwargs["checked_at"]
         calls.append(True)
@@ -455,6 +455,7 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
+    assert response.json()["stage_timings_ms"]["snapshot_acquisition"] >= 0
     assert response.json()["spot_identity"]["tradingsymbol"] == "NIFTY 50"
     body = response.text
     for secret in (_OPERATOR_TOKEN, _KITE_KEY, _KITE_SECRET, _ACCESS_TOKEN):
@@ -473,7 +474,7 @@ def test_diagnostic_fails_closed_when_shared_master_snapshot_is_empty(
     _configure_runtime(monkeypatch, tmp_path)
     app = _app(tmp_path)
     app.state.kite_provider = SimpleNamespace(
-        snapshot_instruments=lambda: ((), None)
+        snapshot_prepared_mission04_master=lambda: None
     )
     calls = []
     monkeypatch.setattr(
@@ -491,6 +492,24 @@ def test_diagnostic_fails_closed_when_shared_master_snapshot_is_empty(
     assert response.status_code == 503
     assert "shared Kite instrument-master snapshot" in response.json()["detail"]
     assert calls == []
+
+
+def test_diagnostic_fails_closed_when_shared_master_snapshot_is_incomplete(
+    monkeypatch, tmp_path
+):
+    _configure_operator(monkeypatch)
+    _configure_runtime(monkeypatch, tmp_path)
+    app = _app(tmp_path)
+    app.state.kite_provider = SimpleNamespace(
+        snapshot_prepared_mission04_master=lambda: object()
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/api/mission04/market-data/diagnostic",
+            headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
+        )
+    assert response.status_code == 503
+    assert "incomplete" in response.json()["detail"]
 
 
 def test_diagnostic_fails_closed_without_shared_master_provider(

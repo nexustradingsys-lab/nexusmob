@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import sys
+import threading
 import time
 from zoneinfo import ZoneInfo
 
@@ -12,6 +14,7 @@ import pytest
 
 from kiteconnect.exceptions import KiteException
 
+from app.acquisition.kite import ZerodhaMarketDataProvider
 from app.auth.zerodha import KiteAuthenticationError
 from app.mission04.calendar import TradingCalendar
 from app.mission04.candle_engine import (
@@ -22,13 +25,16 @@ from app.mission04.candle_engine import (
 )
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
+    RegistryResolutionError,
     SelectedContract,
     resolve_instrument_registry,
+    resolve_prepared_registry,
 )
 from app.mission04.kite_market_data import (
     CandleTimestampSemantics,
     KiteMarketDataPolicy,
     KiteReadOnlyMarketDataAdapter,
+    prepare_application_master,
 )
 from app.mission04.market_data import (
     MarketDataMalformedError,
@@ -393,6 +399,135 @@ def test_stale_application_snapshot_fails_closed_without_api_fallback():
         adapter.fetch_master(NOW)
 
     assert client.calls == []
+
+
+def test_provider_prepares_immutable_snapshot_once_and_replaces_it_on_refresh():
+    client = _FakeKite()
+    client.master[1]["metadata"] = {"sources": ["original"]}
+    provider = ZerodhaMarketDataProvider(client)
+    provider.refresh_instruments()
+    first = provider.snapshot_prepared_mission04_master()
+    assert first is not None
+    assert first.master_fingerprint and first.source_fingerprint
+    assert provider.snapshot_prepared_mission04_master() is first
+    assert first.prepared_registry is not None
+    assert first.prepared_registry.by_token[FUTURES_TOKEN]["lot_size"] == 25
+    with pytest.raises(TypeError):
+        first.records[1]["lot_size"] = 99
+    client.master[1]["metadata"]["sources"].append("changed")
+    assert first.records[1]["metadata"]["sources"] == ("original",)
+    client.master[1]["lot_size"] = 50
+    assert first.records[1]["lot_size"] == 25
+    provider.refresh_instruments()
+    second = provider.snapshot_prepared_mission04_master()
+    assert second is not None and second is not first
+    assert second.records[1]["lot_size"] == 50
+    assert second.master_fingerprint != first.master_fingerprint
+
+
+def test_provider_invalid_refresh_clears_prepared_snapshot(caplog):
+    client = _FakeKite()
+    provider = ZerodhaMarketDataProvider(client)
+    provider.refresh_instruments()
+    assert provider.snapshot_prepared_mission04_master() is not None
+    client.master.append(_spot_record())
+    provider.refresh_instruments()
+    assert provider.snapshot_prepared_mission04_master() is None
+    assert "instrument master preparation failed" in caplog.text
+
+
+def test_provider_refresh_failure_clears_prepared_snapshot_and_propagates():
+    client = _FakeKite()
+    provider = ZerodhaMarketDataProvider(client)
+    provider.refresh_instruments()
+
+    def failed():
+        raise RuntimeError("synthetic refresh failure")
+
+    client.instruments = failed
+    with pytest.raises(RuntimeError, match="synthetic refresh failure"):
+        provider.refresh_instruments()
+    assert provider.snapshot_prepared_mission04_master() is None
+
+
+def test_concurrent_refresh_exposes_only_complete_old_or_new_snapshots(monkeypatch):
+    import app.acquisition.kite as acquisition_kite
+
+    client = _FakeKite()
+    provider = ZerodhaMarketDataProvider(client)
+    provider.refresh_instruments()
+    first = provider.snapshot_prepared_mission04_master()
+    assert first is not None
+    clock = _Clock(first.fetched_at)
+    auth = _FakeAuthSession(client)
+    client.master[1]["lot_size"] = 50
+    entered, release = threading.Event(), threading.Event()
+    prepare = acquisition_kite.prepare_application_master
+
+    def delayed_prepare(records, fetched_at):
+        entered.set()
+        assert release.wait(5)
+        return prepare(records, fetched_at)
+
+    monkeypatch.setattr(acquisition_kite, "prepare_application_master", delayed_prepare)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(provider.refresh_instruments)
+        try:
+            assert entered.wait(5)
+            assert provider.snapshot_prepared_mission04_master() is first
+            assert first.records[1]["lot_size"] == 25
+            adapter = KiteReadOnlyMarketDataAdapter(
+                auth, clock=clock, policy=_policy(), prepared_master=first
+            )
+            assert adapter.verify(first.fetched_at).authenticated
+            assert adapter.fetch_master(first.fetched_at) is first
+            assert adapter._resolve_spot(reference_at=first.fetched_at).instrument_token == SPOT_TOKEN
+        finally:
+            release.set()
+        future.result(timeout=5)
+    second = provider.snapshot_prepared_mission04_master()
+    assert second is not None and second is not first
+    assert second.records[1]["lot_size"] == 50
+
+
+def test_prepared_master_rejects_stale_or_future_timestamps_without_fallback():
+    _, client, auth, clock = _adapter()
+    for fetched_at in (NOW - timedelta(hours=2), NOW + timedelta(seconds=1)):
+        prepared = prepare_application_master(client.master, fetched_at)
+        adapter = KiteReadOnlyMarketDataAdapter(
+            auth, clock=clock, policy=_policy(), prepared_master=prepared
+        )
+        adapter.verify(NOW)
+        with pytest.raises(MarketDataStaleError, match="stale"):
+            adapter.fetch_master(NOW)
+    assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    "futures",
+    [
+        [],
+        [_future_record(), _future_record(token=900002)],
+        [_future_record(exchange="BSE")],
+        [_future_record(lot_size=0)],
+        [_future_record(tick_size=0)],
+        [_future_record(expiry=date(2027, 2, 1))],
+    ],
+)
+def test_prepared_registry_preserves_contract_validation_errors(futures):
+    rows = [_spot_record(), *futures]
+    prepared = prepare_application_master(rows, NOW).prepared_registry
+    with pytest.raises(RegistryResolutionError) as original:
+        resolve_instrument_registry(
+            rows, trading_at=NOW, master_fetched_at=NOW,
+            reference_at=NOW, freshness_policy=_policy().master_freshness,
+        )
+    with pytest.raises(RegistryResolutionError) as cached:
+        resolve_prepared_registry(
+            prepared, trading_at=NOW, reference_at=NOW,
+            freshness_policy=_policy().master_freshness,
+        )
+    assert str(cached.value) == str(original.value)
 
 
 def test_monthly_preference_and_day_24_rollover_use_existing_registry():
@@ -803,11 +938,38 @@ def _synthetic_candles():
     return candles
 
 
-def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution():
+@pytest.mark.parametrize("prepared", [False, True])
+def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
+    prepared, monkeypatch
+):
     from app.mission04.market_data_diagnostic import run_market_data_diagnostic
 
     clock = _Clock(NOW)
-    adapter, client, _, _ = _adapter(candles=_synthetic_candles(), clock=clock)
+    adapter, client, auth, _ = _adapter(candles=_synthetic_candles(), clock=clock)
+    if prepared:
+        import app.mission04.instrument_registry as registry_module
+        import app.mission04.kite_market_data as market_data_module
+
+        snapshot = prepare_application_master(client.master, NOW)
+        expected = resolve_instrument_registry(
+            client.master,
+            trading_at=NOW,
+            master_fetched_at=NOW,
+            reference_at=NOW,
+            freshness_policy=_policy().master_freshness,
+        )
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("A diagnostic reprocessed the instrument master")
+
+        monkeypatch.setattr(market_data_module, "_fingerprint", unexpected)
+        monkeypatch.setattr(registry_module, "_fingerprint", unexpected)
+        monkeypatch.setattr(
+            KiteReadOnlyMarketDataAdapter, "_canonical_master_record", unexpected
+        )
+        adapter = KiteReadOnlyMarketDataAdapter(
+            auth, clock=clock, policy=_policy(), prepared_master=snapshot
+        )
     calendar = TradingCalendar(
         {
             "schema_version": 1,
@@ -859,6 +1021,21 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution()
     )
     assert all(call[0] != "place_order" for call in client.calls)
     assert not hasattr(result, "trade_id")
+    if prepared:
+        second = run_market_data_diagnostic(
+            adapter,
+            calendar,
+            clock=clock,
+            checked_at=NOW,
+            authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
+            regular_session_source_reference="synthetic regular-hours source",
+            freshness_policy=adapter.policy.master_freshness,
+        )
+        assert second.status == "VALIDATED"
+        assert second.spot_identity == result.spot_identity
+        assert second.futures_identity == result.futures_identity
+        assert second.futures_identity["master_fingerprint"] == expected.metadata.master_fingerprint
+        assert not any(call[0] == "instruments" for call in client.calls)
 
 
 def test_verified_timestamp_diagnostic_uses_normalized_strategy_candles():

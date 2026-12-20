@@ -49,3 +49,11 @@ secret and private-network access. This diagnostic-only credential is not a
 worker strategy setting. Kite credentials and session state continue to use
 the existing secret/session mechanisms; this document contains no credential
 values.
+
+The shared Kite provider prepares an immutable Mission 04 master during each
+instrument refresh. Diagnostic requests reuse that snapshot and its indexes;
+missing, failed, future-dated, and stale snapshots fail closed without a Kite
+master download. Refresh preparation is synchronous and may increase startup
+or refresh latency. The diagnostic retains its 45-second deadline and reports
+per-stage timings, including snapshot acquisition. This does not authorize
+worker startup or replace production-scale deployment validation.

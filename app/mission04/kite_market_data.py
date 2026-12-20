@@ -18,7 +18,9 @@ from kiteconnect.exceptions import KiteException, TokenException
 from app.auth.zerodha import KiteAuthenticationError
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
+    PreparedRegistryMaster,
     SpotInstrument,
+    prepare_registry_master,
     resolve_spot_instrument,
 )
 from app.mission04.market_data import (
@@ -82,6 +84,7 @@ class KiteInstrumentMasterSnapshot:
     master_fingerprint: str
     source_fingerprint: str
     source: str = "kite-instruments"
+    prepared_registry: PreparedRegistryMaster | None = None
 
     def __post_init__(self) -> None:
         require_aware(self.fetched_at, "fetched_at")
@@ -139,6 +142,37 @@ class KiteMarketDataPolicy:
             raise ValueError("Naive Kite timestamps are rejected; no timezone fallback is allowed.")
 
 
+def prepare_application_master(
+    records: Sequence[Mapping[str, object]], fetched_at: datetime
+) -> KiteInstrumentMasterSnapshot:
+    require_aware(fetched_at, "fetched_at")
+    if not records:
+        raise MarketDataUnavailableError("Kite returned an empty instrument master.")
+    canonical = []
+    for index, record in enumerate(records):
+        if not isinstance(record, Mapping):
+            raise MarketDataMalformedError(
+                f"Kite instrument record {index} is not a mapping."
+            )
+        canonical.append(KiteReadOnlyMarketDataAdapter._canonical_master_record(record, index))
+    source_fingerprint = _fingerprint(records)
+    master_fingerprint = _fingerprint(canonical)
+    prepared = prepare_registry_master(canonical, master_fetched_at=fetched_at)
+    spot_row = prepared.by_token[prepared.spot.instrument_token]
+    identity = spot_row.get("name") or spot_row.get("underlying")
+    if identity is not None and _normalize(identity) != _SPOT_SYMBOL:
+        raise MarketDataMalformedError(
+            "Kite NIFTY 50 spot identity does not match NSE:NIFTY 50 token 256265."
+        )
+    return KiteInstrumentMasterSnapshot(
+        records=prepared.records,
+        fetched_at=fetched_at,
+        master_fingerprint=master_fingerprint,
+        source_fingerprint=source_fingerprint,
+        prepared_registry=prepared,
+    )
+
+
 class KiteReadOnlyMarketDataAdapter:
     """Dependency-injected Kite market-data adapter with no order interface.
 
@@ -156,6 +190,7 @@ class KiteReadOnlyMarketDataAdapter:
         deadline_at: float | None = None,
         cached_master_records: Sequence[Mapping[str, object]] | None = None,
         cached_master_fetched_at: datetime | None = None,
+        prepared_master: KiteInstrumentMasterSnapshot | None = None,
     ) -> None:
         if not isinstance(diagnostic_only, bool):
             raise TypeError("diagnostic_only must be a bool.")
@@ -173,6 +208,16 @@ class KiteReadOnlyMarketDataAdapter:
             ):
                 raise TypeError("Cached instrument-master records must be a sequence.")
             require_aware(cached_master_fetched_at, "cached_master_fetched_at")
+        if prepared_master is not None and (
+            cached_master_records is not None
+            or not isinstance(prepared_master, KiteInstrumentMasterSnapshot)
+            or not isinstance(prepared_master.prepared_registry, PreparedRegistryMaster)
+            or prepared_master.records is not prepared_master.prepared_registry.records
+            or prepared_master.fetched_at != prepared_master.prepared_registry.fetched_at
+            or prepared_master.prepared_registry.spot.instrument_token
+            not in prepared_master.prepared_registry.by_token
+        ):
+            raise ValueError("A complete prepared master without raw cache is required.")
         self._auth_session = auth_session
         self._clock = clock
         self._policy = policy
@@ -180,6 +225,7 @@ class KiteReadOnlyMarketDataAdapter:
         self._deadline_at = deadline_at
         self._cached_master_records = cached_master_records
         self._cached_master_fetched_at = cached_master_fetched_at
+        self._prepared_master = prepared_master
         self._master_source: str | None = None
         self._client: _KiteReadOnlyClientView | None = None
         self._authenticated = False
@@ -242,6 +288,15 @@ class KiteReadOnlyMarketDataAdapter:
             )
         require_aware(reference_at, "reference_at")
         self._ensure_before_deadline()
+        if self._prepared_master is not None:
+            if self._client is None or not self._authenticated:
+                raise KiteAuthenticationError(
+                    "Kite market-data access requires a profile-verified session."
+                )
+            self._assert_fresh_snapshot(self._prepared_master, reference_at)
+            self._master = self._prepared_master
+            self._master_source = "application_cache"
+            return self._prepared_master
         if self._cached_master_records is None:
             response = self._call("instruments")
             fetched_at = self._now()
@@ -551,8 +606,9 @@ class KiteReadOnlyMarketDataAdapter:
                 "Kite futures quote validation failed."
             ) from exc
 
+    @staticmethod
     def _canonical_master_record(
-        self, record: Mapping[str, object], index: int
+        record: Mapping[str, object], index: int
     ) -> Mapping[str, object]:
         required = (
             "exchange",
@@ -582,11 +638,15 @@ class KiteReadOnlyMarketDataAdapter:
             raise MarketDataUnavailableError("A verified Kite instrument master is required.")
         self._assert_fresh_snapshot(master, reference_at)
         try:
-            instrument = resolve_spot_instrument(
-                master.records,
-                master_fetched_at=master.fetched_at,
-                reference_at=reference_at,
-                freshness_policy=self.policy.master_freshness,
+            instrument = (
+                master.prepared_registry.spot
+                if master.prepared_registry is not None
+                else resolve_spot_instrument(
+                    master.records,
+                    master_fetched_at=master.fetched_at,
+                    reference_at=reference_at,
+                    freshness_policy=self.policy.master_freshness,
+                )
             )
         except ValueError as exc:
             raise MarketDataMalformedError(
@@ -632,6 +692,13 @@ class KiteReadOnlyMarketDataAdapter:
     def _row_for_token(
         self, token: int, master: KiteInstrumentMasterSnapshot
     ) -> Mapping[str, object]:
+        if master.prepared_registry is not None:
+            row = master.prepared_registry.by_token.get(token)
+            if row is None:
+                raise MarketDataMalformedError(
+                    "Kite master has a missing or ambiguous instrument token."
+                )
+            return row
         rows = [
             row
             for row in master.records

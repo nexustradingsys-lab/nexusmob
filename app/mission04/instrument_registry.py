@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+from types import MappingProxyType
 import unicodedata
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
@@ -103,6 +104,83 @@ class _PreparedMaster:
     fingerprint: str
 
 
+@dataclass(frozen=True)
+class PreparedRegistryMaster:
+    """Validated immutable master and indexes, built once per refresh."""
+
+    _master: _PreparedMaster
+    spot: SpotInstrument
+    by_token: Mapping[int, Mapping[str, object]]
+    by_symbol: Mapping[str, tuple[Mapping[str, object], ...]]
+
+    @property
+    def records(self) -> tuple[Mapping[str, object], ...]:
+        return self._master.rows
+
+    @property
+    def fetched_at(self) -> datetime:
+        return self._master.fetched_at
+
+
+def prepare_registry_master(
+    master_records: Iterable[Mapping[str, object]],
+    *,
+    master_fetched_at: datetime,
+) -> PreparedRegistryMaster:
+    if not isinstance(master_fetched_at, datetime) or not _is_aware(master_fetched_at):
+        raise RegistryResolutionError("master_fetched_at must be supplied and timezone-aware")
+    prepared = _validate_master_records(master_records, master_fetched_at)
+    rows = tuple(_freeze_mapping(row) for row in prepared.rows)
+    frozen = _PreparedMaster(rows, prepared.fetched_at, prepared.fingerprint)
+    spot = _resolve_spot(rows)
+    by_token = {int(row["instrument_token"]): row for row in rows}
+    by_symbol: dict[str, list[Mapping[str, object]]] = {}
+    for row in rows:
+        by_symbol.setdefault(str(row["tradingsymbol"]), []).append(row)
+    return PreparedRegistryMaster(
+        frozen,
+        spot,
+        MappingProxyType(by_token),
+        MappingProxyType({key: tuple(value) for key, value in by_symbol.items()}),
+    )
+
+
+def resolve_prepared_registry(
+    prepared: PreparedRegistryMaster,
+    *,
+    trading_at: datetime,
+    reference_at: datetime,
+    freshness_policy: MasterFreshnessPolicy,
+) -> ResolvedInstrumentRegistry:
+    if not isinstance(prepared, PreparedRegistryMaster):
+        raise RegistryResolutionError("a prepared instrument master is required")
+    _check_master_freshness(prepared._master.fetched_at, reference_at, freshness_policy)
+    trading_date = _trading_date(trading_at)
+    futures = _select_contract(prepared._master, trading_at, prepared.by_symbol)
+    return ResolvedInstrumentRegistry(
+        prepared.spot,
+        futures,
+        RegistryMetadata(
+            master_fetched_at=prepared._master.fetched_at,
+            master_fingerprint=prepared._master.fingerprint,
+            selection_date=trading_date,
+            selection_reason=futures.selection_reason,
+        ),
+    )
+
+
+def _freeze_value(value: object) -> object:
+    if isinstance(value, Mapping):
+        return _freeze_mapping(value)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    return value
+
+
+def _freeze_mapping(row: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: _freeze_value(value) for key, value in row.items()})
+
+
 def resolve_spot_instrument(
     master_records: Iterable[Mapping[str, object]],
     *,
@@ -159,20 +237,15 @@ def _prepare_master(
     reference_at: datetime,
     freshness_policy: MasterFreshnessPolicy,
 ) -> _PreparedMaster:
-    if not isinstance(freshness_policy, MasterFreshnessPolicy):
-        raise RegistryResolutionError("an explicit master freshness policy is required")
-    if not isinstance(master_fetched_at, datetime) or not _is_aware(master_fetched_at):
-        raise RegistryResolutionError("master_fetched_at must be supplied and timezone-aware")
-    if not isinstance(reference_at, datetime) or not _is_aware(reference_at):
-        raise RegistryResolutionError("reference_at must be timezone-aware")
-    fetched_utc = master_fetched_at.astimezone(timezone.utc)
-    reference_utc = reference_at.astimezone(timezone.utc)
-    age = reference_utc - fetched_utc
-    if age < timedelta(0):
-        raise RegistryResolutionError("instrument master timestamp is in the future")
-    if age > freshness_policy.max_age:
-        raise RegistryResolutionError("instrument master is stale")
+    _check_master_freshness(master_fetched_at, reference_at, freshness_policy)
+    assert master_fetched_at is not None
+    return _validate_master_records(master_records, master_fetched_at)
 
+
+def _validate_master_records(
+    master_records: Iterable[Mapping[str, object]],
+    master_fetched_at: datetime,
+) -> _PreparedMaster:
     try:
         rows = tuple(master_records)
     except TypeError as exc:
@@ -198,6 +271,26 @@ def _prepare_master(
 
     fingerprint = _fingerprint(canonical_rows)
     return _PreparedMaster(rows, master_fetched_at, fingerprint)
+
+
+def _check_master_freshness(
+    master_fetched_at: datetime | None,
+    reference_at: datetime,
+    freshness_policy: MasterFreshnessPolicy,
+) -> None:
+    if not isinstance(freshness_policy, MasterFreshnessPolicy):
+        raise RegistryResolutionError("an explicit master freshness policy is required")
+    if not isinstance(master_fetched_at, datetime) or not _is_aware(master_fetched_at):
+        raise RegistryResolutionError("master_fetched_at must be supplied and timezone-aware")
+    if not isinstance(reference_at, datetime) or not _is_aware(reference_at):
+        raise RegistryResolutionError("reference_at must be timezone-aware")
+    fetched_utc = master_fetched_at.astimezone(timezone.utc)
+    reference_utc = reference_at.astimezone(timezone.utc)
+    age = reference_utc - fetched_utc
+    if age < timedelta(0):
+        raise RegistryResolutionError("instrument master timestamp is in the future")
+    if age > freshness_policy.max_age:
+        raise RegistryResolutionError("instrument master is stale")
 
 
 def _resolve_spot(rows: tuple[Mapping[str, object], ...]) -> SpotInstrument:
@@ -229,16 +322,21 @@ def _resolve_spot(rows: tuple[Mapping[str, object], ...]) -> SpotInstrument:
     )
 
 
-def _select_contract(prepared: _PreparedMaster, trading_at: datetime) -> SelectedContract:
+def _select_contract(
+    prepared: _PreparedMaster,
+    trading_at: datetime,
+    by_symbol: Mapping[str, tuple[Mapping[str, object], ...]] | None = None,
+) -> SelectedContract:
     try:
         selection = select_futures_contract_for_time(trading_at)
     except (TypeError, ValueError) as exc:
         raise RegistryResolutionError(str(exc)) from exc
 
-    matches = [
-        row for row in prepared.rows
-        if row.get("tradingsymbol") == selection.tradingsymbol
-    ]
+    matches = (
+        by_symbol.get(selection.tradingsymbol, ())
+        if by_symbol is not None
+        else tuple(row for row in prepared.rows if row.get("tradingsymbol") == selection.tradingsymbol)
+    )
     if not matches:
         raise RegistryResolutionError(
             f"selected futures symbol {selection.tradingsymbol} is absent from the instrument master"

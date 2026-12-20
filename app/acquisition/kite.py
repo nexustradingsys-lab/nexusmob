@@ -1,8 +1,18 @@
 from datetime import datetime, timedelta, timezone
-from threading import RLock
+import logging
+from threading import Lock, RLock
 from typing import Any, Dict, List, Optional
 
 from kiteconnect import KiteConnect
+
+from app.mission04.instrument_registry import RegistryResolutionError
+from app.mission04.kite_market_data import (
+    KiteInstrumentMasterSnapshot,
+    prepare_application_master,
+)
+from app.mission04.market_data import MarketDataError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _verified_source_timestamp(payload: Dict[str, Any]) -> Optional[str]:
@@ -35,15 +45,40 @@ class ZerodhaMarketDataProvider:
         self.instrument_master_fetched_at: Optional[datetime] = None
         self._instrument_master_snapshot: tuple[Dict[str, Any], ...] = ()
         self._instrument_master_lock = RLock()
+        self._refresh_lock = Lock()
+        self._prepared_mission04_master: Optional[KiteInstrumentMasterSnapshot] = None
 
     def refresh_instruments(self) -> List[Dict[str, Any]]:
-        instruments = self.client.instruments() or []
-        fetched_at = datetime.now(timezone.utc)
+        with self._refresh_lock:
+            try:
+                instruments = self.client.instruments() or []
+            except Exception:
+                with self._instrument_master_lock:
+                    self._prepared_mission04_master = None
+                raise
+            fetched_at = datetime.now(timezone.utc)
+            try:
+                prepared = prepare_application_master(instruments, fetched_at)
+            except (MarketDataError, RegistryResolutionError, TypeError, ValueError) as exc:
+                prepared = None
+                _LOGGER.error(
+                    "Mission 04 instrument master preparation failed category=%s",
+                    type(exc).__name__,
+                )
+            except Exception:
+                with self._instrument_master_lock:
+                    self._prepared_mission04_master = None
+                raise
+            with self._instrument_master_lock:
+                self.instrument_master = instruments
+                self._instrument_master_snapshot = tuple(instruments)
+                self.instrument_master_fetched_at = fetched_at
+                self._prepared_mission04_master = prepared
+            return instruments
+
+    def snapshot_prepared_mission04_master(self) -> Optional[KiteInstrumentMasterSnapshot]:
         with self._instrument_master_lock:
-            self.instrument_master = instruments
-            self._instrument_master_snapshot = tuple(instruments)
-            self.instrument_master_fetched_at = fetched_at
-        return instruments
+            return self._prepared_mission04_master
 
     def snapshot_instruments(
         self,
