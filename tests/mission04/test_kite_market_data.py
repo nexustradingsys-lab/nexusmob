@@ -32,6 +32,7 @@ from app.mission04.kite_market_data import (
 )
 from app.mission04.market_data import (
     MarketDataMalformedError,
+    MarketDataStaleError,
     MarketDataUnavailableError,
 )
 from app.mission04.models import SelectedFuturesContract
@@ -357,6 +358,41 @@ def test_master_contains_fingerprints_and_registry_selects_only_monthly_nifty():
     assert adapter._master.master_fingerprint
     assert adapter._master.source_fingerprint
     assert adapter._master.source == "kite-instruments"
+
+
+def test_fetch_master_reuses_fresh_application_snapshot_without_api_download():
+    _, client, auth, clock = _adapter()
+    adapter = KiteReadOnlyMarketDataAdapter(
+        auth,
+        clock=clock,
+        policy=_policy(),
+        cached_master_records=tuple(client.master),
+        cached_master_fetched_at=NOW,
+    )
+    adapter.verify(NOW)
+
+    snapshot = adapter.fetch_master(NOW)
+
+    assert snapshot.records == tuple(client.master)
+    assert adapter.master_source == "application_cache"
+    assert client.calls == []
+
+
+def test_stale_application_snapshot_fails_closed_without_api_fallback():
+    _, client, auth, clock = _adapter()
+    adapter = KiteReadOnlyMarketDataAdapter(
+        auth,
+        clock=clock,
+        policy=_policy(),
+        cached_master_records=tuple(client.master),
+        cached_master_fetched_at=NOW - timedelta(hours=2),
+    )
+    adapter.verify(NOW)
+
+    with pytest.raises(MarketDataStaleError, match="stale"):
+        adapter.fetch_master(NOW)
+
+    assert client.calls == []
 
 
 def test_monthly_preference_and_day_24_rollover_use_existing_registry():
@@ -809,6 +845,18 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution()
     assert result.candidate_signal["qualified"] is True
     assert result.candidate_signal["direction"] == "LONG"
     assert result.futures_quote["freshness"] == "FRESH"
+    assert set(result.stage_timings_ms) == {
+        "authentication",
+        "instrument_master",
+        "registry_resolution",
+        "calendar_evaluation",
+        "spot_candles_and_strategy",
+        "futures_quote",
+    }
+    assert all(
+        isinstance(duration_ms, int) and duration_ms >= 0
+        for duration_ms in result.stage_timings_ms.values()
+    )
     assert all(call[0] != "place_order" for call in client.calls)
     assert not hasattr(result, "trade_id")
 

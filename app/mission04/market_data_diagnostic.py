@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, time, timezone
+import logging
 import math
+import time as monotonic_time
 from typing import Callable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -32,6 +36,7 @@ from app.mission04.worker import AuthenticationStatus
 
 
 _IST = ZoneInfo("Asia/Kolkata")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,28 @@ class MarketDataDiagnosticResult:
     candle_validation: Mapping[str, object] | None
     errors: tuple[str, ...]
     raw_candle_inspection: Mapping[str, object] | None = None
+    stage_timings_ms: Mapping[str, int] = field(default_factory=dict)
+
+
+@contextmanager
+def _timed_stage(name: str, timings: dict[str, int]) -> Generator[None, None, None]:
+    started_at = monotonic_time.monotonic()
+    _LOGGER.info("mission04_diagnostic_stage_started stage=%s", name)
+    outcome = "ok"
+    try:
+        yield
+    except Exception as exc:
+        outcome = f"error:{type(exc).__name__}"
+        raise
+    finally:
+        duration_ms = round((monotonic_time.monotonic() - started_at) * 1000)
+        timings[name] = duration_ms
+        _LOGGER.info(
+            "mission04_diagnostic_stage_completed stage=%s duration_ms=%d outcome=%s",
+            name,
+            duration_ms,
+            outcome,
+        )
 
 
 def market_data_check_not_requested() -> MarketDataDiagnosticResult:
@@ -93,10 +120,19 @@ def run_market_data_diagnostic(
         raise TypeError("An explicit master freshness policy is required.")
 
     errors: list[str] = []
-    try:
-        authentication = adapter.verify(checked_at)
-    except MarketDataError as exc:
+    stage_timings: dict[str, int] = {}
+
+    def build_result(**values) -> MarketDataDiagnosticResult:
         return MarketDataDiagnosticResult(
+            **values,
+            stage_timings_ms=dict(stage_timings),
+        )
+
+    try:
+        with _timed_stage("authentication", stage_timings):
+            authentication = adapter.verify(checked_at)
+    except MarketDataError as exc:
+        return build_result(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=None,
@@ -114,7 +150,7 @@ def run_market_data_diagnostic(
     if not isinstance(authentication, AuthenticationStatus):
         raise TypeError("Authentication provider must return AuthenticationStatus.")
     if not authentication.authenticated:
-        return MarketDataDiagnosticResult(
+        return build_result(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=False,
@@ -131,17 +167,19 @@ def run_market_data_diagnostic(
         )
 
     try:
-        master: KiteInstrumentMasterSnapshot = adapter.fetch_master(checked_at)
-        resolved_at = _read_clock(clock)
-        registry = resolve_instrument_registry(
-            master.records,
-            trading_at=resolved_at,
-            master_fetched_at=master.fetched_at,
-            reference_at=resolved_at,
-            freshness_policy=freshness_policy,
-        )
+        with _timed_stage("instrument_master", stage_timings):
+            master: KiteInstrumentMasterSnapshot = adapter.fetch_master(checked_at)
+        with _timed_stage("registry_resolution", stage_timings):
+            resolved_at = _read_clock(clock)
+            registry = resolve_instrument_registry(
+                master.records,
+                trading_at=resolved_at,
+                master_fetched_at=master.fetched_at,
+                reference_at=resolved_at,
+                freshness_policy=freshness_policy,
+            )
     except (MarketDataError, RegistryResolutionError, ValueError) as exc:
-        return MarketDataDiagnosticResult(
+        return build_result(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=True,
@@ -156,6 +194,11 @@ def run_market_data_diagnostic(
             candle_validation=None,
             errors=(str(exc),),
         )
+    _LOGGER.info(
+        "mission04_diagnostic_master_ready source=%s records=%d",
+        adapter.master_source or "unknown",
+        len(master.records),
+    )
 
     spot_payload = {
         "exchange": registry.spot.exchange,
@@ -179,12 +222,13 @@ def run_market_data_diagnostic(
         "master_fingerprint": registry.futures.master_fingerprint,
         "selection_reason": registry.futures.selection_reason,
     }
-    calendar_result = calendar.evaluate(
-        resolved_at.astimezone(_IST).date(),
-        checked_at=resolved_at,
-    )
+    with _timed_stage("calendar_evaluation", stage_timings):
+        calendar_result = calendar.evaluate(
+            resolved_at.astimezone(_IST).date(),
+            checked_at=resolved_at,
+        )
     if calendar_result.status is not CalendarStatus.OPEN:
-        return MarketDataDiagnosticResult(
+        return build_result(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=True,
@@ -202,60 +246,61 @@ def run_market_data_diagnostic(
 
     raw_candle_inspection = None
     try:
-        window = session_window_from_calendar(
-            calendar_result,
-            regular_open_time=time(9, 15),
-            regular_close_time=time(15, 30),
-            regular_source_reference=regular_session_source_reference,
-        )
-        candle_end_at = min(resolved_at, window.close_at)
-        if (
-            adapter.policy.candle_timestamp_semantics
-            is CandleTimestampSemantics.UNVERIFIED
-        ):
-            raw_sample = adapter.inspect_historical_spot_candles(
-                registry.spot,
-                start_at=window.open_at,
-                end_at=candle_end_at,
+        with _timed_stage("spot_candles_and_strategy", stage_timings):
+            window = session_window_from_calendar(
+                calendar_result,
+                regular_open_time=time(9, 15),
+                regular_close_time=time(15, 30),
+                regular_source_reference=regular_session_source_reference,
             )
-            raw_candle_inspection = _inspect_raw_candles(raw_sample.candles)
-            errors.append(
-                "Candle timestamp semantics are unverified; the raw sample was "
-                "excluded from strategy processing."
-            )
-            evaluation = None
-            completed = None
-            normalized = None
-        else:
-            batch = adapter.fetch_historical_spot_candles(
-                registry.spot,
-                start_at=window.open_at,
-                end_at=candle_end_at,
-            )
-            evaluated_at = _read_clock(clock)
-            normalized = normalize_batch(
-                batch,
-                naive_timezone=adapter.policy.naive_timestamp_timezone,
-            )
-            completed = select_completed_candles(
-                normalized,
-                reference_at=evaluated_at,
-                session_windows=window,
-            )
-            prepared = prepare_strategy_input(
-                completed.accepted,
-                reference_at=evaluated_at,
-            )
-            evaluation = evaluate_latest_pair(
-                prepared,
-                auth_baseline_at=authentication_baseline_at,
-                evaluated_at=evaluated_at,
-                trading_cutoff_at=datetime.combine(
-                    window.trading_date, time(14, 30), _IST
-                ),
-                session_window=window,
-                strategy_version="dwma10-v1",
-            )
+            candle_end_at = min(resolved_at, window.close_at)
+            if (
+                adapter.policy.candle_timestamp_semantics
+                is CandleTimestampSemantics.UNVERIFIED
+            ):
+                raw_sample = adapter.inspect_historical_spot_candles(
+                    registry.spot,
+                    start_at=window.open_at,
+                    end_at=candle_end_at,
+                )
+                raw_candle_inspection = _inspect_raw_candles(raw_sample.candles)
+                errors.append(
+                    "Candle timestamp semantics are unverified; the raw sample was "
+                    "excluded from strategy processing."
+                )
+                evaluation = None
+                completed = None
+                normalized = None
+            else:
+                batch = adapter.fetch_historical_spot_candles(
+                    registry.spot,
+                    start_at=window.open_at,
+                    end_at=candle_end_at,
+                )
+                evaluated_at = _read_clock(clock)
+                normalized = normalize_batch(
+                    batch,
+                    naive_timezone=adapter.policy.naive_timestamp_timezone,
+                )
+                completed = select_completed_candles(
+                    normalized,
+                    reference_at=evaluated_at,
+                    session_windows=window,
+                )
+                prepared = prepare_strategy_input(
+                    completed.accepted,
+                    reference_at=evaluated_at,
+                )
+                evaluation = evaluate_latest_pair(
+                    prepared,
+                    auth_baseline_at=authentication_baseline_at,
+                    evaluated_at=evaluated_at,
+                    trading_cutoff_at=datetime.combine(
+                        window.trading_date, time(14, 30), _IST
+                    ),
+                    session_window=window,
+                    strategy_version="dwma10-v1",
+                )
     except (
         KiteAuthenticationError,
         MarketDataError,
@@ -296,38 +341,39 @@ def run_market_data_diagnostic(
     futures_quote_payload = None
     tick_status = "UNVERIFIED"
     try:
-        selected = registry.futures
-        contract = SelectedFuturesContract(
-            exchange=selected.exchange,
-            segment=selected.segment,
-            instrument_type=selected.instrument_type,
-            underlying=selected.underlying_identity,
-            tradingsymbol=selected.tradingsymbol,
-            instrument_token=selected.instrument_token,
-            expiry=selected.expiry,
-            lot_size=selected.lot_size,
-            master_fetched_at=selected.master_fetched_at,
-            master_fingerprint=selected.master_fingerprint,
-        )
-        quote = adapter.fetch_futures_quote(contract)
-        futures_quote_payload = {
-            "instrument_token": quote.instrument.instrument_token,
-            "tradingsymbol": quote.instrument.tradingsymbol,
-            "last_price": str(quote.last_price),
-            "source_timestamp": (
-                quote.source_timestamp.isoformat()
-                if quote.source_timestamp is not None
-                else None
-            ),
-            "received_at": quote.received_at.isoformat(),
-            "source": quote.source,
-            "freshness": "FRESH",
-        }
-        tick_status = "MATCHED"
+        with _timed_stage("futures_quote", stage_timings):
+            selected = registry.futures
+            contract = SelectedFuturesContract(
+                exchange=selected.exchange,
+                segment=selected.segment,
+                instrument_type=selected.instrument_type,
+                underlying=selected.underlying_identity,
+                tradingsymbol=selected.tradingsymbol,
+                instrument_token=selected.instrument_token,
+                expiry=selected.expiry,
+                lot_size=selected.lot_size,
+                master_fetched_at=selected.master_fetched_at,
+                master_fingerprint=selected.master_fingerprint,
+            )
+            quote = adapter.fetch_futures_quote(contract)
+            futures_quote_payload = {
+                "instrument_token": quote.instrument.instrument_token,
+                "tradingsymbol": quote.instrument.tradingsymbol,
+                "last_price": str(quote.last_price),
+                "source_timestamp": (
+                    quote.source_timestamp.isoformat()
+                    if quote.source_timestamp is not None
+                    else None
+                ),
+                "received_at": quote.received_at.isoformat(),
+                "source": quote.source,
+                "freshness": "FRESH",
+            }
+            tick_status = "MATCHED"
     except (FuturesQuoteError, MarketDataError, KiteAuthenticationError) as exc:
         errors.append(str(exc))
 
-    return MarketDataDiagnosticResult(
+    return build_result(
         status="VALIDATED" if not errors else "PARTIAL_OR_BLOCKED",
         live_validation_requested=True,
         authentication_ready=True,

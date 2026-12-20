@@ -55,13 +55,13 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
         or "transfer-encoding" in request.headers
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="This diagnostic accepts no query parameters or request body.",
         )
     async for chunk in request.stream():
         if chunk:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="This diagnostic accepts no query parameters or request body.",
             )
 
@@ -106,11 +106,26 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
 
         checked_at = datetime.now(timezone.utc)
         deadline_at = started_at + _DIAGNOSTIC_DEADLINE_SECONDS
+        provider = getattr(request.app.state, "kite_provider", None)
+        snapshot_instruments = getattr(provider, "snapshot_instruments", None)
+        if not callable(snapshot_instruments):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The shared Kite instrument-master provider is unavailable.",
+            )
+        cached_master_records, cached_master_fetched_at = snapshot_instruments()
+        if not cached_master_records or cached_master_fetched_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The shared Kite instrument-master snapshot is unavailable.",
+            )
         adapter = KiteReadOnlyMarketDataAdapter(
             auth_session,
             clock=lambda: datetime.now(timezone.utc),
             policy=runtime.policy,
             deadline_at=deadline_at,
+            cached_master_records=cached_master_records,
+            cached_master_fetched_at=cached_master_fetched_at,
         )
         diagnostic_task = asyncio.create_task(
             run_in_threadpool(
@@ -134,6 +149,10 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
                 _release_lock_after_background_diagnostic
             )
             release_lock_when_done = True
+            _LOGGER.error(
+                "mission04_market_data_diagnostic_timeout elapsed_ms=%d",
+                round((time.monotonic() - started_at) * 1000),
+            )
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail=(
@@ -159,6 +178,11 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
         auth_session.get_access_token() or "",
     )
     report = _redact(asdict(result), redaction_values)
+    _LOGGER.info(
+        "mission04_market_data_diagnostic_completed elapsed_ms=%d status=%s",
+        round((time.monotonic() - started_at) * 1000),
+        result.status,
+    )
     return JSONResponse(
         content=jsonable_encoder(report),
         headers={"Cache-Control": "no-store"},

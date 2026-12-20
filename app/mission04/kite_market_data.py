@@ -154,6 +154,8 @@ class KiteReadOnlyMarketDataAdapter:
         policy: KiteMarketDataPolicy | None = None,
         diagnostic_only: bool = False,
         deadline_at: float | None = None,
+        cached_master_records: Sequence[Mapping[str, object]] | None = None,
+        cached_master_fetched_at: datetime | None = None,
     ) -> None:
         if not isinstance(diagnostic_only, bool):
             raise TypeError("diagnostic_only must be a bool.")
@@ -161,15 +163,32 @@ class KiteReadOnlyMarketDataAdapter:
             raise ValueError("A diagnostic-only adapter cannot accept trading policy.")
         if not diagnostic_only and policy is None:
             raise ValueError("Trading market-data operations require an explicit policy.")
+        if (cached_master_records is None) != (cached_master_fetched_at is None):
+            raise ValueError(
+                "Cached instrument-master records and timestamp must be supplied together."
+            )
+        if cached_master_records is not None:
+            if not isinstance(cached_master_records, Sequence) or isinstance(
+                cached_master_records, (str, bytes)
+            ):
+                raise TypeError("Cached instrument-master records must be a sequence.")
+            require_aware(cached_master_fetched_at, "cached_master_fetched_at")
         self._auth_session = auth_session
         self._clock = clock
         self._policy = policy
         self._diagnostic_only = diagnostic_only
         self._deadline_at = deadline_at
+        self._cached_master_records = cached_master_records
+        self._cached_master_fetched_at = cached_master_fetched_at
+        self._master_source: str | None = None
         self._client: _KiteReadOnlyClientView | None = None
         self._authenticated = False
         self._session_epoch: str | None = None
         self._master: KiteInstrumentMasterSnapshot | None = None
+
+    @property
+    def master_source(self) -> str | None:
+        return self._master_source
 
     @classmethod
     def for_instrument_master_diagnostic(
@@ -222,7 +241,26 @@ class KiteReadOnlyMarketDataAdapter:
                 "Canonical trading master access is unavailable in diagnostic-only mode."
             )
         require_aware(reference_at, "reference_at")
-        response = self._call("instruments")
+        self._ensure_before_deadline()
+        if self._cached_master_records is None:
+            response = self._call("instruments")
+            fetched_at = self._now()
+            self._master_source = "kite_api"
+        else:
+            response = self._cached_master_records
+            fetched_at = self._cached_master_fetched_at
+            if fetched_at is None:
+                raise MarketDataMalformedError(
+                    "Cached Kite instrument master timestamp is unavailable."
+                )
+            age = reference_at.astimezone(timezone.utc) - fetched_at.astimezone(
+                timezone.utc
+            )
+            if age < timedelta(0) or age > self.policy.master_freshness.max_age:
+                raise MarketDataStaleError(
+                    "Kite instrument master is future-dated or stale."
+                )
+            self._master_source = "application_cache"
         if not isinstance(response, Sequence) or isinstance(response, (str, bytes)):
             raise MarketDataMalformedError(
                 "Kite instruments response must be a sequence of instrument records."
@@ -240,7 +278,6 @@ class KiteReadOnlyMarketDataAdapter:
             source_rows.append(record)
             canonical_rows.append(self._canonical_master_record(record, index))
 
-        fetched_at = self._now()
         source_fingerprint = _fingerprint(source_rows)
         master_fingerprint = _fingerprint(canonical_rows)
         snapshot = KiteInstrumentMasterSnapshot(
@@ -249,6 +286,7 @@ class KiteReadOnlyMarketDataAdapter:
             master_fingerprint=master_fingerprint,
             source_fingerprint=source_fingerprint,
         )
+        self._ensure_before_deadline()
         self._master = snapshot
         try:
             self._resolve_spot(reference_at=fetched_at)

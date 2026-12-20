@@ -17,6 +17,7 @@ from app.auth import mission04_operator
 from app.auth.private_client import private_auth_client
 from app.auth.zerodha import KiteAuthSession
 from app.config import Settings
+from app.acquisition.kite import ZerodhaMarketDataProvider
 from app.main import request_logging
 from app.mission04.kite_market_data import (
     KiteReadOnlyMarketDataAdapter,
@@ -50,6 +51,21 @@ def _app(tmp_path: Path) -> FastAPI:
             tmp_path / "session.json",
         )
     )
+    provider = ZerodhaMarketDataProvider(
+        SimpleNamespace(
+            instruments=lambda: [
+                {
+                    "exchange": "NSE",
+                    "segment": "INDICES",
+                    "instrument_type": "EQ",
+                    "tradingsymbol": "NIFTY 50",
+                    "instrument_token": 256265,
+                }
+            ]
+        )
+    )
+    provider.refresh_instruments()
+    app.state.kite_provider = provider
     return app
 
 
@@ -407,6 +423,8 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
 
     def run(adapter, calendar, **kwargs):
         assert isinstance(adapter, KiteReadOnlyMarketDataAdapter)
+        assert adapter._cached_master_records
+        assert adapter._cached_master_fetched_at is not None
         assert calendar is not None
         assert kwargs["authentication_baseline_at"] == kwargs["checked_at"]
         calls.append(True)
@@ -446,6 +464,58 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
     assert oversized_response.status_code == 422
     assert get_response.status_code == 405
     assert calls == [True]
+
+
+def test_diagnostic_fails_closed_when_shared_master_snapshot_is_empty(
+    monkeypatch, tmp_path
+):
+    _configure_operator(monkeypatch)
+    _configure_runtime(monkeypatch, tmp_path)
+    app = _app(tmp_path)
+    app.state.kite_provider = SimpleNamespace(
+        snapshot_instruments=lambda: ((), None)
+    )
+    calls = []
+    monkeypatch.setattr(
+        mission04_diagnostic,
+        "run_market_data_diagnostic",
+        lambda *args, **kwargs: calls.append(True),
+    )
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/api/mission04/market-data/diagnostic",
+            headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
+        )
+
+    assert response.status_code == 503
+    assert "shared Kite instrument-master snapshot" in response.json()["detail"]
+    assert calls == []
+
+
+def test_diagnostic_fails_closed_without_shared_master_provider(
+    monkeypatch, tmp_path
+):
+    _configure_operator(monkeypatch)
+    _configure_runtime(monkeypatch, tmp_path)
+    app = _app(tmp_path)
+    app.state.kite_provider = None
+    calls = []
+    monkeypatch.setattr(
+        mission04_diagnostic,
+        "run_market_data_diagnostic",
+        lambda *args, **kwargs: calls.append(True),
+    )
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/api/mission04/market-data/diagnostic",
+            headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
+        )
+
+    assert response.status_code == 503
+    assert "shared Kite instrument-master provider" in response.json()["detail"]
+    assert calls == []
 
 
 def test_diagnostic_requests_are_rate_limited(monkeypatch, tmp_path):

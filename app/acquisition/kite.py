@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from threading import RLock
 from typing import Any, Dict, List, Optional
 
 from kiteconnect import KiteConnect
@@ -31,10 +32,24 @@ class ZerodhaMarketDataProvider:
     def __init__(self, client: KiteConnect):
         self.client = client
         self.instrument_master: List[Dict[str, Any]] = []
+        self.instrument_master_fetched_at: Optional[datetime] = None
+        self._instrument_master_snapshot: tuple[Dict[str, Any], ...] = ()
+        self._instrument_master_lock = RLock()
 
     def refresh_instruments(self) -> List[Dict[str, Any]]:
-        self.instrument_master = self.client.instruments() or []
-        return self.instrument_master
+        instruments = self.client.instruments() or []
+        fetched_at = datetime.now(timezone.utc)
+        with self._instrument_master_lock:
+            self.instrument_master = instruments
+            self._instrument_master_snapshot = tuple(instruments)
+            self.instrument_master_fetched_at = fetched_at
+        return instruments
+
+    def snapshot_instruments(
+        self,
+    ) -> tuple[tuple[Dict[str, Any], ...], Optional[datetime]]:
+        with self._instrument_master_lock:
+            return self._instrument_master_snapshot, self.instrument_master_fetched_at
 
     def resolve_instrument(self, symbol: str) -> Optional[Dict[str, Any]]:
         expected = normalize_symbol(symbol)

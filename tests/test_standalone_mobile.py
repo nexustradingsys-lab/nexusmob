@@ -71,6 +71,21 @@ def test_exact_resolver_does_not_accept_bse_only_as_nse_substitute():
     assert provider.resolve_instrument("NOTLISTED") is None
 
 
+def test_refresh_instruments_publishes_timestamped_snapshot():
+    records = [instrument("NIFTY 50", segment="INDICES", token=256265)]
+    provider = ZerodhaMarketDataProvider(
+        SimpleNamespace(instruments=lambda: records)
+    )
+
+    refreshed = provider.refresh_instruments()
+    snapshot, fetched_at = provider.snapshot_instruments()
+
+    assert refreshed is records
+    assert snapshot == tuple(records)
+    assert fetched_at is not None
+    assert fetched_at.tzinfo is timezone.utc
+
+
 def test_mapping_has_expected_counts_and_critical_entries():
     assert len(MAPPINGS) == 181
     assert len(set(MAPPINGS.values())) == 19
