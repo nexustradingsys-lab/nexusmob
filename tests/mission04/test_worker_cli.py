@@ -34,6 +34,7 @@ def test_worker_builder_starts_only_durable_lease_without_market_or_reminder_cal
         calendar=calendar,
         policy=SimpleNamespace(execution=policy),
         freshness_policy=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
+        contract_metadata_path=tmp_path / "contracts.json",
     )
     adapter_instances = []
     auth_instances = []
@@ -43,10 +44,11 @@ def test_worker_builder_starts_only_durable_lease_without_market_or_reminder_cal
             auth_instances.append(self)
 
     class FakeReadOnlyAdapter:
-        def __init__(self, auth_session, *, clock, policy):
+        def __init__(self, auth_session, *, clock, policy, contract_metadata_path):
             self.auth_session = auth_session
             self.clock = clock
             self.policy = policy
+            self.contract_metadata_path = contract_metadata_path
             self.verify_calls = 0
             adapter_instances.append(self)
 
@@ -75,7 +77,7 @@ def test_worker_builder_starts_only_durable_lease_without_market_or_reminder_cal
     assert worker.authentication is adapter_instances[0]
     assert worker.spot_provider is adapter_instances[0]
     assert worker.futures_provider is adapter_instances[0]
-    assert worker.instrument_master is adapter_instances[0]
+    assert worker.instrument_metadata is adapter_instances[0]
     assert worker.reminder is None
     assert adapter_instances[0].verify_calls == 0
 

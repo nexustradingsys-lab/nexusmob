@@ -95,6 +95,7 @@ def _configure_runtime(monkeypatch, tmp_path: Path) -> None:
     calendar_path.write_text("{}", encoding="utf-8")
     values = {
         "MISSION04_CALENDAR_PATH": str(calendar_path),
+        "MISSION04_CONTRACT_METADATA_PATH": str(calendar_path),
         "MISSION04_CALENDAR_MAX_AGE_SECONDS": "604800",
         "MISSION04_MASTER_MAX_AGE_SECONDS": "3600",
         "MISSION04_QUOTE_MAX_AGE_SECONDS": "30",
@@ -138,6 +139,19 @@ def test_runtime_configuration_uses_verified_candle_open_semantics(monkeypatch, 
     assert runtime.policy.naive_timestamp_timezone is None
 
 
+def test_runtime_configuration_uses_operator_contract_validity_without_age_limit(
+    monkeypatch, tmp_path
+):
+    _configure_operator(monkeypatch)
+    _configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.delenv("MISSION04_MASTER_MAX_AGE_SECONDS")
+
+    runtime = mission04_diagnostic._runtime_configuration()
+
+    assert runtime.freshness_policy.max_age is None
+    assert runtime.policy.execution.instrument_master_max_age is None
+
+
 def test_runtime_configuration_never_extends_calendar_freshness_past_seven_days(
     monkeypatch, tmp_path
 ):
@@ -157,7 +171,7 @@ def _diagnostic_result() -> MarketDataDiagnosticResult:
         status="VALIDATED",
         live_validation_requested=True,
         authentication_ready=True,
-        instrument_master_status="FRESH",
+        contract_metadata_status="FRESH",
         spot_identity={"tradingsymbol": "NIFTY 50", "instrument_token": 256},
         futures_identity={"tradingsymbol": "SYNTH-NIFTY-MONTHLY"},
         tick_size_policy_status="MATCHED",
@@ -423,8 +437,7 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
 
     def run(adapter, calendar, **kwargs):
         assert isinstance(adapter, KiteReadOnlyMarketDataAdapter)
-        assert adapter._prepared_master is not None
-        assert adapter._prepared_master.prepared_registry is not None
+        assert adapter._contract_metadata_path == tmp_path / "calendar.json"
         assert calendar is not None
         assert kwargs["authentication_baseline_at"] == kwargs["checked_at"]
         calls.append(True)
@@ -455,7 +468,6 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert response.json()["stage_timings_ms"]["snapshot_acquisition"] >= 0
     assert response.json()["spot_identity"]["tradingsymbol"] == "NIFTY 50"
     body = response.text
     for secret in (_OPERATOR_TOKEN, _KITE_KEY, _KITE_SECRET, _ACCESS_TOKEN):
@@ -467,74 +479,37 @@ def test_explicit_post_returns_redacted_report_without_extra_input(
     assert calls == [True]
 
 
-def test_diagnostic_fails_closed_when_shared_master_snapshot_is_empty(
-    monkeypatch, tmp_path
-):
-    _configure_operator(monkeypatch)
-    _configure_runtime(monkeypatch, tmp_path)
-    app = _app(tmp_path)
-    app.state.kite_provider = SimpleNamespace(
-        snapshot_prepared_mission04_master=lambda: None
-    )
-    calls = []
-    monkeypatch.setattr(
-        mission04_diagnostic,
-        "run_market_data_diagnostic",
-        lambda *args, **kwargs: calls.append(True),
-    )
-
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
-        response = client.post(
-            "/api/mission04/market-data/diagnostic",
-            headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
-        )
-
-    assert response.status_code == 503
-    assert "shared Kite instrument-master snapshot" in response.json()["detail"]
-    assert calls == []
-
-
-def test_diagnostic_fails_closed_when_shared_master_snapshot_is_incomplete(
-    monkeypatch, tmp_path
-):
-    _configure_operator(monkeypatch)
-    _configure_runtime(monkeypatch, tmp_path)
-    app = _app(tmp_path)
-    app.state.kite_provider = SimpleNamespace(
-        snapshot_prepared_mission04_master=lambda: object()
-    )
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
-        response = client.post(
-            "/api/mission04/market-data/diagnostic",
-            headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
-        )
-    assert response.status_code == 503
-    assert "incomplete" in response.json()["detail"]
-
-
-def test_diagnostic_fails_closed_without_shared_master_provider(
-    monkeypatch, tmp_path
-):
+def test_diagnostic_does_not_depend_on_shared_scanner_provider(monkeypatch, tmp_path):
     _configure_operator(monkeypatch)
     _configure_runtime(monkeypatch, tmp_path)
     app = _app(tmp_path)
     app.state.kite_provider = None
-    calls = []
-    monkeypatch.setattr(
-        mission04_diagnostic,
-        "run_market_data_diagnostic",
-        lambda *args, **kwargs: calls.append(True),
-    )
+    monkeypatch.setattr(mission04_diagnostic, "run_market_data_diagnostic", _return_diagnostic)
 
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         response = client.post(
             "/api/mission04/market-data/diagnostic",
             headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
         )
+    assert response.status_code == 200
 
+
+def test_diagnostic_fails_closed_when_contract_metadata_file_is_missing(monkeypatch, tmp_path):
+    _configure_operator(monkeypatch)
+    _configure_runtime(monkeypatch, tmp_path)
+    monkeypatch.setenv("MISSION04_CONTRACT_METADATA_PATH", str(tmp_path / "missing.json"))
+    with TestClient(_app(tmp_path), client=("127.0.0.1", 50000)) as client:
+        response = client.post(
+            "/api/mission04/market-data/diagnostic",
+            headers={"Authorization": f"Bearer {_OPERATOR_TOKEN}"},
+        )
     assert response.status_code == 503
-    assert "shared Kite instrument-master provider" in response.json()["detail"]
-    assert calls == []
+
+
+
+
+
+
 
 
 def test_diagnostic_requests_are_rate_limited(monkeypatch, tmp_path):
@@ -694,4 +669,4 @@ def test_read_only_kite_view_exposes_only_market_data_methods():
         if callable(value) and not name.startswith("_")
     }
 
-    assert exposed == {"instruments", "historical_data", "ltp"}
+    assert exposed == {"historical_data", "quote"}

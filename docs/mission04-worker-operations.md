@@ -14,18 +14,44 @@ Normal Compose startup therefore leaves it stopped.
 - Mount the operator-approved calendar artifact read-only. Calendar freshness
   must be a positive integer no greater than seven days; the actual threshold
   and artifact require operator approval. Do not use an unapproved candidate.
-- Configure the required master/quote freshness limits, clock-skew allowance,
-  and regular-session source reference. Their production values require
-  operator approval; synthetic test values are not production recommendations.
+  The 2027 operator-confirmed artifact is
+  `deploy/calendars/mission04-2027-operator-confirmed.json`: it records the
+  supplied holidays, weekday 09:15-15:30 IST hours, closed weekends, and no
+  known special sessions. It is not independently NSE-verified. Its
+  confirmation is dated 2026-12-20 and must be reconfirmed before it becomes
+  stale; never update its timestamp without an actual review. The deployment
+  calendar mount and `MISSION04_CALENDAR_PATH` must be configured to use the
+  reviewed artifact for 2027. The existing provisional file does not authorize
+  worker trading.
+- Provide `MISSION04_CONTRACT_METADATA_PATH` with the reviewed
+  `deploy/contracts/mission04-operator-contracts.json` in the existing
+  read-only mount. The operator must verify the expiry, lot size, and tick
+  size before updating `verified_at`. The operator has approved using the
+  details until the selected contract expires, without periodic age checks,
+  and is responsible for updating the file when exchange details change.
+  Do not refresh its timestamp without verification. Invalid, future-dated or
+  expired metadata blocks execution and can
+  place an open trade in recovery. Write a complete reviewed replacement to
+  a temporary file in the same directory and atomically rename it into place;
+  never edit the live file in place.
+- Configure the required metadata/quote freshness limits, clock-skew
+  allowance, and regular-session source reference. Existing production
+  approvals still apply.
 - Futures selection uses the explicit IST-based allowlist in
   `app/mission04/futures_contract_schedule.py`. The exact selected symbol must
-  resolve to one valid NFO futures row. Lot size and tick size come from that
-  row; the worker does not infer identity from or require Kite `underlying` or
-  `contract_cycle` fields.
+  match the operator-verified NFO futures record. Kite's targeted quote
+  supplies the selected token; lot size and tick size come from the record.
+  No full instrument catalogue is loaded by Mission 04. Only the December
+  2026 through February 2027 contracts are approved; selection fails closed
+  from 21 February 2027 until another contract is approved.
 - Strategy candles, indicators, target/stop triggers, and spot identity use
   NIFTY 50 spot only. Futures quotes are used only for simulated fills and
   futures-based P&L. Source timestamps must be timezone-aware; internal
-  strategy timestamps normalize to Asia/Kolkata.
+  strategy timestamps normalize to Asia/Kolkata. Kite REST quote `timestamp`
+  values without an offset are interpreted as IST: on 2026-12-20, cached
+  NIFTY 50 spot and NIFTY27JANFUT REST timestamps matched their UTC WebSocket
+  exchange timestamps after this conversion. Quote freshness is still checked;
+  other unverified naive timestamp fields are rejected.
 - The Kite session volume is mounted read-only. Complete the normal operator
   authentication process separately; this worker does not refresh credentials.
 - The worker receives only the Kite API key and secret Docker secrets. It does

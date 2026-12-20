@@ -1,5 +1,8 @@
 # Mission 04 — Final Deployment Readiness Package
 
+**Historical record:** its instrument-master and runtime-setting requirements
+are superseded by the [current runtime matrix](mission04-runtime-configuration-matrix.md).
+
 **Decision: BLOCKED — DO NOT DEPLOY OR START THE PAPER WORKER.**
 The local source and tests are ready for a release build, but current production
 credential, runtime-policy, calendar, and recovery gates remain unmet. A

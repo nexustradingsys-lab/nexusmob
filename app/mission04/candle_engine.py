@@ -793,6 +793,34 @@ def detect_candle_gaps(
     )
 
 
+def require_complete_session_coverage(
+    normalized: CandleNormalizationResult,
+    selected: CandleSelectionResult,
+    *,
+    instrument: SpotInstrument,
+    session_window: TradingSessionWindow,
+    reference_at: datetime,
+) -> None:
+    if any(
+        rejection.code is not CandleRejectionCode.INCOMPLETE_CANDLE
+        for rejection in selected.rejected
+    ):
+        raise CandleEngineError("Spot candle coverage contains rejected data.")
+    coverage = detect_candle_gaps(
+        selected.accepted,
+        instrument=instrument,
+        session_window=session_window,
+        reference_at=reference_at,
+        conflicting_timestamps=normalized.conflicting_timestamps,
+        out_of_order_timestamps=normalized.out_of_order_timestamps,
+    )
+    if coverage.status is not CoverageStatus.COMPLETE:
+        raise CandleEngineError(
+            f"Spot candle coverage is {coverage.status.value}; "
+            f"{len(coverage.missing_timestamps)} completed candles are missing."
+        )
+
+
 def persist_normalized_candles(
     repository: SpotCandleRepository,
     candles: Iterable[NormalizedSpotCandle],

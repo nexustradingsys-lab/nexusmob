@@ -12,6 +12,7 @@ from app.mission04.candle_engine import (
     CandleSelectionResult,
     TradingSessionWindow,
     normalize_batch,
+    require_complete_session_coverage,
     select_completed_candles,
 )
 from app.mission04.dwma_strategy import prepare_strategy_input
@@ -103,19 +104,16 @@ class Mission04StatusReadModel:
     worker_lease_active: bool
 
 
-@dataclass(frozen=True)
-class InstrumentMasterSnapshot:
-    records: tuple[Mapping[str, object], ...]
-    fetched_at: datetime
+class InstrumentMetadata(Protocol):
+    @property
+    def records(self) -> tuple[Mapping[str, object], ...]: ...
 
-    def __post_init__(self) -> None:
-        require_aware(self.fetched_at, "fetched_at")
-        if not isinstance(self.records, tuple):
-            raise TypeError("Instrument master records must be supplied as a tuple.")
+    @property
+    def fetched_at(self) -> datetime: ...
 
 
-class InstrumentMasterProvider(Protocol):
-    def fetch_master(self, reference_at: datetime) -> InstrumentMasterSnapshot: ...
+class InstrumentMetadataProvider(Protocol):
+    def fetch_contract_metadata(self, reference_at: datetime) -> InstrumentMetadata: ...
 
 
 class WorkerRunError(RuntimeError):
@@ -135,7 +133,7 @@ class Mission04Worker:
         authentication: AuthenticationReadiness,
         spot_provider: SpotMarketDataProvider,
         futures_provider: FuturesMarketDataProvider,
-        instrument_master: InstrumentMasterProvider,
+        instrument_metadata: InstrumentMetadataProvider,
         execution_policy: PaperExecutionPolicy,
         master_freshness: MasterFreshnessPolicy,
         scheduler: Mission04Scheduler | None = None,
@@ -149,7 +147,7 @@ class Mission04Worker:
         self.authentication = authentication
         self.spot_provider = spot_provider
         self.futures_provider = futures_provider
-        self.instrument_master = instrument_master
+        self.instrument_metadata = instrument_metadata
         self.execution_policy = execution_policy
         self.master_freshness = master_freshness
         self.scheduler = scheduler or Mission04Scheduler()
@@ -476,7 +474,13 @@ class Mission04Worker:
         )
         window = TradingSessionWindow(
             trading_date=trading_date,
-            open_at=datetime.combine(trading_date, time(9, 45), _IST),
+            open_at=datetime.combine(
+                trading_date,
+                calendar_result.special_session.open_time
+                if calendar_result.special_session is not None
+                else time(9, 15),
+                _IST,
+            ),
             close_at=datetime.combine(trading_date, time(15, 0), _IST),
             calendar_version=calendar_result.calendar_version or "unverified",
             source_reference=calendar_result.reason,
@@ -699,7 +703,7 @@ class Mission04Worker:
         local_time = now.astimezone(_IST).timetz().replace(tzinfo=None)
         if local_time < time(9, 45) or local_time >= time(14, 30):
             return session
-        master = self.instrument_master.fetch_master(now)
+        master = self.instrument_metadata.fetch_contract_metadata(now)
         registry = resolve_instrument_registry(
             master.records,
             trading_at=now,
@@ -719,6 +723,21 @@ class Mission04Worker:
             reference_at=now,
             session_windows=window,
         )
+        try:
+            require_complete_session_coverage(
+                normalized,
+                completed,
+                instrument=registry.spot,
+                session_window=window,
+                reference_at=now,
+            )
+        except CandleEngineError as exc:
+            return self._update_lifecycle(
+                session,
+                Mission04LifecycleState.ERROR,
+                now,
+                reason=str(exc),
+            )
         prepared = prepare_strategy_input(
             completed.accepted,
             reference_at=now,
@@ -773,7 +792,7 @@ class Mission04Worker:
         return session
 
     def _selected_registry(self, trading_date: date, now: datetime):
-        master = self.instrument_master.fetch_master(now)
+        master = self.instrument_metadata.fetch_contract_metadata(now)
         return resolve_instrument_registry(
             master.records,
             trading_at=now,

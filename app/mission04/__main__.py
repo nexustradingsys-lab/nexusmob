@@ -10,19 +10,12 @@ import sys
 from threading import Event
 from uuid import uuid4
 
-from app.auth.zerodha import KiteAuthSession, KiteAuthenticationError
+from app.auth.zerodha import KiteAuthSession
 from app.config import settings
 from app.mission04.calendar import TradingCalendar
 from app.mission04.database import Mission04Database
 from app.mission04.kite_market_data import KiteReadOnlyMarketDataAdapter
-from app.mission04.futures_metadata_diagnostic import (
-    build_futures_metadata_report,
-)
 from app.mission04.market_data_diagnostic import market_data_check_not_requested
-from app.mission04.market_data import (
-    MarketDataMalformedError,
-    MarketDataUnavailableError,
-)
 from app.mission04.reminder import ConsoleReminderDelivery, Mission04Reminder
 from app.mission04.repository import LeaseUnavailableError, Mission04Repository
 from app.mission04.runtime_configuration import (
@@ -41,7 +34,6 @@ def main() -> int:
             "status",
             "reminder",
             "market-data-check",
-            "futures-metadata-check",
             "worker",
         ),
         help=(
@@ -57,39 +49,7 @@ def main() -> int:
         action="store_true",
         help="Request live validation (disabled in this phase; no client is created).",
     )
-    parser.add_argument(
-        "--confirm-read-only-kite-request",
-        action="store_true",
-        help="Acknowledge that futures-metadata-check makes a read-only Kite request.",
-    )
     args = parser.parse_args()
-
-    if args.command == "futures-metadata-check":
-        if not args.confirm_read_only_kite_request:
-            print(
-                json.dumps(
-                    {
-                        "error": "Explicit read-only Kite request acknowledgement required.",
-                        "network_calls_made": False,
-                        "status": "ACKNOWLEDGEMENT_REQUIRED",
-                    },
-                    sort_keys=True,
-                )
-            )
-            return 2
-        if args.live:
-            print(
-                json.dumps(
-                    {
-                        "error": "--live is not supported by this diagnostic.",
-                        "network_calls_made": False,
-                        "status": "REJECTED",
-                    },
-                    sort_keys=True,
-                )
-            )
-            return 2
-        return _run_futures_metadata_check()
 
     if args.command == "market-data-check":
         if args.live:
@@ -161,95 +121,6 @@ def main() -> int:
     return 0
 
 
-def _run_futures_metadata_check() -> int:
-    if not settings.kite_credentials_configured:
-        print(
-            json.dumps(
-                {
-                    "requirement": (
-                        "Kite API key and API secret must be available through "
-                        "the approved local secret loader."
-                    ),
-                    "network_calls_made": False,
-                    "status": "AUTHENTICATION_CONFIGURATION_REQUIRED",
-                },
-                sort_keys=True,
-            )
-        )
-        return 3
-
-    auth_session = KiteAuthSession(settings)
-    if not auth_session.get_access_token():
-        print(
-            json.dumps(
-                {
-                    "requirement": (
-                        "An authenticated Kite session must be available in the "
-                        "approved persisted session or bootstrap configuration."
-                    ),
-                    "network_calls_made": False,
-                    "status": "AUTHENTICATION_CONFIGURATION_REQUIRED",
-                },
-                sort_keys=True,
-            )
-        )
-        return 3
-
-    reference_at = datetime.now(timezone.utc)
-    adapter = KiteReadOnlyMarketDataAdapter.for_instrument_master_diagnostic(
-        auth_session,
-        clock=lambda: datetime.now(timezone.utc),
-    )
-    authentication = adapter.verify(reference_at)
-    if not authentication.authenticated:
-        print(
-            json.dumps(
-                {
-                    "network_calls_made": True,
-                    "status": "AUTHENTICATION_UNAVAILABLE",
-                },
-                sort_keys=True,
-            )
-        )
-        return 3
-
-    try:
-        snapshot = adapter.fetch_raw_instrument_master_for_diagnostic(reference_at)
-    except KiteAuthenticationError:
-        print(
-            json.dumps(
-                {
-                    "error_category": "authentication",
-                    "network_calls_made": True,
-                    "status": "FAILED",
-                },
-                sort_keys=True,
-            )
-        )
-        return 3
-    except (MarketDataMalformedError, MarketDataUnavailableError):
-        print(
-            json.dumps(
-                {
-                    "error_category": "market_data",
-                    "network_calls_made": True,
-                    "status": "FAILED",
-                },
-                sort_keys=True,
-            )
-        )
-        return 1
-
-    print(
-        json.dumps(
-            build_futures_metadata_report(snapshot),
-            sort_keys=True,
-            indent=2,
-        )
-    )
-    return 0
-
-
 def _run_worker(args: argparse.Namespace) -> int:
     try:
         worker = _build_worker(args)
@@ -311,6 +182,7 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         auth_session,
         clock=lambda: datetime.now(timezone.utc),
         policy=runtime.policy,
+        contract_metadata_path=runtime.contract_metadata_path,
     )
     return Mission04Worker(
         repository,
@@ -319,7 +191,7 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         authentication=adapter,
         spot_provider=adapter,
         futures_provider=adapter,
-        instrument_master=adapter,
+        instrument_metadata=adapter,
         execution_policy=runtime.policy.execution,
         master_freshness=runtime.freshness_policy,
         owner_id=owner_id,

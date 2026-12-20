@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-import hashlib
-import json
 import math
+from pathlib import Path
+from types import MappingProxyType
 from typing import Protocol
 from uuid import uuid4
 import time
@@ -16,11 +16,14 @@ from zoneinfo import ZoneInfo
 from kiteconnect.exceptions import KiteException, TokenException
 
 from app.auth.zerodha import KiteAuthenticationError
+from app.mission04.contract_metadata import (
+    ContractMetadataError,
+    ContractMetadataStaleError,
+    load_contract_metadata,
+)
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
-    PreparedRegistryMaster,
     SpotInstrument,
-    prepare_registry_master,
     resolve_spot_instrument,
 )
 from app.mission04.market_data import (
@@ -61,16 +64,13 @@ class _KiteReadOnlyClientView:
     def __init__(self, client: object) -> None:
         self.__client = client
 
-    def instruments(self):
-        return self.__client.instruments()
-
     def historical_data(self, instrument_token, from_date, to_date, interval):
         return self.__client.historical_data(
             instrument_token, from_date, to_date, interval
         )
 
-    def ltp(self, instrument_key):
-        return self.__client.ltp(instrument_key)
+    def quote(self, instrument_key):
+        return self.__client.quote(instrument_key)
 
 
 class KiteAuthSession(Protocol):
@@ -78,31 +78,18 @@ class KiteAuthSession(Protocol):
 
 
 @dataclass(frozen=True)
-class KiteInstrumentMasterSnapshot:
-    records: tuple[Mapping[str, object], ...]
-    fetched_at: datetime
-    master_fingerprint: str
-    source_fingerprint: str
-    source: str = "kite-instruments"
-    prepared_registry: PreparedRegistryMaster | None = None
-
-    def __post_init__(self) -> None:
-        require_aware(self.fetched_at, "fetched_at")
-        if not self.records:
-            raise ValueError("Instrument master snapshot cannot be empty.")
-        if not self.master_fingerprint or not self.source_fingerprint:
-            raise ValueError("Instrument master fingerprints are required.")
-
-
-@dataclass(frozen=True)
-class RawKiteInstrumentMasterSnapshot:
+class ContractMetadataSnapshot:
     records: tuple[Mapping[str, object], ...]
     fetched_at: datetime
 
     def __post_init__(self) -> None:
         require_aware(self.fetched_at, "fetched_at")
-        if not isinstance(self.records, tuple):
-            raise TypeError("Raw instrument-master records must be supplied as a tuple.")
+        if (
+            not isinstance(self.records, tuple)
+            or len(self.records) != 2
+            or any(not isinstance(row, Mapping) for row in self.records)
+        ):
+            raise ValueError("Contract metadata must contain spot and selected futures records.")
 
 
 @dataclass(frozen=True)
@@ -142,37 +129,6 @@ class KiteMarketDataPolicy:
             raise ValueError("Naive Kite timestamps are rejected; no timezone fallback is allowed.")
 
 
-def prepare_application_master(
-    records: Sequence[Mapping[str, object]], fetched_at: datetime
-) -> KiteInstrumentMasterSnapshot:
-    require_aware(fetched_at, "fetched_at")
-    if not records:
-        raise MarketDataUnavailableError("Kite returned an empty instrument master.")
-    canonical = []
-    for index, record in enumerate(records):
-        if not isinstance(record, Mapping):
-            raise MarketDataMalformedError(
-                f"Kite instrument record {index} is not a mapping."
-            )
-        canonical.append(KiteReadOnlyMarketDataAdapter._canonical_master_record(record, index))
-    source_fingerprint = _fingerprint(records)
-    master_fingerprint = _fingerprint(canonical)
-    prepared = prepare_registry_master(canonical, master_fetched_at=fetched_at)
-    spot_row = prepared.by_token[prepared.spot.instrument_token]
-    identity = spot_row.get("name") or spot_row.get("underlying")
-    if identity is not None and _normalize(identity) != _SPOT_SYMBOL:
-        raise MarketDataMalformedError(
-            "Kite NIFTY 50 spot identity does not match NSE:NIFTY 50 token 256265."
-        )
-    return KiteInstrumentMasterSnapshot(
-        records=prepared.records,
-        fetched_at=fetched_at,
-        master_fingerprint=master_fingerprint,
-        source_fingerprint=source_fingerprint,
-        prepared_registry=prepared,
-    )
-
-
 class KiteReadOnlyMarketDataAdapter:
     """Dependency-injected Kite market-data adapter with no order interface.
 
@@ -186,70 +142,22 @@ class KiteReadOnlyMarketDataAdapter:
         *,
         clock: Callable[[], datetime],
         policy: KiteMarketDataPolicy | None = None,
-        diagnostic_only: bool = False,
         deadline_at: float | None = None,
-        cached_master_records: Sequence[Mapping[str, object]] | None = None,
-        cached_master_fetched_at: datetime | None = None,
-        prepared_master: KiteInstrumentMasterSnapshot | None = None,
+        contract_metadata_path: Path,
     ) -> None:
-        if not isinstance(diagnostic_only, bool):
-            raise TypeError("diagnostic_only must be a bool.")
-        if diagnostic_only and policy is not None:
-            raise ValueError("A diagnostic-only adapter cannot accept trading policy.")
-        if not diagnostic_only and policy is None:
+        if policy is None:
             raise ValueError("Trading market-data operations require an explicit policy.")
-        if (cached_master_records is None) != (cached_master_fetched_at is None):
-            raise ValueError(
-                "Cached instrument-master records and timestamp must be supplied together."
-            )
-        if cached_master_records is not None:
-            if not isinstance(cached_master_records, Sequence) or isinstance(
-                cached_master_records, (str, bytes)
-            ):
-                raise TypeError("Cached instrument-master records must be a sequence.")
-            require_aware(cached_master_fetched_at, "cached_master_fetched_at")
-        if prepared_master is not None and (
-            cached_master_records is not None
-            or not isinstance(prepared_master, KiteInstrumentMasterSnapshot)
-            or not isinstance(prepared_master.prepared_registry, PreparedRegistryMaster)
-            or prepared_master.records is not prepared_master.prepared_registry.records
-            or prepared_master.fetched_at != prepared_master.prepared_registry.fetched_at
-            or prepared_master.prepared_registry.spot.instrument_token
-            not in prepared_master.prepared_registry.by_token
-        ):
-            raise ValueError("A complete prepared master without raw cache is required.")
+        if not isinstance(contract_metadata_path, Path):
+            raise TypeError("A contract metadata path is required.")
         self._auth_session = auth_session
         self._clock = clock
         self._policy = policy
-        self._diagnostic_only = diagnostic_only
         self._deadline_at = deadline_at
-        self._cached_master_records = cached_master_records
-        self._cached_master_fetched_at = cached_master_fetched_at
-        self._prepared_master = prepared_master
-        self._master_source: str | None = None
+        self._contract_metadata_path = contract_metadata_path
         self._client: _KiteReadOnlyClientView | None = None
         self._authenticated = False
         self._session_epoch: str | None = None
-        self._master: KiteInstrumentMasterSnapshot | None = None
-
-    @property
-    def master_source(self) -> str | None:
-        return self._master_source
-
-    @classmethod
-    def for_instrument_master_diagnostic(
-        cls,
-        auth_session: KiteAuthSession,
-        *,
-        clock: Callable[[], datetime],
-        deadline_at: float | None = None,
-    ) -> KiteReadOnlyMarketDataAdapter:
-        return cls(
-            auth_session,
-            clock=clock,
-            diagnostic_only=True,
-            deadline_at=deadline_at,
-        )
+        self._metadata: ContractMetadataSnapshot | None = None
 
     @property
     def policy(self) -> KiteMarketDataPolicy:
@@ -269,7 +177,7 @@ class KiteReadOnlyMarketDataAdapter:
             client = self._auth_session.create_kite_client(verify_profile=True)
         except KiteAuthenticationError:
             self._client = None
-            self._master = None
+            self._metadata = None
             self._authenticated = False
             self._session_epoch = None
             return AuthenticationStatus(False, None, None)
@@ -281,103 +189,53 @@ class KiteReadOnlyMarketDataAdapter:
         self._authenticated = True
         return AuthenticationStatus(True, reference_at, self._session_epoch)
 
-    def fetch_master(self, reference_at: datetime) -> KiteInstrumentMasterSnapshot:
-        if self._diagnostic_only:
-            raise MarketDataMalformedError(
-                "Canonical trading master access is unavailable in diagnostic-only mode."
-            )
+    def fetch_contract_metadata(self, reference_at: datetime) -> ContractMetadataSnapshot:
         require_aware(reference_at, "reference_at")
         self._ensure_before_deadline()
-        if self._prepared_master is not None:
-            if self._client is None or not self._authenticated:
-                raise KiteAuthenticationError(
-                    "Kite market-data access requires a profile-verified session."
-                )
-            self._assert_fresh_snapshot(self._prepared_master, reference_at)
-            self._master = self._prepared_master
-            self._master_source = "application_cache"
-            return self._prepared_master
-        if self._cached_master_records is None:
-            response = self._call("instruments")
-            fetched_at = self._now()
-            self._master_source = "kite_api"
-        else:
-            response = self._cached_master_records
-            fetched_at = self._cached_master_fetched_at
-            if fetched_at is None:
-                raise MarketDataMalformedError(
-                    "Cached Kite instrument master timestamp is unavailable."
-                )
-            age = reference_at.astimezone(timezone.utc) - fetched_at.astimezone(
-                timezone.utc
+        self._metadata = None
+        if self._client is None or not self._authenticated:
+            raise KiteAuthenticationError(
+                "Kite market-data access requires a profile-verified session."
             )
-            if age < timedelta(0) or age > self.policy.master_freshness.max_age:
-                raise MarketDataStaleError(
-                    "Kite instrument master is future-dated or stale."
-                )
-            self._master_source = "application_cache"
-        if not isinstance(response, Sequence) or isinstance(response, (str, bytes)):
-            raise MarketDataMalformedError(
-                "Kite instruments response must be a sequence of instrument records."
-            )
-        if not response:
-            raise MarketDataUnavailableError("Kite returned an empty instrument master.")
-
-        source_rows: list[Mapping[str, object]] = []
-        canonical_rows: list[Mapping[str, object]] = []
-        for index, record in enumerate(response):
-            if not isinstance(record, Mapping):
-                raise MarketDataMalformedError(
-                    f"Kite instrument record {index} is not a mapping."
-                )
-            source_rows.append(record)
-            canonical_rows.append(self._canonical_master_record(record, index))
-
-        source_fingerprint = _fingerprint(source_rows)
-        master_fingerprint = _fingerprint(canonical_rows)
-        snapshot = KiteInstrumentMasterSnapshot(
-            records=tuple(canonical_rows),
-            fetched_at=fetched_at,
-            master_fingerprint=master_fingerprint,
-            source_fingerprint=source_fingerprint,
-        )
-        self._ensure_before_deadline()
-        self._master = snapshot
         try:
-            self._resolve_spot(reference_at=fetched_at)
-        except (MarketDataMalformedError, MarketDataStaleError):
-            self._master = None
-            raise
-        return snapshot
-
-    def fetch_raw_instrument_master_for_diagnostic(
-        self, reference_at: datetime
-    ) -> RawKiteInstrumentMasterSnapshot:
-        """Read raw rows for the sanitized diagnostic, not trading selection."""
-        if not self._diagnostic_only:
-            raise MarketDataMalformedError(
-                "Raw instrument-master reads require a diagnostic-only adapter."
+            selected = load_contract_metadata(
+                self._contract_metadata_path,
+                trading_at=reference_at,
+                reference_at=reference_at,
+                max_age=self.policy.master_freshness.max_age,
             )
-        require_aware(reference_at, "reference_at")
-        response = self._call("instruments")
-        if not isinstance(response, Sequence) or isinstance(response, (str, bytes)):
+        except ContractMetadataStaleError as exc:
+            raise MarketDataStaleError(str(exc)) from exc
+        except ContractMetadataError as exc:
+            raise MarketDataMalformedError(str(exc)) from exc
+        key = f"NFO:{selected.symbol}"
+        response = self._call("quote", key)
+        if not isinstance(response, Mapping) or set(response) != {key}:
             raise MarketDataMalformedError(
-                "Kite instruments response must be a sequence of instrument records."
+                "Kite quote response is missing or ambiguous for the selected futures symbol."
             )
-        if not response:
-            raise MarketDataUnavailableError("Kite returned an empty instrument master.")
-
-        records: list[Mapping[str, object]] = []
-        for index, record in enumerate(response):
-            if not isinstance(record, Mapping):
-                raise MarketDataMalformedError(
-                    f"Kite instrument record {index} is not a mapping."
-                )
-            records.append(record)
-        return RawKiteInstrumentMasterSnapshot(
-            records=tuple(records),
-            fetched_at=self._now(),
+        payload = response[key]
+        token = payload.get("instrument_token") if isinstance(payload, Mapping) else None
+        if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
+            raise MarketDataMalformedError(
+                "Kite quote did not provide a valid selected futures token."
+            )
+        spot = MappingProxyType({
+            "exchange": "NSE", "segment": "INDICES", "instrument_type": "EQ",
+            "tradingsymbol": _SPOT_SYMBOL, "instrument_token": 256265,
+        })
+        future = MappingProxyType({
+            "exchange": "NFO", "segment": "NFO-FUT", "instrument_type": "FUT",
+            "tradingsymbol": selected.symbol, "instrument_token": token,
+            "expiry": selected.expiry, "lot_size": selected.lot_size,
+            "tick_size": str(selected.tick_size),
+        })
+        snapshot = ContractMetadataSnapshot(
+            records=(spot, future), fetched_at=selected.verified_at
         )
+        self._assert_fresh_snapshot(snapshot, self._now())
+        self._metadata = snapshot
+        return snapshot
 
     def fetch_historical_spot_candles(
         self,
@@ -483,7 +341,7 @@ class KiteReadOnlyMarketDataAdapter:
         start_at: datetime,
         end_at: datetime,
         interval: str,
-    ) -> tuple[KiteInstrumentMasterSnapshot, Sequence[Mapping[str, object]]]:
+    ) -> tuple[ContractMetadataSnapshot, Sequence[Mapping[str, object]]]:
         if interval != SPOT_CANDLE_INTERVAL:
             raise MarketDataMalformedError(
                 f"Mission 04 only accepts {SPOT_CANDLE_INTERVAL} candles."
@@ -496,7 +354,7 @@ class KiteReadOnlyMarketDataAdapter:
             raise MarketDataMalformedError(
                 "Candle request exceeds the fixed one-session safety bound."
             )
-        master = self._require_fresh_master(reference_at=self._now())
+        master = self._require_fresh_metadata(reference_at=self._now())
         resolved_spot = self._resolve_spot(reference_at=self._now())
         if instrument != resolved_spot:
             raise MarketDataMalformedError(
@@ -532,7 +390,7 @@ class KiteReadOnlyMarketDataAdapter:
 
     def fetch_latest_spot_quote(self, instrument: SpotInstrument) -> SpotQuote:
         instrument = validate_spot_instrument(instrument)
-        master = self._require_fresh_master(reference_at=self._now())
+        master = self._require_fresh_metadata(reference_at=self._now())
         resolved_spot = self._resolve_spot(reference_at=self._now())
         if instrument != resolved_spot:
             raise MarketDataMalformedError(
@@ -564,7 +422,7 @@ class KiteReadOnlyMarketDataAdapter:
             )
         try:
             reference_at = self._now()
-            master = self._require_fresh_master(reference_at=reference_at)
+            master = self._require_fresh_metadata(reference_at=reference_at)
             row = self._match_futures_record(instrument, master)
             tick_size = _positive_decimal(row.get("tick_size"), "selected futures tick_size")
             key = f"{instrument.exchange}:{instrument.tradingsymbol}"
@@ -606,47 +464,17 @@ class KiteReadOnlyMarketDataAdapter:
                 "Kite futures quote validation failed."
             ) from exc
 
-    @staticmethod
-    def _canonical_master_record(
-        record: Mapping[str, object], index: int
-    ) -> Mapping[str, object]:
-        required = (
-            "exchange",
-            "segment",
-            "instrument_type",
-            "tradingsymbol",
-            "instrument_token",
-        )
-        if any(
-            not isinstance(record.get(field), str) or not record[field].strip()
-            for field in required[:-1]
-        ):
-            raise MarketDataMalformedError(
-                f"Kite instrument record {index} is missing required identity fields."
-            )
-        token = record.get("instrument_token")
-        if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
-            raise MarketDataMalformedError(
-                f"Kite instrument record {index} has an invalid instrument_token."
-            )
-
-        return dict(record)
-
     def _resolve_spot(self, *, reference_at: datetime) -> SpotInstrument:
-        master = self._master
+        master = self._metadata
         if master is None:
-            raise MarketDataUnavailableError("A verified Kite instrument master is required.")
+            raise MarketDataUnavailableError("Verified contract metadata is required.")
         self._assert_fresh_snapshot(master, reference_at)
         try:
-            instrument = (
-                master.prepared_registry.spot
-                if master.prepared_registry is not None
-                else resolve_spot_instrument(
-                    master.records,
-                    master_fetched_at=master.fetched_at,
-                    reference_at=reference_at,
-                    freshness_policy=self.policy.master_freshness,
-                )
+            instrument = resolve_spot_instrument(
+                master.records,
+                master_fetched_at=master.fetched_at,
+                reference_at=reference_at,
+                freshness_policy=self.policy.master_freshness,
             )
         except ValueError as exc:
             raise MarketDataMalformedError(
@@ -671,7 +499,7 @@ class KiteReadOnlyMarketDataAdapter:
     def _match_futures_record(
         self,
         instrument: SelectedFuturesContract,
-        master: KiteInstrumentMasterSnapshot,
+        master: ContractMetadataSnapshot,
     ) -> Mapping[str, object]:
         self._assert_fresh_snapshot(master, self._now())
         row = self._row_for_token(instrument.instrument_token, master)
@@ -685,20 +513,13 @@ class KiteReadOnlyMarketDataAdapter:
         )
         if not identity_matches:
             raise FuturesQuoteMalformedError(
-                "The current Kite master does not verify the persisted futures contract identity."
+                "Current contract metadata does not verify the persisted futures identity."
             )
         return row
 
     def _row_for_token(
-        self, token: int, master: KiteInstrumentMasterSnapshot
+        self, token: int, master: ContractMetadataSnapshot
     ) -> Mapping[str, object]:
-        if master.prepared_registry is not None:
-            row = master.prepared_registry.by_token.get(token)
-            if row is None:
-                raise MarketDataMalformedError(
-                    "Kite master has a missing or ambiguous instrument token."
-                )
-            return row
         rows = [
             row
             for row in master.records
@@ -706,14 +527,14 @@ class KiteReadOnlyMarketDataAdapter:
         ]
         if len(rows) != 1:
             raise MarketDataMalformedError(
-                "Kite master has a missing or ambiguous instrument token."
+                "Contract metadata has a missing or ambiguous instrument token."
             )
         return rows[0]
 
     def _quote_payload(
         self, key: str, expected_token: int
     ) -> Mapping[str, object]:
-        response = self._call("ltp", key)
+        response = self._call("quote", key)
         if not isinstance(response, Mapping) or set(response) != {key}:
             raise MarketDataMalformedError(
                 "Kite quote response is missing or ambiguous for the requested instrument."
@@ -722,30 +543,38 @@ class KiteReadOnlyMarketDataAdapter:
         if not isinstance(payload, Mapping):
             raise MarketDataMalformedError("Kite quote payload is not a mapping.")
         response_token = payload.get("instrument_token")
-        if response_token is not None and response_token != expected_token:
+        if (
+            isinstance(response_token, bool)
+            or not isinstance(response_token, int)
+            or response_token != expected_token
+        ):
             raise MarketDataMalformedError(
                 "Kite quote instrument token does not match the selected instrument."
             )
         return payload
 
-    def _require_fresh_master(
+    def _require_fresh_metadata(
         self, *, reference_at: datetime
-    ) -> KiteInstrumentMasterSnapshot:
-        master = self._master
+    ) -> ContractMetadataSnapshot:
+        master = self._metadata
         if master is None:
-            raise MarketDataUnavailableError("No verified Kite instrument master is loaded.")
+            raise MarketDataUnavailableError("No verified contract metadata is loaded.")
         self._assert_fresh_snapshot(master, reference_at)
         return master
 
     def _assert_fresh_snapshot(
-        self, master: KiteInstrumentMasterSnapshot, reference_at: datetime
+        self, master: ContractMetadataSnapshot, reference_at: datetime
     ) -> None:
         require_aware(reference_at, "reference_at")
         age = reference_at.astimezone(timezone.utc) - master.fetched_at.astimezone(
             timezone.utc
         )
-        if age < timedelta(0) or age > self.policy.master_freshness.max_age:
-            raise MarketDataStaleError("Kite instrument master is future-dated or stale.")
+        max_age = self.policy.master_freshness.max_age
+        if age < timedelta(0) or (max_age is not None and age > max_age):
+            raise MarketDataStaleError("Contract metadata is future-dated or stale.")
+        expiry = _parse_master_expiry(master.records[1].get("expiry"))
+        if expiry is None or expiry < reference_at.astimezone(_IST).date():
+            raise MarketDataStaleError("Selected futures contract metadata has expired.")
 
     def _call(self, method: str, *args):
         self._ensure_before_deadline()
@@ -758,7 +587,7 @@ class KiteReadOnlyMarketDataAdapter:
             result = getattr(client, method)(*args)
         except TokenException:
             self._client = None
-            self._master = None
+            self._metadata = None
             self._authenticated = False
             self._session_epoch = None
             raise KiteAuthenticationError(
@@ -784,10 +613,24 @@ class KiteReadOnlyMarketDataAdapter:
 
 
 def _quote_source_timestamp(payload: Mapping[str, object]) -> datetime | None:
-    for field in ("exchange_timestamp", "last_trade_time", "timestamp"):
+    for field in ("timestamp", "exchange_timestamp", "last_trade_time"):
         value = payload.get(field)
         if value is None:
             continue
+        if field == "timestamp":
+            try:
+                parsed = (
+                    value
+                    if isinstance(value, datetime)
+                    else datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    if isinstance(value, str)
+                    else None
+                )
+            except ValueError:
+                continue
+            if parsed is not None:
+                # Kite REST quote timestamps were cross-checked against UTC WebSocket ticks.
+                return parsed if parsed.utcoffset() is not None else parsed.replace(tzinfo=_IST)
         try:
             return _parse_timestamp(value, field=field)
         except MarketDataMalformedError:
@@ -853,29 +696,3 @@ def _normalize(value: object) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(value.strip().upper().split())
-
-
-def _fingerprint(records: Sequence[Mapping[str, object]]) -> str:
-    encoded = []
-    for row in records:
-        try:
-            serialized = json.dumps(
-                row,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-                default=_json_default,
-            )
-        except (TypeError, ValueError) as exc:
-            raise MarketDataMalformedError(
-                "Instrument master contains a non-serializable value."
-            ) from exc
-        encoded.append(serialized)
-    return hashlib.sha256("\n".join(sorted(encoded)).encode("utf-8")).hexdigest()
-
-
-def _json_default(value: object) -> str:
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    raise TypeError(f"Unsupported instrument-master value {type(value).__name__}.")

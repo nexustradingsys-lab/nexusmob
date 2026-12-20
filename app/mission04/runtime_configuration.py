@@ -26,6 +26,7 @@ class Mission04RuntimeConfiguration:
     policy: KiteMarketDataPolicy
     freshness_policy: MasterFreshnessPolicy
     regular_session_source_reference: str
+    contract_metadata_path: Path
 
 
 def load_runtime_configuration(
@@ -48,6 +49,11 @@ def load_runtime_configuration(
         raise Mission04ConfigurationError(
             "The configured Mission 04 calendar artifact is unavailable."
         )
+    contract_metadata_path = Path(_required("MISSION04_CONTRACT_METADATA_PATH"))
+    if not contract_metadata_path.is_file():
+        raise Mission04ConfigurationError(
+            "The configured Mission 04 contract metadata file is unavailable."
+        )
 
     calendar_max_age_seconds = _positive_seconds(
         "MISSION04_CALENDAR_MAX_AGE_SECONDS"
@@ -57,9 +63,6 @@ def load_runtime_configuration(
             "MISSION04_CALENDAR_MAX_AGE_SECONDS cannot exceed seven days."
         )
     calendar_max_age = timedelta(seconds=calendar_max_age_seconds)
-    master_max_age = timedelta(
-        seconds=_positive_seconds("MISSION04_MASTER_MAX_AGE_SECONDS")
-    )
     quote_max_age = timedelta(seconds=_positive_seconds("MISSION04_QUOTE_MAX_AGE_SECONDS"))
     quote_clock_skew = timedelta(
         seconds=_nonnegative_seconds("MISSION04_QUOTE_CLOCK_SKEW_SECONDS")
@@ -68,10 +71,10 @@ def load_runtime_configuration(
     regular_session_source_reference = _required(
         "MISSION04_REGULAR_SESSION_SOURCE_REFERENCE"
     )
-    freshness_policy = MasterFreshnessPolicy(max_age=master_max_age)
+    freshness_policy = MasterFreshnessPolicy(max_age=None)
     execution_policy = PaperExecutionPolicy(
         quote_max_age=quote_max_age,
-        instrument_master_max_age=master_max_age,
+        instrument_master_max_age=None,
         quote_clock_skew=quote_clock_skew,
     )
     policy = KiteMarketDataPolicy(
@@ -88,6 +91,7 @@ def load_runtime_configuration(
         policy=policy,
         freshness_policy=freshness_policy,
         regular_session_source_reference=regular_session_source_reference,
+        contract_metadata_path=contract_metadata_path,
     )
 
 

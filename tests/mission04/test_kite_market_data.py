@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 import ast
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal
+import json
 from pathlib import Path
 import sys
-import threading
 import time
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from kiteconnect.exceptions import KiteException
 
-from app.acquisition.kite import ZerodhaMarketDataProvider
 from app.auth.zerodha import KiteAuthenticationError
 from app.mission04.calendar import TradingCalendar
 from app.mission04.candle_engine import (
@@ -25,16 +24,13 @@ from app.mission04.candle_engine import (
 )
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
-    RegistryResolutionError,
     SelectedContract,
     resolve_instrument_registry,
-    resolve_prepared_registry,
 )
 from app.mission04.kite_market_data import (
     CandleTimestampSemantics,
     KiteMarketDataPolicy,
     KiteReadOnlyMarketDataAdapter,
-    prepare_application_master,
 )
 from app.mission04.market_data import (
     MarketDataMalformedError,
@@ -56,6 +52,12 @@ NOW = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
 SPOT_TOKEN = 256265
 FUTURES_TOKEN = 900001
 FUTURES_SYMBOL = "NIFTY27JANFUT"
+_METADATA_DIR = Path(".")
+
+
+@pytest.fixture(autouse=True)
+def _metadata_directory(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "_METADATA_DIR", tmp_path)
 
 
 def _spot_record(**overrides):
@@ -120,8 +122,8 @@ class _FakeKite:
         self.calls.append(("historical_data", token, start, end, interval))
         return list(self.candles)
 
-    def ltp(self, key):
-        self.calls.append(("ltp", key))
+    def quote(self, key):
+        self.calls.append(("quote", key))
         if self.quotes is None:
             row = {
                 "last_price": 25000.0,
@@ -178,17 +180,52 @@ def _adapter(
         quotes=quotes,
     )
     auth = _FakeAuthSession(client, failure=auth_failure)
+    futures = {
+        row["tradingsymbol"]: row
+        for row in client.master
+        if row.get("tradingsymbol") in {"NIFTY26DECFUT", "NIFTY27JANFUT", "NIFTY27FEBFUT"}
+    }
+    if "NIFTY26DECFUT" not in futures:
+        futures["NIFTY26DECFUT"] = _future_record(
+            symbol="NIFTY26DECFUT", expiry=date(2026, 12, 29)
+        )
+    metadata = {
+        "schema_version": 1,
+        "verified_at": current_clock().isoformat(),
+        "source": "synthetic test metadata",
+        "contracts": [
+            {
+                "symbol": row["tradingsymbol"],
+                "exchange": row["exchange"],
+                "segment": row["segment"],
+                "instrument_type": row["instrument_type"],
+                "expiry": row["expiry"].isoformat() if isinstance(row["expiry"], date) else row["expiry"],
+                "lot_size": row["lot_size"],
+                "tick_size": row["tick_size"],
+            }
+            for row in futures.values()
+        ],
+    }
+    metadata_path = _METADATA_DIR / f"{uuid4().hex}.json"
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     adapter = KiteReadOnlyMarketDataAdapter(
         auth,
         clock=current_clock,
         policy=policy or _policy(),
         deadline_at=deadline_at,
+        contract_metadata_path=metadata_path,
     )
     return adapter, client, auth, current_clock
 
 
 def _resolved(adapter, reference_at=NOW):
-    snapshot = adapter.fetch_master(reference_at)
+    client = adapter._client._KiteReadOnlyClientView__client
+    quotes = client.quotes
+    client.quotes = None
+    try:
+        snapshot = adapter.fetch_contract_metadata(reference_at)
+    finally:
+        client.quotes = quotes
     return resolve_instrument_registry(
         snapshot.records,
         trading_at=reference_at,
@@ -231,6 +268,45 @@ def test_authentication_verifies_profile_and_exposes_only_read_methods():
     assert not any(call[0] == "place_order" for call in client.calls)
 
 
+@pytest.mark.parametrize("token", [None, 0, True, 900001.0])
+def test_selected_contract_requires_an_exact_positive_integer_quote_token(token):
+    key = f"NFO:{FUTURES_SYMBOL}"
+    adapter, client, _, _ = _adapter(quotes={key: {"instrument_token": token}})
+    adapter.verify(NOW)
+    with pytest.raises(MarketDataMalformedError, match="token"):
+        adapter.fetch_contract_metadata(NOW)
+    assert client.calls == [("quote", key)]
+
+
+def test_metadata_refresh_replaces_bounded_snapshot_without_catalogue():
+    adapter, client, _, _ = _adapter()
+    adapter.verify(NOW)
+    first = adapter.fetch_contract_metadata(NOW)
+    with pytest.raises(TypeError):
+        first.records[1]["lot_size"] = 50
+    metadata = json.loads(adapter._contract_metadata_path.read_text(encoding="utf-8"))
+    for row in metadata["contracts"]:
+        if row["symbol"] == FUTURES_SYMBOL:
+            row["lot_size"] = 50
+    adapter._contract_metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    second = adapter.fetch_contract_metadata(NOW)
+
+    assert first.records[1]["lot_size"] == 25
+    assert second.records[1]["lot_size"] == 50
+    assert all(call[0] == "quote" for call in client.calls)
+
+
+def test_invalid_refresh_discards_previous_contract_snapshot():
+    adapter, _, _, _ = _adapter()
+    adapter.verify(NOW)
+    selected = _resolved(adapter).futures
+    adapter._contract_metadata_path.write_text("{", encoding="utf-8")
+    with pytest.raises(MarketDataMalformedError):
+        adapter.fetch_contract_metadata(NOW)
+    with pytest.raises(FuturesQuoteUnavailableError):
+        adapter.fetch_futures_quote(_stored_contract(selected))
+
+
 def test_missing_or_expired_authentication_fails_closed_without_market_calls():
     for failure in (
         KiteAuthenticationError("missing synthetic session"),
@@ -241,7 +317,7 @@ def test_missing_or_expired_authentication_fails_closed_without_market_calls():
         assert status.authenticated is False
         assert status.verified_at is None
         with pytest.raises(KiteAuthenticationError, match="profile-verified"):
-            adapter.fetch_master(NOW)
+            adapter.fetch_contract_metadata(NOW)
         assert client.calls == []
 
 
@@ -252,55 +328,21 @@ def test_market_data_calls_never_reuse_client_after_token_expiration():
     adapter, _, _, _ = _adapter()
     adapter.verify(NOW)
 
-    def expired():
+    def expired(_key):
         raise TokenException("synthetic expired token")
 
-    adapter._client.instruments = expired
+    adapter._client.quote = expired
     with pytest.raises(KiteAuthenticationError, match="expired"):
-        adapter.fetch_master(NOW)
+        adapter.fetch_contract_metadata(NOW)
     with pytest.raises(KiteAuthenticationError, match="profile-verified"):
-        adapter.fetch_master(NOW)
+        adapter.fetch_contract_metadata(NOW)
     assert client.calls == []
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"exchange": "BSE"},
-        {"segment": "NSE"},
-        {"tradingsymbol": "NIFTY ETF"},
-        {"name": "NIFTY BANK"},
-        {"instrument_token": 0},
-    ],
-)
-def test_spot_identity_mismatches_are_rejected(overrides):
-    adapter, _, _, _ = _adapter(records=[_spot_record(**overrides), _future_record()])
-    adapter.verify(NOW)
-    with pytest.raises(MarketDataMalformedError):
-        adapter.fetch_master(NOW)
 
 
-def test_spot_resolution_does_not_require_descriptive_name_field():
-    raw = _spot_record()
-    raw.pop("name")
-    adapter, _, _, _ = _adapter(records=[raw, _future_record()])
-
-    adapter.verify(NOW)
-
-    assert _resolved(adapter).spot.instrument_token == SPOT_TOKEN
 
 
-def test_ambiguous_spot_candidates_are_rejected():
-    adapter, _, _, _ = _adapter(
-        records=[
-            _spot_record(),
-            _spot_record(),
-            _future_record(),
-        ]
-    )
-    adapter.verify(NOW)
-    with pytest.raises(MarketDataMalformedError, match="duplicate token"):
-        adapter.fetch_master(NOW)
 
 
 def test_conflicting_local_spot_type_assumptions_are_not_silently_accepted():
@@ -320,233 +362,30 @@ def _policy_for_spot_type(spot_type):
     )
 
 
-def test_futures_identity_does_not_depend_on_master_underlying_or_cycle_fields():
-    raw = _future_record()
-    raw.pop("contract_cycle")
-    raw.pop("underlying")
-    adapter, _, _, _ = _adapter(records=[_spot_record(), raw])
-    adapter.verify(NOW)
-    selected = _resolved(adapter).futures
-    assert selected.tradingsymbol == FUTURES_SYMBOL
 
 
-def test_exact_symbol_is_authoritative_even_without_classification_fields():
-    raw = _future_record()
-    raw.pop("contract_cycle")
-    raw.pop("underlying")
-    adapter, _, _, _ = _adapter(records=[_spot_record(), raw])
-    adapter.verify(NOW)
-    assert _resolved(adapter).futures.tradingsymbol == FUTURES_SYMBOL
 
 
-def test_futures_contract_cycle_metadata_does_not_override_allowlist_identity():
-    adapter, _, _, _ = _adapter(
-        records=[_spot_record(), _future_record(cycle="WEEKLY")],
-    )
-    adapter.verify(NOW)
-    assert _resolved(adapter).futures.tradingsymbol == FUTURES_SYMBOL
 
 
-def test_master_contains_fingerprints_and_registry_selects_only_monthly_nifty():
-    adapter, _, _, _ = _adapter(
-        records=[
-            _spot_record(),
-            _future_record(cycle="WEEKLY", token=900002, symbol="SYNTH-WEEKLY"),
-            _future_record(),
-        ]
-    )
-    adapter.verify(NOW)
-    registry = _resolved(adapter)
-
-    assert registry.spot.instrument_token == SPOT_TOKEN
-    assert registry.futures.instrument_token == FUTURES_TOKEN
-    assert registry.futures.contract_cycle == "MONTHLY"
-    assert adapter._master.master_fingerprint
-    assert adapter._master.source_fingerprint
-    assert adapter._master.source == "kite-instruments"
 
 
-def test_fetch_master_reuses_fresh_application_snapshot_without_api_download():
-    _, client, auth, clock = _adapter()
-    adapter = KiteReadOnlyMarketDataAdapter(
-        auth,
-        clock=clock,
-        policy=_policy(),
-        cached_master_records=tuple(client.master),
-        cached_master_fetched_at=NOW,
-    )
-    adapter.verify(NOW)
-
-    snapshot = adapter.fetch_master(NOW)
-
-    assert snapshot.records == tuple(client.master)
-    assert adapter.master_source == "application_cache"
-    assert client.calls == []
 
 
-def test_stale_application_snapshot_fails_closed_without_api_fallback():
-    _, client, auth, clock = _adapter()
-    adapter = KiteReadOnlyMarketDataAdapter(
-        auth,
-        clock=clock,
-        policy=_policy(),
-        cached_master_records=tuple(client.master),
-        cached_master_fetched_at=NOW - timedelta(hours=2),
-    )
-    adapter.verify(NOW)
-
-    with pytest.raises(MarketDataStaleError, match="stale"):
-        adapter.fetch_master(NOW)
-
-    assert client.calls == []
 
 
-def test_provider_prepares_immutable_snapshot_once_and_replaces_it_on_refresh():
-    client = _FakeKite()
-    client.master[1]["metadata"] = {"sources": ["original"]}
-    provider = ZerodhaMarketDataProvider(client)
-    provider.refresh_instruments()
-    first = provider.snapshot_prepared_mission04_master()
-    assert first is not None
-    assert first.master_fingerprint and first.source_fingerprint
-    assert provider.snapshot_prepared_mission04_master() is first
-    assert first.prepared_registry is not None
-    assert first.prepared_registry.by_token[FUTURES_TOKEN]["lot_size"] == 25
-    with pytest.raises(TypeError):
-        first.records[1]["lot_size"] = 99
-    client.master[1]["metadata"]["sources"].append("changed")
-    assert first.records[1]["metadata"]["sources"] == ("original",)
-    client.master[1]["lot_size"] = 50
-    assert first.records[1]["lot_size"] == 25
-    provider.refresh_instruments()
-    second = provider.snapshot_prepared_mission04_master()
-    assert second is not None and second is not first
-    assert second.records[1]["lot_size"] == 50
-    assert second.master_fingerprint != first.master_fingerprint
 
 
-def test_provider_invalid_refresh_clears_prepared_snapshot(caplog):
-    client = _FakeKite()
-    provider = ZerodhaMarketDataProvider(client)
-    provider.refresh_instruments()
-    assert provider.snapshot_prepared_mission04_master() is not None
-    client.master.append(_spot_record())
-    provider.refresh_instruments()
-    assert provider.snapshot_prepared_mission04_master() is None
-    assert "instrument master preparation failed" in caplog.text
 
 
-def test_provider_refresh_failure_clears_prepared_snapshot_and_propagates():
-    client = _FakeKite()
-    provider = ZerodhaMarketDataProvider(client)
-    provider.refresh_instruments()
-
-    def failed():
-        raise RuntimeError("synthetic refresh failure")
-
-    client.instruments = failed
-    with pytest.raises(RuntimeError, match="synthetic refresh failure"):
-        provider.refresh_instruments()
-    assert provider.snapshot_prepared_mission04_master() is None
 
 
-def test_concurrent_refresh_exposes_only_complete_old_or_new_snapshots(monkeypatch):
-    import app.acquisition.kite as acquisition_kite
-
-    client = _FakeKite()
-    provider = ZerodhaMarketDataProvider(client)
-    provider.refresh_instruments()
-    first = provider.snapshot_prepared_mission04_master()
-    assert first is not None
-    clock = _Clock(first.fetched_at)
-    auth = _FakeAuthSession(client)
-    client.master[1]["lot_size"] = 50
-    entered, release = threading.Event(), threading.Event()
-    prepare = acquisition_kite.prepare_application_master
-
-    def delayed_prepare(records, fetched_at):
-        entered.set()
-        assert release.wait(5)
-        return prepare(records, fetched_at)
-
-    monkeypatch.setattr(acquisition_kite, "prepare_application_master", delayed_prepare)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(provider.refresh_instruments)
-        try:
-            assert entered.wait(5)
-            assert provider.snapshot_prepared_mission04_master() is first
-            assert first.records[1]["lot_size"] == 25
-            adapter = KiteReadOnlyMarketDataAdapter(
-                auth, clock=clock, policy=_policy(), prepared_master=first
-            )
-            assert adapter.verify(first.fetched_at).authenticated
-            assert adapter.fetch_master(first.fetched_at) is first
-            assert adapter._resolve_spot(reference_at=first.fetched_at).instrument_token == SPOT_TOKEN
-        finally:
-            release.set()
-        future.result(timeout=5)
-    second = provider.snapshot_prepared_mission04_master()
-    assert second is not None and second is not first
-    assert second.records[1]["lot_size"] == 50
 
 
-def test_prepared_master_rejects_stale_or_future_timestamps_without_fallback():
-    _, client, auth, clock = _adapter()
-    for fetched_at in (NOW - timedelta(hours=2), NOW + timedelta(seconds=1)):
-        prepared = prepare_application_master(client.master, fetched_at)
-        adapter = KiteReadOnlyMarketDataAdapter(
-            auth, clock=clock, policy=_policy(), prepared_master=prepared
-        )
-        adapter.verify(NOW)
-        with pytest.raises(MarketDataStaleError, match="stale"):
-            adapter.fetch_master(NOW)
-    assert client.calls == []
 
 
-@pytest.mark.parametrize(
-    "futures",
-    [
-        [],
-        [_future_record(), _future_record(token=900002)],
-        [_future_record(exchange="BSE")],
-        [_future_record(lot_size=0)],
-        [_future_record(tick_size=0)],
-        [_future_record(expiry=date(2027, 2, 1))],
-    ],
-)
-def test_prepared_registry_preserves_contract_validation_errors(futures):
-    rows = [_spot_record(), *futures]
-    prepared = prepare_application_master(rows, NOW).prepared_registry
-    with pytest.raises(RegistryResolutionError) as original:
-        resolve_instrument_registry(
-            rows, trading_at=NOW, master_fetched_at=NOW,
-            reference_at=NOW, freshness_policy=_policy().master_freshness,
-        )
-    with pytest.raises(RegistryResolutionError) as cached:
-        resolve_prepared_registry(
-            prepared, trading_at=NOW, reference_at=NOW,
-            freshness_policy=_policy().master_freshness,
-        )
-    assert str(cached.value) == str(original.value)
 
 
-def test_monthly_preference_and_day_24_rollover_use_existing_registry():
-    now_day_23 = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
-    records = [
-        _spot_record(),
-        _future_record(token=900001, symbol="NIFTY26DECFUT", expiry=date(2026, 12, 31)),
-        _future_record(token=900002, symbol="NIFTY27JANFUT", expiry=date(2027, 1, 28)),
-    ]
-    adapter, _, _, clock = _adapter(records=records, clock=_Clock(now_day_23))
-    adapter.verify(now_day_23)
-    selected = _resolved(adapter, now_day_23).futures
-    assert selected.tradingsymbol == "NIFTY26DECFUT"
-
-    now_day_24 = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
-    clock.value = now_day_24
-    adapter.verify(now_day_24)
-    selected = _resolved(adapter, now_day_24).futures
-    assert selected.tradingsymbol == "NIFTY27JANFUT"
 
 
 def test_historical_request_uses_bounded_15_minute_range_and_preserves_open_time():
@@ -733,7 +572,7 @@ def test_fresh_futures_quote_uses_token_symbol_source_time_and_central_tick_poli
     assert quote.last_price == Decimal("25000.0")
     assert quote.source_timestamp == NOW - timedelta(seconds=2)
     assert quote.received_at == NOW
-    assert client.calls[-1] == ("ltp", f"NFO:{FUTURES_SYMBOL}")
+    assert client.calls[-1] == ("quote", f"NFO:{FUTURES_SYMBOL}")
 
 
 def test_futures_quote_market_data_outage_uses_provider_unavailable_error():
@@ -745,7 +584,7 @@ def test_futures_quote_market_data_outage_uses_provider_unavailable_error():
         assert _key == f"NFO:{FUTURES_SYMBOL}"
         raise KiteException("synthetic transport failure")
 
-    adapter._client.ltp = unavailable
+    adapter._client.quote = unavailable
     with pytest.raises(FuturesQuoteUnavailableError, match="unavailable"):
         adapter.fetch_futures_quote(_stored_contract(selected))
 
@@ -799,7 +638,7 @@ def test_stale_and_missing_quote_timestamps_are_rejected_without_fallback():
     selected = _resolved(adapter).futures
     with pytest.raises(FuturesQuoteStaleError, match="no source timestamp"):
         adapter.fetch_futures_quote(_stored_contract(selected))
-    assert sum(call[0] == "ltp" for call in client.calls) == 1
+    assert sum(call[0] == "quote" for call in client.calls) == 2
 
 
 def test_spot_quote_source_timestamp_and_freshness_use_existing_contract():
@@ -820,6 +659,99 @@ def test_spot_quote_source_timestamp_and_freshness_use_existing_contract():
     assert quote.received_at == NOW
 
 
+@pytest.mark.parametrize("instrument", ["spot", "futures"])
+def test_kite_rest_quote_naive_timestamp_is_interpreted_as_ist(instrument):
+    key = "NSE:NIFTY 50" if instrument == "spot" else f"NFO:{FUTURES_SYMBOL}"
+    token = SPOT_TOKEN if instrument == "spot" else FUTURES_TOKEN
+    expected = NOW - timedelta(seconds=2)
+    quotes = {
+        key: {
+            "last_price": 25000,
+            "instrument_token": token,
+            "timestamp": expected.astimezone(IST).replace(tzinfo=None),
+        }
+    }
+    adapter, _, _, _ = _adapter(quotes=quotes)
+    adapter.verify(NOW)
+    registry = _resolved(adapter)
+
+    quote = (
+        adapter.fetch_latest_spot_quote(registry.spot)
+        if instrument == "spot"
+        else adapter.fetch_futures_quote(_stored_contract(registry.futures))
+    )
+    assert quote.source_timestamp == expected
+
+
+def test_stale_naive_kite_rest_quote_timestamp_is_rejected():
+    key = f"NFO:{FUTURES_SYMBOL}"
+    quotes = {
+        key: {
+            "last_price": 25000,
+            "instrument_token": FUTURES_TOKEN,
+            "timestamp": (NOW - timedelta(minutes=2)).astimezone(IST).replace(tzinfo=None),
+        }
+    }
+    adapter, _, _, _ = _adapter(quotes=quotes)
+    adapter.verify(NOW)
+    selected = _resolved(adapter).futures
+    with pytest.raises(FuturesQuoteStaleError):
+        adapter.fetch_futures_quote(_stored_contract(selected))
+
+
+def test_manual_metadata_snapshot_cannot_outlive_contract_expiry():
+    clock = _Clock()
+    policy = KiteMarketDataPolicy(
+        expected_spot_instrument_type="EQ",
+        master_freshness=MasterFreshnessPolicy(max_age=None),
+        execution=PaperExecutionPolicy(
+            quote_max_age=timedelta(seconds=30),
+            instrument_master_max_age=None,
+            quote_clock_skew=timedelta(seconds=1),
+        ),
+    )
+    adapter, _, _, _ = _adapter(clock=clock, policy=policy)
+    adapter.verify(NOW)
+    spot = _resolved(adapter).spot
+    clock.value = datetime(2027, 1, 29, 10, 0, tzinfo=IST)
+
+    with pytest.raises(MarketDataStaleError, match="expired"):
+        adapter.fetch_historical_spot_candles(
+            spot, start_at=clock.value, end_at=clock.value
+        )
+
+
+def test_manual_metadata_passes_registry_and_execution_after_24_hours():
+    from app.mission04.paper_execution import _validate_contract
+
+    at = datetime(2027, 1, 19, 10, 0, tzinfo=IST)
+    clock = _Clock(at)
+    policy = KiteMarketDataPolicy(
+        expected_spot_instrument_type="EQ",
+        master_freshness=MasterFreshnessPolicy(max_age=None),
+        execution=PaperExecutionPolicy(
+            quote_max_age=timedelta(seconds=30),
+            instrument_master_max_age=None,
+            quote_clock_skew=timedelta(seconds=1),
+        ),
+    )
+    adapter, _, _, _ = _adapter(clock=clock, policy=policy)
+    path = adapter._contract_metadata_path
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    metadata["verified_at"] = "2026-12-20T22:49:24+05:30"
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    adapter.verify(at)
+    registry = _resolved(adapter, reference_at=at)
+
+    selected = _validate_contract(
+        registry.futures,
+        trading_date=at.date(),
+        reference_at=at,
+        max_age=policy.execution.instrument_master_max_age,
+    )
+    assert selected.tradingsymbol == FUTURES_SYMBOL
+
+
 def test_stale_master_and_changed_original_contract_fail_closed():
     clock = _Clock()
     adapter, _, _, _ = _adapter(clock=clock)
@@ -833,7 +765,7 @@ def test_stale_master_and_changed_original_contract_fail_closed():
     changed = _future_record(expiry=date(2027, 2, 25))
     adapter, _, _, _ = _adapter(records=[_spot_record(), changed], clock=clock)
     adapter.verify(NOW)
-    with pytest.raises(ValueError, match="expiry outside"):
+    with pytest.raises(MarketDataMalformedError, match="expiry"):
         _resolved(adapter)
 
 
@@ -861,18 +793,9 @@ def test_provider_does_not_substitute_cached_quote_when_response_is_missing():
     selected = _resolved(adapter).futures
     with pytest.raises(FuturesQuoteMalformedError):
         adapter.fetch_futures_quote(_stored_contract(selected))
-    assert [call for call in client.calls if call[0] == "ltp"] == [("ltp", key)]
+    assert [call for call in client.calls if call[0] == "quote"] == [("quote", key)] * 2
 
 
-def test_monthly_selection_rejects_missing_lot_size_and_invalid_expiry():
-    for overrides in (
-        {"lot_size": None},
-        {"expiry": "not-a-date"},
-    ):
-        adapter, _, _, _ = _adapter(records=[_spot_record(), _future_record(**overrides)])
-        adapter.verify(NOW)
-        with pytest.raises(ValueError):
-            _resolved(adapter)
 
 
 def test_market_data_adapter_and_worker_have_no_broker_mutation_capabilities():
@@ -938,39 +861,8 @@ def _synthetic_candles():
     return candles
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
-    prepared, monkeypatch
-):
-    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
-
-    clock = _Clock(NOW)
-    adapter, client, auth, _ = _adapter(candles=_synthetic_candles(), clock=clock)
-    if prepared:
-        import app.mission04.instrument_registry as registry_module
-        import app.mission04.kite_market_data as market_data_module
-
-        snapshot = prepare_application_master(client.master, NOW)
-        expected = resolve_instrument_registry(
-            client.master,
-            trading_at=NOW,
-            master_fetched_at=NOW,
-            reference_at=NOW,
-            freshness_policy=_policy().master_freshness,
-        )
-
-        def unexpected(*args, **kwargs):
-            raise AssertionError("A diagnostic reprocessed the instrument master")
-
-        monkeypatch.setattr(market_data_module, "_fingerprint", unexpected)
-        monkeypatch.setattr(registry_module, "_fingerprint", unexpected)
-        monkeypatch.setattr(
-            KiteReadOnlyMarketDataAdapter, "_canonical_master_record", unexpected
-        )
-        adapter = KiteReadOnlyMarketDataAdapter(
-            auth, clock=clock, policy=_policy(), prepared_master=snapshot
-        )
-    calendar = TradingCalendar(
+def _diagnostic_calendar():
+    return TradingCalendar(
         {
             "schema_version": 1,
             "calendar_version": "synthetic-2026",
@@ -987,6 +879,75 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
         },
         max_age=timedelta(days=7),
     )
+
+
+@pytest.mark.parametrize("missing", ["latest", "internal", "warmup"])
+def test_diagnostic_rejects_incomplete_strategy_data(missing, monkeypatch):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    candles = _synthetic_candles()
+    if missing == "internal":
+        monkeypatch.setitem(globals(), "NOW", NOW - timedelta(minutes=15))
+        candles = candles[:10] + candles[11:]
+    elif missing == "warmup":
+        monkeypatch.setitem(globals(), "NOW", NOW - timedelta(minutes=30))
+        candles = candles[:19]
+    clock = _Clock(NOW)
+    adapter, _, _, _ = _adapter(candles=candles, clock=clock)
+    result = run_market_data_diagnostic(
+        adapter,
+        _diagnostic_calendar(),
+        clock=clock,
+        checked_at=NOW,
+        authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=adapter.policy.master_freshness,
+    )
+
+    assert result.status == "PARTIAL_OR_BLOCKED"
+    assert result.candidate_signal is None
+    expected_error = "insufficient" if missing == "warmup" else "coverage"
+    assert any(expected_error in error.lower() for error in result.errors)
+
+
+def test_diagnostic_accepts_complete_data_with_no_signal(monkeypatch):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    monkeypatch.setitem(globals(), "NOW", NOW - timedelta(minutes=15))
+    candles = [
+        {**row, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+        for row in _synthetic_candles()
+    ]
+    clock = _Clock(NOW)
+    adapter, _, _, _ = _adapter(candles=candles, clock=clock)
+    result = run_market_data_diagnostic(
+        adapter,
+        _diagnostic_calendar(),
+        clock=clock,
+        checked_at=NOW,
+        authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=adapter.policy.master_freshness,
+    )
+
+    assert result.status == "VALIDATED"
+    assert result.candidate_signal["qualified"] is False
+    assert result.errors == ()
+
+
+def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
+    monkeypatch
+):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    monkeypatch.setitem(globals(), "NOW", NOW - timedelta(minutes=15))
+    clock = _Clock(NOW)
+    adapter, client, _, _ = _adapter(candles=_synthetic_candles(), clock=clock)
+    monkeypatch.setattr(
+        client, "instruments",
+        lambda: pytest.fail("Mission 04 must not request the instrument catalogue"),
+    )
+    calendar = _diagnostic_calendar()
     result = run_market_data_diagnostic(
         adapter,
         calendar,
@@ -1009,7 +970,7 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
     assert result.futures_quote["freshness"] == "FRESH"
     assert set(result.stage_timings_ms) == {
         "authentication",
-        "instrument_master",
+        "contract_metadata",
         "registry_resolution",
         "calendar_evaluation",
         "spot_candles_and_strategy",
@@ -1021,48 +982,30 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
     )
     assert all(call[0] != "place_order" for call in client.calls)
     assert not hasattr(result, "trade_id")
-    if prepared:
-        second = run_market_data_diagnostic(
-            adapter,
-            calendar,
-            clock=clock,
-            checked_at=NOW,
-            authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
-            regular_session_source_reference="synthetic regular-hours source",
-            freshness_policy=adapter.policy.master_freshness,
-        )
-        assert second.status == "VALIDATED"
-        assert second.spot_identity == result.spot_identity
-        assert second.futures_identity == result.futures_identity
-        assert second.futures_identity["master_fingerprint"] == expected.metadata.master_fingerprint
-        assert not any(call[0] == "instruments" for call in client.calls)
+    second = run_market_data_diagnostic(
+        adapter,
+        calendar,
+        clock=clock,
+        checked_at=NOW,
+        authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=adapter.policy.master_freshness,
+    )
+    assert second.status == "VALIDATED"
+    assert second.futures_identity == result.futures_identity
+    assert not any(call[0] == "instruments" for call in client.calls)
 
 
-def test_verified_timestamp_diagnostic_uses_normalized_strategy_candles():
+def test_verified_timestamp_diagnostic_uses_normalized_strategy_candles(monkeypatch):
     from app.mission04.market_data_diagnostic import run_market_data_diagnostic
 
+    monkeypatch.setitem(globals(), "NOW", NOW - timedelta(minutes=15))
     clock = _Clock(NOW)
     adapter, client, _, _ = _adapter(
         candles=_synthetic_candles(),
         clock=clock,
     )
-    calendar = TradingCalendar(
-        {
-            "schema_version": 1,
-            "calendar_version": "synthetic-2026",
-            "calendar_year": 2026,
-            "market_segment": "NSE_EQUITY_DERIVATIVES",
-            "source_description": "Synthetic test calendar",
-            "source_reference": "TEST-CALENDAR",
-            "verified_at": "2026-12-21T08:00:00Z",
-            "effective_from": "2026-12-21",
-            "effective_to": "2026-12-21",
-            "open_dates": ["2026-12-21"],
-            "closed_dates": [],
-            "special_sessions": [],
-        },
-        max_age=timedelta(days=7),
-    )
+    calendar = _diagnostic_calendar()
 
     result = run_market_data_diagnostic(
         adapter,
@@ -1123,13 +1066,13 @@ def test_call_finishing_after_deadline_prevents_next_kite_request():
     )
     assert adapter.verify(NOW).authenticated
 
-    def delayed_instruments():
-        client.calls.append(("instruments",))
+    def delayed_quote(key):
+        client.calls.append(("quote", key))
         time.sleep(0.25)
-        return client.master
+        return {key: {"instrument_token": FUTURES_TOKEN}}
 
-    client.instruments = delayed_instruments
+    client.quote = delayed_quote
     with pytest.raises(MarketDataUnavailableError, match="deadline exceeded"):
-        adapter.fetch_master(NOW)
+        adapter.fetch_contract_metadata(NOW)
 
-    assert client.calls == [("instruments",)]
+    assert client.calls == [("quote", f"NFO:{FUTURES_SYMBOL}")]

@@ -2,6 +2,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import json
 from pathlib import Path
 import sqlite3
 from threading import Barrier
@@ -70,7 +71,7 @@ class _FuturesProvider:
 
 
 class _MasterProvider:
-    def fetch_master(self, reference_at):
+    def fetch_contract_metadata(self, reference_at):
         raise AssertionError("No synthetic instrument master was configured.")
 
 
@@ -83,10 +84,10 @@ class _MutableAuthentication:
 
 
 class _ReadyMaster:
-    def fetch_master(self, reference_at: datetime):
-        from app.mission04.worker import InstrumentMasterSnapshot
+    def fetch_contract_metadata(self, reference_at: datetime):
+        from app.mission04.kite_market_data import ContractMetadataSnapshot
 
-        return InstrumentMasterSnapshot(
+        return ContractMetadataSnapshot(
             records=(
                 {
                     "tradingsymbol": "NIFTY 50",
@@ -113,6 +114,7 @@ class _ReadyMaster:
 class _EmptyCompletedSpot:
     def __init__(self) -> None:
         self.calls = 0
+        self.start_times = []
 
     def fetch_historical_spot_candles(
         self,
@@ -123,6 +125,7 @@ class _EmptyCompletedSpot:
         interval="15minute",
     ):
         self.calls += 1
+        self.start_times.append(start_at)
         return HistoricalCandleBatch(
             instrument=instrument,
             interval=interval,
@@ -135,6 +138,21 @@ class _EmptyCompletedSpot:
 
     def fetch_latest_spot_quote(self, instrument):
         raise AssertionError("Spot quote is not needed by this lifecycle test.")
+
+
+class _FlatCompletedSpot(_EmptyCompletedSpot):
+    def fetch_historical_spot_candles(self, instrument, *, start_at, end_at, interval="15minute"):
+        batch = super().fetch_historical_spot_candles(
+            instrument, start_at=start_at, end_at=end_at, interval=interval
+        )
+        candles = []
+        current = start_at
+        while current + timedelta(minutes=15) <= end_at:
+            candles.append(
+                {"date": current, "open": 100, "high": 101, "low": 99, "close": 100}
+            )
+            current += timedelta(minutes=15)
+        return replace(batch, candles=tuple(candles))
 
 
 def _policy() -> PaperExecutionPolicy:
@@ -331,7 +349,7 @@ def test_worker_waiting_for_auth_persists_lifecycle(repo):
         ),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
@@ -354,7 +372,7 @@ def test_worker_rejects_provisional_2027_open_calendar(repo):
         ),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
@@ -363,6 +381,39 @@ def test_worker_rejects_provisional_2027_open_calendar(repo):
 
     assert session.lifecycle_state is Mission04LifecycleState.ERROR
     assert session.reason == "Provisional operator-provided calendar is not trusted for trading."
+
+
+@pytest.mark.parametrize(
+    ("renewed", "expected"),
+    [
+        (False, Mission04LifecycleState.ERROR),
+        (True, Mission04LifecycleState.WAITING_FOR_AUTH),
+    ],
+)
+def test_worker_requires_fresh_2027_operator_confirmation(repo, renewed, expected):
+    now = datetime(2027, 1, 25, 9, 20, tzinfo=IST).astimezone(UTC)
+    artifact = json.loads(
+        Path("deploy/calendars/mission04-2027-operator-confirmed.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    if renewed:
+        artifact["verified_at"] = (now - timedelta(hours=1)).isoformat()
+    worker = Mission04Worker(
+        repo,
+        clock=_Clock(now),
+        calendar=TradingCalendar(artifact, max_age=timedelta(days=7)),
+        authentication=FakeAuthenticationReadiness(
+            AuthenticationStatus(False, None, None)
+        ),
+        spot_provider=_SpotProvider(),
+        futures_provider=_FuturesProvider(),
+        instrument_metadata=_MasterProvider(),
+        execution_policy=_policy(),
+        master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
+    )
+
+    assert worker.run_cycle().lifecycle_state is expected
 
 
 def test_worker_start_restart_does_not_create_duplicate_session(repo):
@@ -379,7 +430,7 @@ def test_worker_start_restart_does_not_create_duplicate_session(repo):
         authentication=FakeAuthenticationReadiness(auth),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
@@ -394,7 +445,7 @@ def test_worker_start_restart_does_not_create_duplicate_session(repo):
         authentication=FakeAuthenticationReadiness(auth),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
         owner_id="mission04-worker-restarted",
@@ -423,7 +474,7 @@ def test_unresolved_position_from_prior_day_blocks_new_session_and_entry(repo):
         authentication=FakeAuthenticationReadiness(auth),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
@@ -526,7 +577,7 @@ def test_open_position_with_unverified_data_enters_recovery(repo, failure_point)
     )
 
     class _UnavailableMaster:
-        def fetch_master(self, reference_at):
+        def fetch_contract_metadata(self, reference_at):
             raise MarketDataUnavailableError("Synthetic instrument master unavailable.")
 
     class _UnavailableAuthentication:
@@ -544,7 +595,7 @@ def test_open_position_with_unverified_data_enters_recovery(repo, failure_point)
         ),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=(
+        instrument_metadata=(
             _MasterProvider()
             if failure_point == "authentication"
             else _UnavailableMaster()
@@ -738,7 +789,7 @@ def test_worker_run_forever_repeats_until_graceful_stop(repo):
         ),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
         owner_id="mission04-worker-graceful-stop",
@@ -803,7 +854,7 @@ def test_worker_start_rejects_duplicate_and_preserves_fencing_token(repo):
         ),
         "spot_provider": _SpotProvider(),
         "futures_provider": _FuturesProvider(),
-        "instrument_master": _MasterProvider(),
+        "instrument_metadata": _MasterProvider(),
         "execution_policy": _policy(),
         "master_freshness": MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     }
@@ -849,7 +900,7 @@ def test_worker_releases_lease_when_cycle_fails(repo):
         ),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
@@ -872,11 +923,48 @@ def test_worker_releases_lease_when_cycle_fails(repo):
     assert datetime.fromisoformat(row["released_at"].replace("Z", "+00:00")) == now
 
 
+def test_worker_rejects_missing_latest_completed_candle(repo, monkeypatch):
+    from app.mission04 import worker as worker_module
+
+    class MissingLatest(_FlatCompletedSpot):
+        def fetch_historical_spot_candles(self, instrument, **kwargs):
+            batch = super().fetch_historical_spot_candles(instrument, **kwargs)
+            return replace(batch, candles=batch.candles[:-1])
+
+    now = datetime(2026, 12, 16, 9, 45, tzinfo=IST).astimezone(UTC)
+    clock = _Clock(now)
+    repo._clock = clock
+    auth = _MutableAuthentication()
+    auth.status = AuthenticationStatus(True, now - timedelta(minutes=10), "auth-1")
+    worker = Mission04Worker(
+        repo,
+        clock=clock,
+        calendar=_calendar_open(),
+        authentication=auth,
+        spot_provider=MissingLatest(),
+        futures_provider=_FuturesProvider(),
+        instrument_metadata=_ReadyMaster(),
+        execution_policy=_policy(),
+        master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
+        reminder=Mission04Reminder(repo, _calendar_open(), ConsoleReminderDelivery()),
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "prepare_strategy_input",
+        lambda *args, **kwargs: pytest.fail("Incomplete data reached strategy evaluation."),
+    )
+
+    session = worker.run_cycle()
+    assert session.lifecycle_state is Mission04LifecycleState.ERROR
+    assert "coverage" in session.reason.lower()
+    assert repo.get_trade_by_date(date(2026, 12, 16)) is None
+
+
 def test_full_synthetic_lifecycle_from_powerup_to_day_lock(repo, capsys):
     clock = _Clock(datetime(2026, 12, 16, 9, 5, tzinfo=IST).astimezone(UTC))
     repo._clock = clock
     auth = _MutableAuthentication()
-    spot = _EmptyCompletedSpot()
+    spot = _FlatCompletedSpot()
     reminder = Mission04Reminder(repo, _calendar_open(), ConsoleReminderDelivery())
     worker = Mission04Worker(
         repo,
@@ -885,7 +973,7 @@ def test_full_synthetic_lifecycle_from_powerup_to_day_lock(repo, capsys):
         authentication=auth,
         spot_provider=spot,
         futures_provider=_FuturesProvider(),
-        instrument_master=_ReadyMaster(),
+        instrument_metadata=_ReadyMaster(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
         reminder=reminder,
@@ -911,6 +999,7 @@ def test_full_synthetic_lifecycle_from_powerup_to_day_lock(repo, capsys):
     session = worker.run_cycle()
     assert session.lifecycle_state is Mission04LifecycleState.SCANNING
     assert spot.calls == 1
+    assert spot.start_times == [datetime(2026, 12, 16, 9, 15, tzinfo=IST)]
 
     clock.value = datetime(2026, 12, 16, 14, 29, tzinfo=IST).astimezone(UTC)
     assert worker.run_cycle().lifecycle_state is Mission04LifecycleState.SCANNING
@@ -954,7 +1043,7 @@ def test_restart_boundaries_never_replay_entry_after_cutoff(repo, restart_time):
         ),
         spot_provider=_SpotProvider(),
         futures_provider=_FuturesProvider(),
-        instrument_master=_MasterProvider(),
+        instrument_metadata=_MasterProvider(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
@@ -1077,7 +1166,7 @@ def test_open_trade_auth_expiry_recovers_and_squares_off_after_restart(repo):
         authentication=auth,
         spot_provider=_EmptyCompletedSpot(),
         futures_provider=_PositionQuotes(),
-        instrument_master=_ReadyMaster(),
+        instrument_metadata=_ReadyMaster(),
         execution_policy=_policy(),
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )

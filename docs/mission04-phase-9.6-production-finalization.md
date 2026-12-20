@@ -1,5 +1,8 @@
 # Mission 04 Phase 9.6 - Production Configuration Finalization
 
+**Historical record:** its instrument-master and runtime-setting requirements
+are superseded by the [current runtime matrix](mission04-runtime-configuration-matrix.md).
+
 ## Scope and verdict
 
 This document finalizes local production-configuration requirements only. It does not authorize deployment, create secrets, start Mission 04, call Kite, or change production.

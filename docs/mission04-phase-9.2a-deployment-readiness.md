@@ -1,5 +1,8 @@
 # Mission 04 Phase 9.2A — Deployment Readiness
 
+**Historical record:** its instrument-master requirements are superseded by
+the [current runtime matrix](mission04-runtime-configuration-matrix.md).
+
 This checklist is for a future, explicitly approved deployment. It does not authorize deployment or a live diagnostic request.
 
 ## Before deployment

@@ -153,7 +153,7 @@ class TradingCalendar:
 
         if trading_date in artifact.closed_dates:
             return CalendarResult(
-                CalendarStatus.CLOSED, trading_date, "date is listed as an official market closure",
+                CalendarStatus.CLOSED, trading_date, "date is explicitly listed as a market closure",
                 artifact.version,
             )
         if trading_date.weekday() >= 5:

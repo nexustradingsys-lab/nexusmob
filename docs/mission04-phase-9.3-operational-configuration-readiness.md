@@ -1,5 +1,8 @@
 # Mission 04 Phase 9.3 — Operational Configuration Readiness
 
+**Historical record:** its instrument-master and runtime-setting requirements
+are superseded by the [current runtime matrix](mission04-runtime-configuration-matrix.md).
+
 ## Scope and verdict
 
 This is a documentation-only readiness review. No live Kite request, OCI/SSH/Docker operation, diagnostic request, paper execution, or worker startup was performed.

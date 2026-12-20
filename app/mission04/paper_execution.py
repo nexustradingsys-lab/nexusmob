@@ -131,7 +131,7 @@ class FuturesMarketDataProvider(Protocol):
 @dataclass(frozen=True)
 class PaperExecutionPolicy:
     quote_max_age: timedelta
-    instrument_master_max_age: timedelta
+    instrument_master_max_age: timedelta | None
     quote_clock_skew: timedelta
 
     def __post_init__(self) -> None:
@@ -140,7 +140,7 @@ class PaperExecutionPolicy:
             or self.quote_max_age <= timedelta(0)
         ):
             raise ValueError("quote_max_age must be a positive timedelta.")
-        if (
+        if self.instrument_master_max_age is not None and (
             not isinstance(self.instrument_master_max_age, timedelta)
             or self.instrument_master_max_age <= timedelta(0)
         ):
@@ -508,7 +508,7 @@ def _validate_contract(
     *,
     trading_date: date,
     reference_at: datetime,
-    max_age: timedelta,
+    max_age: timedelta | None,
 ) -> SelectedFuturesContract:
     if not isinstance(contract, SelectedContract):
         raise PaperExecutionValidationError("contract is not a registry-selected contract")
@@ -543,7 +543,9 @@ def _validate_contract(
         raise PaperExecutionValidationError(PaperEntryBlockReason.CONTRACT_EXPIRED.value)
     fetched_at = contract.master_fetched_at.astimezone(timezone.utc)
     reference = reference_at.astimezone(timezone.utc)
-    if fetched_at > reference or reference - fetched_at > max_age:
+    if fetched_at > reference or (
+        max_age is not None and reference - fetched_at > max_age
+    ):
         raise PaperExecutionValidationError(PaperEntryBlockReason.MASTER_STALE.value)
     return SelectedFuturesContract(
         exchange=contract.exchange,

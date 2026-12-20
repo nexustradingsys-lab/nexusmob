@@ -14,9 +14,6 @@ FUTURES_SYMBOLS_BY_MONTH: Mapping[tuple[int, int], str] = MappingProxyType(
         (2026, 12): "NIFTY26DECFUT",
         (2027, 1): "NIFTY27JANFUT",
         (2027, 2): "NIFTY27FEBFUT",
-        (2027, 3): "NIFTY27MARFUT",
-        (2027, 4): "NIFTY27APRFUT",
-        (2027, 5): "NIFTY27MAYFUT",
     }
 )
 

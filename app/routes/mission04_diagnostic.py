@@ -106,38 +106,13 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
 
         checked_at = datetime.now(timezone.utc)
         deadline_at = started_at + _DIAGNOSTIC_DEADLINE_SECONDS
-        provider = getattr(request.app.state, "kite_provider", None)
-        snapshot_prepared = getattr(provider, "snapshot_prepared_mission04_master", None)
-        if not callable(snapshot_prepared):
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="The shared Kite instrument-master provider is unavailable.",
-            )
-        snapshot_started_at = time.monotonic()
-        prepared_master = snapshot_prepared()
-        snapshot_elapsed_ms = round((time.monotonic() - snapshot_started_at) * 1000)
-        _LOGGER.info(
-            "mission04_diagnostic_stage_completed stage=snapshot_acquisition duration_ms=%d",
-            snapshot_elapsed_ms,
+        adapter = KiteReadOnlyMarketDataAdapter(
+            auth_session,
+            clock=lambda: datetime.now(timezone.utc),
+            policy=runtime.policy,
+            deadline_at=deadline_at,
+            contract_metadata_path=runtime.contract_metadata_path,
         )
-        if prepared_master is None:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="The shared Kite instrument-master snapshot is unavailable.",
-            )
-        try:
-            adapter = KiteReadOnlyMarketDataAdapter(
-                auth_session,
-                clock=lambda: datetime.now(timezone.utc),
-                policy=runtime.policy,
-                deadline_at=deadline_at,
-                prepared_master=prepared_master,
-            )
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="The shared Kite instrument-master snapshot is incomplete.",
-            ) from exc
         diagnostic_task = asyncio.create_task(
             run_in_threadpool(
                 run_market_data_diagnostic,
@@ -189,7 +164,6 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
         auth_session.get_access_token() or "",
     )
     report = _redact(asdict(result), redaction_values)
-    report["stage_timings_ms"]["snapshot_acquisition"] = snapshot_elapsed_ms
     _LOGGER.info(
         "mission04_market_data_diagnostic_completed elapsed_ms=%d status=%s",
         round((time.monotonic() - started_at) * 1000),

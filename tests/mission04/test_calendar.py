@@ -66,7 +66,7 @@ def test_officially_listed_closure_is_closed():
     result = _calendar().evaluate(date(2030, 1, 9), checked_at=_checked_at())
 
     assert result.status is CalendarStatus.CLOSED
-    assert "official market closure" in result.reason
+    assert "market closure" in result.reason
 
 
 def test_verified_special_session_exposes_ist_hours():
@@ -392,6 +392,42 @@ def test_2027_simple_calendar_is_loaded_by_trading_calendar():
     assert open_result.provisional is True
     assert holiday_result.status is CalendarStatus.CLOSED
     assert weekend_result.status is CalendarStatus.CLOSED
+
+
+def test_confirmed_2027_artifact_matches_operator_calendar_and_fails_when_stale():
+    artifact = json.loads(
+        Path("deploy/calendars/mission04-2027-operator-confirmed.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    original = json.loads(
+        Path("data/mission04/nse_trading_calendar_2027.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    holidays = {date.fromisoformat(item["date"]) for item in original["holidays"]}
+    dates = [date(2027, 1, 1) + timedelta(days=index) for index in range(365)]
+    expected_open = {
+        day.isoformat() for day in dates if day.weekday() < 5 and day not in holidays
+    }
+
+    assert artifact["source_classification"] == "OPERATOR_CONFIRMED_NOT_NSE_VERIFIED"
+    assert set(artifact["open_dates"]) == expected_open
+    assert set(artifact["closed_dates"]) == {day.isoformat() for day in holidays}
+    assert artifact["special_sessions"] == []
+
+    verified_at = datetime.fromisoformat(artifact["verified_at"])
+    calendar = TradingCalendar(artifact, max_age=timedelta(days=7))
+    confirmed = calendar.evaluate(date(2027, 1, 25), checked_at=verified_at)
+    assert confirmed.status is CalendarStatus.OPEN
+    assert confirmed.provisional is False
+    assert calendar.evaluate(date(2027, 1, 26), checked_at=verified_at).status is CalendarStatus.CLOSED
+    assert calendar.evaluate(date(2027, 1, 30), checked_at=verified_at).status is CalendarStatus.CLOSED
+    stale = calendar.evaluate(
+        date(2027, 1, 25), checked_at=verified_at + timedelta(days=7, seconds=1)
+    )
+    assert stale.status is CalendarStatus.UNVERIFIED
+    assert "stale" in stale.reason
 
 
 def test_2027_calendar_has_exactly_the_ten_operator_holidays_and_requested_dates():

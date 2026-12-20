@@ -14,21 +14,21 @@ from app.mission04.calendar import CalendarStatus, TradingCalendar
 from app.mission04.candle_engine import (
     CandleEngineError,
     normalize_batch,
+    require_complete_session_coverage,
     select_completed_candles,
     session_window_from_calendar,
 )
 from app.auth.zerodha import KiteAuthenticationError
-from app.mission04.dwma_strategy import StrategyDataError, prepare_strategy_input
+from app.mission04.dwma_strategy import DWMA_LENGTH, StrategyDataError, prepare_strategy_input
 from app.mission04.entry_engine import StrategyEvaluation, evaluate_latest_pair
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
     RegistryResolutionError,
     resolve_instrument_registry,
-    resolve_prepared_registry,
 )
 from app.mission04.kite_market_data import (
     CandleTimestampSemantics,
-    KiteInstrumentMasterSnapshot,
+    ContractMetadataSnapshot,
 )
 from app.mission04.market_data import MarketDataError
 from app.mission04.models import SelectedFuturesContract, require_aware
@@ -45,7 +45,7 @@ class MarketDataDiagnosticResult:
     status: str
     live_validation_requested: bool
     authentication_ready: bool | None
-    instrument_master_status: str
+    contract_metadata_status: str
     spot_identity: Mapping[str, object] | None
     futures_identity: Mapping[str, object] | None
     tick_size_policy_status: str
@@ -85,7 +85,7 @@ def market_data_check_not_requested() -> MarketDataDiagnosticResult:
         status="LIVE_VALIDATION_NOT_REQUESTED",
         live_validation_requested=False,
         authentication_ready=None,
-        instrument_master_status="NOT_CHECKED",
+        contract_metadata_status="NOT_CHECKED",
         spot_identity=None,
         futures_identity=None,
         tick_size_policy_status="NOT_CHECKED",
@@ -96,8 +96,7 @@ def market_data_check_not_requested() -> MarketDataDiagnosticResult:
         candle_validation=None,
         errors=(
             "No live Kite access was requested. No client was created and no network call was made.",
-            "Repository evidence does not establish NIFTY 50 spot instrument_type, monthly-cycle metadata, "
-            "or Kite candle timestamp opening-time semantics.",
+            "Contract metadata, NIFTY 50 spot data, and futures quotes were not checked.",
         ),
     )
 
@@ -137,7 +136,7 @@ def run_market_data_diagnostic(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=None,
-            instrument_master_status="NOT_CHECKED",
+            contract_metadata_status="NOT_CHECKED",
             spot_identity=None,
             futures_identity=None,
             tick_size_policy_status="NOT_CHECKED",
@@ -155,7 +154,7 @@ def run_market_data_diagnostic(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=False,
-            instrument_master_status="NOT_CHECKED",
+            contract_metadata_status="NOT_CHECKED",
             spot_identity=None,
             futures_identity=None,
             tick_size_policy_status="NOT_CHECKED",
@@ -168,31 +167,23 @@ def run_market_data_diagnostic(
         )
 
     try:
-        with _timed_stage("instrument_master", stage_timings):
-            master: KiteInstrumentMasterSnapshot = adapter.fetch_master(checked_at)
+        with _timed_stage("contract_metadata", stage_timings):
+            master: ContractMetadataSnapshot = adapter.fetch_contract_metadata(checked_at)
         with _timed_stage("registry_resolution", stage_timings):
             resolved_at = _read_clock(clock)
-            if master.prepared_registry is not None:
-                registry = resolve_prepared_registry(
-                    master.prepared_registry,
-                    trading_at=resolved_at,
-                    reference_at=resolved_at,
-                    freshness_policy=freshness_policy,
-                )
-            else:
-                registry = resolve_instrument_registry(
-                    master.records,
-                    trading_at=resolved_at,
-                    master_fetched_at=master.fetched_at,
-                    reference_at=resolved_at,
-                    freshness_policy=freshness_policy,
-                )
-    except (MarketDataError, RegistryResolutionError, ValueError) as exc:
+            registry = resolve_instrument_registry(
+                master.records,
+                trading_at=resolved_at,
+                master_fetched_at=master.fetched_at,
+                reference_at=resolved_at,
+                freshness_policy=freshness_policy,
+            )
+    except (KiteAuthenticationError, MarketDataError, RegistryResolutionError, ValueError) as exc:
         return build_result(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=True,
-            instrument_master_status="INVALID_OR_UNVERIFIED",
+            contract_metadata_status="INVALID_OR_UNVERIFIED",
             spot_identity=None,
             futures_identity=None,
             tick_size_policy_status="UNVERIFIED",
@@ -204,8 +195,7 @@ def run_market_data_diagnostic(
             errors=(str(exc),),
         )
     _LOGGER.info(
-        "mission04_diagnostic_master_ready source=%s records=%d",
-        adapter.master_source or "unknown",
+        "mission04_diagnostic_contract_metadata_ready records=%d",
         len(master.records),
     )
 
@@ -227,8 +217,8 @@ def run_market_data_diagnostic(
         "expiry": registry.futures.expiry.isoformat(),
         "lot_size": registry.futures.lot_size,
         "contract_cycle": registry.futures.contract_cycle,
-        "master_fetched_at": registry.futures.master_fetched_at.isoformat(),
-        "master_fingerprint": registry.futures.master_fingerprint,
+        "metadata_verified_at": registry.futures.master_fetched_at.isoformat(),
+        "metadata_fingerprint": registry.futures.master_fingerprint,
         "selection_reason": registry.futures.selection_reason,
     }
     with _timed_stage("calendar_evaluation", stage_timings):
@@ -236,15 +226,15 @@ def run_market_data_diagnostic(
             resolved_at.astimezone(_IST).date(),
             checked_at=resolved_at,
         )
-    if calendar_result.status is not CalendarStatus.OPEN:
+    if calendar_result.status is not CalendarStatus.OPEN or calendar_result.provisional:
         return build_result(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=True,
-            instrument_master_status="FRESH",
+            contract_metadata_status="FRESH",
             spot_identity=spot_payload,
             futures_identity=futures_payload,
-            tick_size_policy_status="MASTER_METADATA_REQUIRED",
+            tick_size_policy_status="NOT_CHECKED",
             latest_completed_spot_candle=None,
             candle_timestamp_interpretation=adapter.policy.candle_timestamp_semantics.value,
             futures_quote=None,
@@ -296,6 +286,17 @@ def run_market_data_diagnostic(
                     reference_at=evaluated_at,
                     session_windows=window,
                 )
+                require_complete_session_coverage(
+                    normalized,
+                    completed,
+                    instrument=registry.spot,
+                    session_window=window,
+                    reference_at=evaluated_at,
+                )
+                if len(completed.accepted) < 2 * DWMA_LENGTH:
+                    raise StrategyDataError(
+                        "Insufficient completed spot candles for DWMA setup and confirmation."
+                    )
                 prepared = prepare_strategy_input(
                     completed.accepted,
                     reference_at=evaluated_at,
@@ -365,6 +366,8 @@ def run_market_data_diagnostic(
                 master_fingerprint=selected.master_fingerprint,
             )
             quote = adapter.fetch_futures_quote(contract)
+            if quote.last_price % quote.tick_size != 0:
+                raise FuturesQuoteError("Futures quote does not match the verified tick size.")
             futures_quote_payload = {
                 "instrument_token": quote.instrument.instrument_token,
                 "tradingsymbol": quote.instrument.tradingsymbol,
@@ -386,7 +389,7 @@ def run_market_data_diagnostic(
         status="VALIDATED" if not errors else "PARTIAL_OR_BLOCKED",
         live_validation_requested=True,
         authentication_ready=True,
-        instrument_master_status="FRESH",
+        contract_metadata_status="FRESH",
         spot_identity=spot_payload,
         futures_identity=futures_payload,
         tick_size_policy_status=tick_status,

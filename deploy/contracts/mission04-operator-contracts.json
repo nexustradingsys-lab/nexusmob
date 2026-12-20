@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "verified_at": "2026-12-20T22:49:24+05:30",
+  "source": "Operator-provided contract expiries, lot size and tick size; refresh after operator verification.",
+  "contracts": [
+    {
+      "symbol": "NIFTY26DECFUT",
+      "exchange": "NFO",
+      "segment": "NFO-FUT",
+      "instrument_type": "FUT",
+      "expiry": "2026-12-29",
+      "lot_size": 65,
+      "tick_size": "0.10"
+    },
+    {
+      "symbol": "NIFTY27JANFUT",
+      "exchange": "NFO",
+      "segment": "NFO-FUT",
+      "instrument_type": "FUT",
+      "expiry": "2027-01-25",
+      "lot_size": 65,
+      "tick_size": "0.10"
+    },
+    {
+      "symbol": "NIFTY27FEBFUT",
+      "exchange": "NFO",
+      "segment": "NFO-FUT",
+      "instrument_type": "FUT",
+      "expiry": "2027-02-23",
+      "lot_size": 65,
+      "tick_size": "0.10"
+    }
+  ]
+}

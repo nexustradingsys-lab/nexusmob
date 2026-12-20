@@ -42,19 +42,16 @@ def _future(symbol, expiry, token, **overrides):
         "instrument_token": token,
         "expiry": expiry,
         "lot_size": 65,
-        "tick_size": 0.05,
+        "tick_size": 0.10,
         **overrides,
     }
 
 
 def _records(*rows):
     expiries = {
-        "NIFTY26DECFUT": date(2026, 12, 31),
-        "NIFTY27JANFUT": date(2027, 1, 28),
-        "NIFTY27FEBFUT": date(2027, 2, 25),
-        "NIFTY27MARFUT": date(2027, 3, 25),
-        "NIFTY27APRFUT": date(2027, 4, 29),
-        "NIFTY27MAYFUT": date(2027, 5, 27),
+        "NIFTY26DECFUT": date(2026, 12, 29),
+        "NIFTY27JANFUT": date(2027, 1, 25),
+        "NIFTY27FEBFUT": date(2027, 2, 23),
     }
     futures = tuple(
         _future(symbol, expiry, 900000 + index)
@@ -81,10 +78,7 @@ def _select(records, at):
         ("2026-12-21T10:00:00+05:30", "NIFTY27JANFUT"),
         ("2027-01-20T10:00:00+05:30", "NIFTY27JANFUT"),
         ("2027-01-21T10:00:00+05:30", "NIFTY27FEBFUT"),
-        ("2027-02-21T10:00:00+05:30", "NIFTY27MARFUT"),
-        ("2027-03-21T10:00:00+05:30", "NIFTY27APRFUT"),
-        ("2027-04-21T10:00:00+05:30", "NIFTY27MAYFUT"),
-        ("2027-05-20T10:00:00+05:30", "NIFTY27MAYFUT"),
+        ("2027-02-20T10:00:00+05:30", "NIFTY27FEBFUT"),
     ],
 )
 def test_approved_schedule_selects_the_exact_symbol(timestamp, symbol):
@@ -97,9 +91,6 @@ def test_mapping_contains_only_the_operator_supplied_contracts():
         (2026, 12): "NIFTY26DECFUT",
         (2027, 1): "NIFTY27JANFUT",
         (2027, 2): "NIFTY27FEBFUT",
-        (2027, 3): "NIFTY27MARFUT",
-        (2027, 4): "NIFTY27APRFUT",
-        (2027, 5): "NIFTY27MAYFUT",
     }
 
 
@@ -107,8 +98,8 @@ def test_mapping_contains_only_the_operator_supplied_contracts():
     "at",
     [
         datetime(2026, 11, 1, 10, tzinfo=IST),
-        datetime(2027, 5, 21, 10, tzinfo=IST),
-        datetime(2027, 6, 1, 10, tzinfo=IST),
+        datetime(2027, 2, 21, 10, tzinfo=IST),
+        datetime(2027, 3, 1, 10, tzinfo=IST),
     ],
 )
 def test_unsupported_mapping_ranges_fail_closed(at):
@@ -129,7 +120,7 @@ def test_contract_resolves_exact_symbol_without_underlying_or_cycle_fields():
     assert selected.tradingsymbol == "NIFTY26DECFUT"
     assert selected.instrument_token == 900000
     assert selected.lot_size == 65
-    assert selected.expiry == date(2026, 12, 31)
+    assert selected.expiry == date(2026, 12, 29)
 
 
 def test_missing_or_ambiguous_selected_symbol_fails_closed():
@@ -141,9 +132,11 @@ def test_missing_or_ambiguous_selected_symbol_fails_closed():
 
     with pytest.raises(RegistryResolutionError, match="ambiguous"):
         _select(
-            _records(
-                _future("NIFTY26DECFUT", date(2026, 12, 30), 990001)
-            ),
+            [
+                _spot(),
+                _future("NIFTY26DECFUT", date(2026, 12, 29), 900000),
+                _future("NIFTY26DECFUT", date(2026, 12, 30), 990001),
+            ],
             at,
         )
 
