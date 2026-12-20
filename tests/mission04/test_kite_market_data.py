@@ -935,6 +935,35 @@ def test_diagnostic_accepts_complete_data_with_no_signal(monkeypatch):
     assert result.errors == ()
 
 
+def test_diagnostic_reports_operator_metadata_policy_without_claiming_freshness(monkeypatch):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    monkeypatch.setitem(globals(), "NOW", NOW - timedelta(minutes=15))
+    clock = _Clock(NOW)
+    policy = KiteMarketDataPolicy(
+        expected_spot_instrument_type="EQ",
+        master_freshness=MasterFreshnessPolicy(max_age=None),
+        execution=PaperExecutionPolicy(
+            quote_max_age=timedelta(seconds=30),
+            instrument_master_max_age=None,
+            quote_clock_skew=timedelta(seconds=1),
+        ),
+    )
+    adapter, _, _, _ = _adapter(candles=_synthetic_candles(), clock=clock, policy=policy)
+    result = run_market_data_diagnostic(
+        adapter,
+        _diagnostic_calendar(),
+        clock=clock,
+        checked_at=NOW,
+        authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=policy.master_freshness,
+    )
+
+    assert result.status == "VALIDATED"
+    assert result.contract_metadata_status == "OPERATOR_VALID_UNTIL_EXPIRY"
+
+
 def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution(
     monkeypatch
 ):

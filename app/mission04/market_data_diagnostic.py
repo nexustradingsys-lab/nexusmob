@@ -198,6 +198,11 @@ def run_market_data_diagnostic(
         "mission04_diagnostic_contract_metadata_ready records=%d",
         len(master.records),
     )
+    metadata_status = (
+        "OPERATOR_VALID_UNTIL_EXPIRY"
+        if freshness_policy.max_age is None
+        else "FRESH"
+    )
 
     spot_payload = {
         "exchange": registry.spot.exchange,
@@ -231,7 +236,7 @@ def run_market_data_diagnostic(
             status="BLOCKED",
             live_validation_requested=True,
             authentication_ready=True,
-            contract_metadata_status="FRESH",
+            contract_metadata_status=metadata_status,
             spot_identity=spot_payload,
             futures_identity=futures_payload,
             tick_size_policy_status="NOT_CHECKED",
@@ -389,7 +394,7 @@ def run_market_data_diagnostic(
         status="VALIDATED" if not errors else "PARTIAL_OR_BLOCKED",
         live_validation_requested=True,
         authentication_ready=True,
-        contract_metadata_status="FRESH",
+        contract_metadata_status=metadata_status,
         spot_identity=spot_payload,
         futures_identity=futures_payload,
         tick_size_policy_status=tick_status,
