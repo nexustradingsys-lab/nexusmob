@@ -185,6 +185,7 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         repository,
         clock=lambda: datetime.now(timezone.utc),
         calendar=runtime.calendar,
+        previous_calendar=runtime.previous_calendar,
         authentication=adapter,
         spot_provider=adapter,
         futures_provider=adapter,

@@ -146,7 +146,7 @@ class _FlatCompletedSpot(_EmptyCompletedSpot):
             instrument, start_at=start_at, end_at=end_at, interval=interval
         )
         candles = []
-        current = start_at
+        current = datetime.combine(end_at.astimezone(IST).date(), time(9, 15), IST)
         while current + timedelta(minutes=15) <= end_at:
             candles.append(
                 {"date": current, "open": 100, "high": 101, "low": 99, "close": 100}
@@ -172,10 +172,14 @@ def _calendar_open() -> TradingCalendar:
         "source_description": "Synthetic test calendar",
         "source_reference": "TEST-CALENDAR",
         "verified_at": "2026-12-16T02:00:00.000000Z",
-        "effective_from": "2026-12-16",
+        "effective_from": "2026-11-30",
         "effective_to": "2026-12-16",
         "open_dates": ["2026-12-16"],
-        "closed_dates": [],
+        "closed_dates": [
+            (date(2026, 11, 30) + timedelta(days=index)).isoformat()
+            for index in range(16)
+            if (date(2026, 11, 30) + timedelta(days=index)).weekday() < 5
+        ],
         "special_sessions": [],
     }
     return TradingCalendar(artifact)
@@ -810,6 +814,35 @@ def test_worker_run_forever_repeats_until_graceful_stop(repo):
     assert datetime.fromisoformat(row["released_at"].replace("Z", "+00:00")) == now
 
 
+def test_open_trade_monitor_interval_accounts_for_cycle_duration(repo):
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=IST).astimezone(UTC)
+    clock = _Clock(now)
+    repo._clock = clock
+    worker = Mission04Worker(
+        repo, clock=clock, calendar=_calendar_open(),
+        authentication=FakeAuthenticationReadiness(
+            AuthenticationStatus(False, None, None)
+        ),
+        spot_provider=_SpotProvider(), futures_provider=_FuturesProvider(),
+        instrument_metadata=_MasterProvider(), execution_policy=_policy(),
+        master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
+    )
+    worker.run_cycle = lambda: setattr(clock, "value", clock.value + timedelta(seconds=3))
+    worker.repository.get_trade_by_date = lambda _date: type(
+        "OpenTrade", (), {"state": TradeState.OPEN}
+    )()
+    waits = []
+    stopped = [False]
+
+    def wait(seconds):
+        waits.append(seconds)
+        stopped[0] = True
+
+    worker.run_forever(stop_requested=lambda: stopped[0], wait=wait)
+
+    assert waits == [27]
+
+
 @pytest.mark.parametrize(
     ("local_time", "expected_seconds"),
     (
@@ -911,7 +944,7 @@ def test_worker_releases_lease_when_cycle_fails(repo):
 
 
 def test_worker_rejects_missing_latest_completed_candle(repo, monkeypatch):
-    from app.mission04 import worker as worker_module
+    from app.mission04 import strategy_history
 
     class MissingLatest(_FlatCompletedSpot):
         def fetch_historical_spot_candles(self, instrument, **kwargs):
@@ -936,7 +969,7 @@ def test_worker_rejects_missing_latest_completed_candle(repo, monkeypatch):
         reminder=Mission04Reminder(repo, _calendar_open(), ConsoleReminderDelivery()),
     )
     monkeypatch.setattr(
-        worker_module,
+        strategy_history,
         "prepare_strategy_input",
         lambda *args, **kwargs: pytest.fail("Incomplete data reached strategy evaluation."),
     )
@@ -986,7 +1019,7 @@ def test_full_synthetic_lifecycle_from_powerup_to_day_lock(repo, capsys):
     session = worker.run_cycle()
     assert session.lifecycle_state is Mission04LifecycleState.SCANNING
     assert spot.calls == 1
-    assert spot.start_times == [datetime(2026, 12, 16, 9, 15, tzinfo=IST)]
+    assert spot.start_times == [datetime(2026, 11, 30, 9, 15, tzinfo=IST)]
 
     clock.value = datetime(2026, 12, 16, 14, 29, tzinfo=IST).astimezone(UTC)
     assert worker.run_cycle().lifecycle_state is Mission04LifecycleState.SCANNING
@@ -1045,9 +1078,11 @@ def test_restart_boundaries_never_replay_entry_after_cutoff(repo, restart_time):
     assert repo.get_trade_by_date(date(2026, 12, 16)) is None
 
 
-def test_post_close_recovery_squares_off_before_monitoring_gap_check():
+@pytest.mark.parametrize("fetch_crosses_close", [False, True])
+def test_post_close_recovery_squares_off_before_monitoring_gap_check(fetch_crosses_close):
     trading_date = date(2026, 12, 16)
-    decision_at = datetime(2026, 12, 16, 15, 0, tzinfo=IST).astimezone(UTC)
+    closed_at = datetime(2026, 12, 16, 15, 0, tzinfo=IST).astimezone(UTC)
+    decision_at = closed_at - timedelta(seconds=2) if fetch_crosses_close else closed_at
     entry_at = datetime(2026, 12, 16, 10, 0, tzinfo=IST).astimezone(UTC)
     trade = make_trade(trading_date=trading_date, entry_at=entry_at)
     contract = replace(trade.contract, master_fetched_at=decision_at)
@@ -1094,8 +1129,8 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check():
                 instrument=contract,
                 last_price=Decimal("25050.00"),
                 tick_size=Decimal("0.05"),
-                source_timestamp=decision_at,
-                received_at=decision_at,
+                source_timestamp=closed_at,
+                received_at=closed_at,
                 source="synthetic",
             )
 
@@ -1125,6 +1160,7 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check():
         decision_at=decision_at,
         lease=object(),
         policy=_policy(),
+        clock=lambda: closed_at,
     )
     assert result.status is MonitorStatus.EXITED
     assert repository.exit_command.reason.value == "SQUARE_OFF"

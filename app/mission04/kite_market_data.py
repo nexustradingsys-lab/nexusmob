@@ -350,9 +350,9 @@ class KiteReadOnlyMarketDataAdapter:
         require_aware(end_at, "end_at")
         if end_at < start_at:
             raise MarketDataMalformedError("Candle request end precedes its start.")
-        if end_at - start_at > timedelta(minutes=15 * 25):
+        if end_at - start_at > timedelta(days=17):
             raise MarketDataMalformedError(
-                "Candle request exceeds the fixed one-session safety bound."
+                "Candle request exceeds the fixed 16-day history safety bound."
             )
         master = self._require_fresh_metadata(reference_at=self._now())
         resolved_spot = self._resolve_spot(reference_at=self._now())

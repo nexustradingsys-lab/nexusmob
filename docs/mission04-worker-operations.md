@@ -24,6 +24,13 @@ Normal Compose startup therefore leaves it stopped.
   reviewed artifact for 2027. The existing provisional file does not authorize
   worker trading. The worker loads its calendar at startup; after a manual
   calendar update, restart the worker through the approved deployment process.
+- The indicator uses up to 16 calendar days of 15-minute spot history. Each
+  historical session and all its completed candles must pass calendar and
+  coverage checks; only today's consecutive completed pair may qualify an
+  entry. When this range crosses a year boundary, set
+  `MISSION04_PREVIOUS_CALENDAR_PATH` to the verified prior-year artifact in the
+  read-only mount for both the app and worker. Missing or unverified historical
+  calendars or candles block signals.
 - Provide `MISSION04_CONTRACT_METADATA_PATH` with the reviewed
   `deploy/contracts/mission04-operator-contracts.json` in the existing
   read-only mount. The operator must verify the expiry, lot size, and tick
@@ -88,9 +95,8 @@ docker compose \
   up -d mission04-paper-worker
 ```
 
-This command is provided for a future approved deployment; it has not been run.
-The current Compose-baseline mismatch and unresolved production prerequisites
-must be closed before invoking it.
+Use the approved deployment's image overlays as well, and review the effective
+Compose configuration before starting or recreating the worker.
 
 Stop the service with the same Compose files and profile:
 

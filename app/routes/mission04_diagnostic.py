@@ -123,6 +123,7 @@ async def mission04_market_data_diagnostic(request: Request) -> JSONResponse:
                 authentication_baseline_at=checked_at,
                 regular_session_source_reference=runtime.regular_session_source_reference,
                 freshness_policy=runtime.freshness_policy,
+                previous_calendar=runtime.previous_calendar,
             )
         )
         try:

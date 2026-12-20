@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import math
 from numbers import Real
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
-from app.mission04.candle_engine import NormalizedSpotCandle
+from app.mission04.candle_engine import NormalizedSpotCandle, TradingSessionWindow
 from app.mission04.models import require_aware
 
 
@@ -142,12 +142,14 @@ def dwma(values: Iterable[float | None], length: int = DWMA_LENGTH) -> tuple[flo
 
 def to_heikin_ashi(
     candles: Sequence[NormalizedSpotCandle],
+    *,
+    session_windows: Mapping[date, TradingSessionWindow] | None = None,
 ) -> tuple[HeikinAshiCandle, ...]:
     """Convert validated regular spot candles without modifying their source rows."""
     regular = tuple(candles)
     if any(not isinstance(candle, NormalizedSpotCandle) for candle in regular):
         raise StrategyDataError("Heikin Ashi conversion requires normalized spot candles.")
-    _validate_candle_sequence(regular)
+    _validate_candle_sequence(regular, session_windows=session_windows)
 
     result: list[HeikinAshiCandle] = []
     previous_open: float | None = None
@@ -190,6 +192,7 @@ def prepare_strategy_input(
     candles: Sequence[NormalizedSpotCandle],
     *,
     reference_at: datetime,
+    session_windows: Mapping[date, TradingSessionWindow] | None = None,
 ) -> PreparedStrategyInput:
     """Prepare completed Phase 5 spot candles for HA and DWMA(10) evaluation."""
     try:
@@ -200,7 +203,7 @@ def prepare_strategy_input(
     regular = tuple(candles)
     if any(not isinstance(candle, NormalizedSpotCandle) for candle in regular):
         raise StrategyDataError("Strategy input accepts only Phase 5 normalized spot candles.")
-    _validate_candle_sequence(regular)
+    _validate_candle_sequence(regular, session_windows=session_windows)
     for candle in regular:
         if candle.candle_close_at > reference_ist:
             raise StrategyDataError("Strategy input contains an incomplete spot candle.")
@@ -209,7 +212,7 @@ def prepare_strategy_input(
             and candle.source_timestamp.astimezone(_IST) > reference_ist
         ):
             raise StrategyDataError("Strategy input contains future-dated candle metadata.")
-    ha_candles = to_heikin_ashi(regular)
+    ha_candles = to_heikin_ashi(regular, session_windows=session_windows)
     dwma_values = dwma(
         (candle.close for candle in ha_candles),
         DWMA_LENGTH,
@@ -244,8 +247,13 @@ def _numeric_series(values: Iterable[float | None]) -> tuple[float | None, ...]:
     return tuple(normalized)
 
 
-def _validate_candle_sequence(candles: Sequence[NormalizedSpotCandle]) -> None:
+def _validate_candle_sequence(
+    candles: Sequence[NormalizedSpotCandle],
+    *,
+    session_windows: Mapping[date, TradingSessionWindow] | None = None,
+) -> None:
     previous: datetime | None = None
+    session_dates = sorted(session_windows) if session_windows is not None else []
     first_identity: tuple[int, str, str, str, str, str] | None = None
     for index, candle in enumerate(candles):
         if not isinstance(candle, NormalizedSpotCandle):
@@ -263,16 +271,36 @@ def _validate_candle_sequence(candles: Sequence[NormalizedSpotCandle]) -> None:
         elif identity != first_identity:
             raise StrategyDataError("Strategy candles contain mixed instrument identities.")
         open_at = candle.candle_open_at
+        if session_windows is not None:
+            window = session_windows.get(open_at.astimezone(_IST).date())
+            if (
+                window is None
+                or open_at < window.open_at
+                or candle.candle_close_at > window.close_at
+            ):
+                raise StrategyDataError("Strategy candle is outside its verified session.")
         if previous is not None and open_at <= previous:
             reason = "duplicate" if open_at == previous else "out-of-order"
             raise StrategyDataError(f"Strategy candles contain a {reason} timestamp.")
-        if previous is not None and (
-            open_at - previous != _CANDLE_DURATION
-            or open_at.astimezone(_IST).date() != previous.astimezone(_IST).date()
-        ):
-            raise StrategyDataError(
-                "Strategy candles contain a missing bar or a trading-session boundary."
-            )
+        if previous is not None:
+            previous_date = previous.astimezone(_IST).date()
+            current_date = open_at.astimezone(_IST).date()
+            if previous_date == current_date:
+                consecutive = open_at - previous == _CANDLE_DURATION
+            else:
+                consecutive = (
+                    session_windows is not None
+                    and previous_date in session_windows
+                    and current_date in session_windows
+                    and session_dates.index(previous_date) + 1
+                    == session_dates.index(current_date)
+                    and previous + _CANDLE_DURATION == session_windows[previous_date].close_at
+                    and open_at == session_windows[current_date].open_at
+                )
+            if not consecutive:
+                raise StrategyDataError(
+                    "Strategy candles contain a missing bar or an unverified trading-session boundary."
+                )
         local_open = open_at.astimezone(_IST)
         if (
             local_open.second != 0

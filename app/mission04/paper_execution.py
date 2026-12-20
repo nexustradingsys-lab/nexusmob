@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Protocol
+from typing import Callable, Protocol
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
@@ -208,6 +208,7 @@ def execute_paper_entry(
     decision_at: datetime,
     lease: WorkerLease,
     policy: PaperExecutionPolicy,
+    clock: Callable[[], datetime] | None = None,
 ) -> PaperEntryResult:
     require_aware(decision_at, "decision_at")
     if not isinstance(session_window, TradingSessionWindow):
@@ -347,19 +348,31 @@ def execute_paper_entry(
         spot_quote = spot_provider.fetch_latest_spot_quote(spot_instrument)
         if not isinstance(spot_quote, SpotQuote) or spot_quote.instrument != spot_instrument:
             raise MarketDataMalformedError("Spot quote identity does not match the validated index.")
+        quote = provider.fetch_futures_quote(existing_contract)
+        if clock is not None:
+            completed_at = clock()
+            require_aware(completed_at, "clock")
+            if completed_at < decision_at:
+                raise MarketDataMalformedError("Entry clock moved backwards.")
+            decision_at = completed_at
         spot_quote = require_fresh_quote(
             spot_quote,
             reference_at=decision_at,
             max_age=policy.quote_max_age,
             clock_skew=policy.quote_clock_skew,
         )
-        quote = provider.fetch_futures_quote(existing_contract)
         quote = require_fresh_futures_quote(
             quote,
             expected_instrument=existing_contract,
             reference_at=decision_at,
             max_age=policy.quote_max_age,
             clock_skew=policy.quote_clock_skew,
+        )
+        _validate_contract(
+            contract,
+            trading_date=stored_session.trading_date,
+            reference_at=decision_at,
+            max_age=policy.instrument_master_max_age,
         )
     except MarketDataUnavailableError:
         return _blocked(
@@ -394,6 +407,19 @@ def execute_paper_entry(
             reason=PaperEntryBlockReason.QUOTE_INVALID,
         )
 
+    local_decision = decision_at.astimezone(_IST)
+    if (
+        local_decision.date() != stored_session.trading_date
+        or local_decision >= session_window.close_at.astimezone(_IST)
+        or local_decision >= local_cutoff
+    ):
+        return _blocked(
+            repository,
+            session_id=stored_session.session_id,
+            signal_id=signal.signal_id,
+            decision_at=decision_at,
+            reason=PaperEntryBlockReason.OUTSIDE_ENTRY_WINDOW,
+        )
     if quote.last_price % quote.tick_size != 0:
         return _blocked(
             repository,

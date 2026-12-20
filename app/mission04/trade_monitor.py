@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Sequence
+from typing import Callable, Sequence
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
 
@@ -208,6 +208,7 @@ def monitor_open_trade(
     decision_at: datetime,
     lease: WorkerLease,
     policy: PaperExecutionPolicy,
+    clock: Callable[[], datetime] | None = None,
 ) -> MonitorResult:
     require_aware(decision_at, "decision_at")
     if not isinstance(policy, PaperExecutionPolicy):
@@ -290,6 +291,15 @@ def monitor_open_trade(
         )
     try:
         quote = provider.fetch_futures_quote(trade.contract)
+        if clock is not None:
+            completed_at = clock()
+            require_aware(completed_at, "clock")
+            if completed_at < decision_at:
+                raise ValueError("Monitor clock moved backwards.")
+            decision_at = completed_at
+            local_decision = decision_at.astimezone(_IST)
+            if local_decision.date() != trade.trading_date:
+                raise ValueError("Monitor clock moved outside the trading date.")
         quote = require_fresh_futures_quote(
             quote,
             expected_instrument=trade.contract,
@@ -433,13 +443,29 @@ def monitor_open_trade(
         spot_quote = spot_provider.fetch_latest_spot_quote(spot_instrument)
         if not isinstance(spot_quote, SpotQuote) or spot_quote.instrument != spot_instrument:
             raise ValueError("Spot quote identity does not match the validated index.")
+        if clock is not None:
+            completed_at = clock()
+            require_aware(completed_at, "clock")
+            if completed_at < decision_at:
+                raise ValueError("Monitor clock moved backwards.")
+            decision_at = completed_at
+            local_decision = decision_at.astimezone(_IST)
+            if local_decision.date() != trade.trading_date:
+                raise ValueError("Monitor clock moved outside the trading date.")
         spot_quote = require_fresh_quote(
             spot_quote,
             reference_at=decision_at,
             max_age=policy.quote_max_age,
             clock_skew=policy.quote_clock_skew,
         )
-    except (MarketDataError, ValueError):
+        quote = require_fresh_futures_quote(
+            quote,
+            expected_instrument=trade.contract,
+            reference_at=decision_at,
+            max_age=policy.quote_max_age,
+            clock_skew=policy.quote_clock_skew,
+        )
+    except (MarketDataError, FuturesQuoteError, ValueError):
         return _require_recovery(
             repository,
             trade,
@@ -447,6 +473,23 @@ def monitor_open_trade(
             lease=lease,
             reason="SPOT_QUOTE_UNVERIFIED",
         )
+
+    if local_decision.timetz().replace(tzinfo=None) < time(15, 0):
+        coverage_complete, coverage_reason, expected_count = _spot_coverage(
+            trade,
+            completed,
+            spot_candles,
+            session_window=session_window,
+            decision_at=decision_at,
+        )
+        if not coverage_complete:
+            return _require_recovery(
+                repository,
+                trade,
+                decision_at=decision_at,
+                lease=lease,
+                reason=coverage_reason,
+            )
 
     _record_market_observations(
         repository,

@@ -22,6 +22,7 @@ class Mission04ConfigurationError(ValueError):
 @dataclass(frozen=True)
 class Mission04RuntimeConfiguration:
     calendar: TradingCalendar
+    previous_calendar: TradingCalendar | None
     policy: KiteMarketDataPolicy
     freshness_policy: MasterFreshnessPolicy
     regular_session_source_reference: str
@@ -74,8 +75,18 @@ def load_runtime_configuration(
         execution=execution_policy,
     )
     calendar = TradingCalendar.from_file(calendar_path)
+    previous_calendar_value = os.getenv("MISSION04_PREVIOUS_CALENDAR_PATH", "").strip()
+    previous_calendar = None
+    if previous_calendar_value:
+        previous_calendar_path = Path(previous_calendar_value)
+        if not previous_calendar_path.is_file():
+            raise Mission04ConfigurationError(
+                "The configured previous-year Mission 04 calendar is unavailable."
+            )
+        previous_calendar = TradingCalendar.from_file(previous_calendar_path)
     return Mission04RuntimeConfiguration(
         calendar=calendar,
+        previous_calendar=previous_calendar,
         policy=policy,
         freshness_policy=freshness_policy,
         regular_session_source_reference=regular_session_source_reference,

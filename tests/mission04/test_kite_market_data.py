@@ -529,9 +529,9 @@ def test_malformed_candle_shape_and_history_bounds_fail_explicitly():
         adapter.fetch_historical_spot_candles(
             spot, start_at=NOW, end_at=NOW + timedelta(minutes=15)
         )
-    with pytest.raises(MarketDataMalformedError, match="one-session safety bound"):
+    with pytest.raises(MarketDataMalformedError, match="16-day history safety bound"):
         adapter.fetch_historical_spot_candles(
-            spot, start_at=NOW, end_at=NOW + timedelta(days=6)
+            spot, start_at=NOW, end_at=NOW + timedelta(days=17, seconds=1)
         )
 
 
@@ -871,13 +871,258 @@ def _diagnostic_calendar():
             "source_description": "Synthetic test calendar",
             "source_reference": "TEST-CALENDAR",
             "verified_at": "2026-12-21T08:00:00Z",
-            "effective_from": "2026-12-21",
+            "effective_from": "2026-12-05",
             "effective_to": "2026-12-21",
             "open_dates": ["2026-12-21"],
-            "closed_dates": [],
+            "closed_dates": [
+                (date(2026, 12, 5) + timedelta(days=index)).isoformat()
+                for index in range(16)
+                if (date(2026, 12, 5) + timedelta(days=index)).weekday() < 5
+            ],
             "special_sessions": [],
         },
     )
+
+
+def _early_session_history(now, calendars):
+    rows = []
+    first = now.date() - timedelta(days=16)
+    for offset in range(17):
+        day = first + timedelta(days=offset)
+        calendar = calendars[day.year]
+        if calendar.evaluate(day, checked_at=now).status.value != "OPEN":
+            continue
+        start = datetime.combine(day, datetime_time(9, 15), IST)
+        count = int((now - start).total_seconds() // 900) if day == now.date() else 25
+        for index in range(count):
+            rows.append({
+                "date": start + timedelta(minutes=15 * index),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "volume": 100,
+            })
+    rows[-3].update(open=100.0, high=100.0, low=60.0, close=100.0)
+    rows[-2].update(open=90.0, high=130.0, low=90.0, close=120.0)
+    rows[-1].update(open=110.0, high=120.0, low=100.0, close=115.0)
+    return rows
+
+
+def test_diagnostic_uses_previous_sessions_for_0945_current_day_signal(monkeypatch):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    now = datetime(2026, 12, 21, 9, 45, tzinfo=IST)
+    monkeypatch.setitem(globals(), "NOW", now)
+    calendar = TradingCalendar.from_file(
+        "data/mission04/nse_equity_derivatives_calendar_2026.json"
+    )
+    candles = _early_session_history(now, {2026: calendar})
+    clock = _Clock(now)
+    adapter, client, _, _ = _adapter(candles=candles, clock=clock)
+    original_fetch = client.historical_data
+
+    def delayed_fetch(*args):
+        result = original_fetch(*args)
+        clock.value += timedelta(seconds=2)
+        return result
+
+    client.historical_data = delayed_fetch
+    result = run_market_data_diagnostic(
+        adapter, calendar, clock=clock, checked_at=now,
+        authentication_baseline_at=now - timedelta(minutes=5),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=adapter.policy.master_freshness,
+    )
+
+    assert result.status == "VALIDATED"
+    assert result.candidate_signal["qualified"] is True
+    assert result.candidate_signal["direction"] == "LONG"
+    assert result.candle_validation["completed"] == len(candles)
+    assert len(candles) == 252
+    assert result.latest_completed_spot_candle["close_at"] == now.isoformat()
+    request = next(call for call in client.calls if call[0] == "historical_data")
+    assert request[2] == datetime(2026, 12, 5, 9, 15)
+    assert all(call[0] != "place_order" for call in client.calls)
+
+
+def test_worker_rechecks_entry_cutoff_after_slow_quote_requests(repo, monkeypatch):
+    from app.mission04.worker import AuthenticationStatus, Mission04Worker
+
+    now = datetime(2026, 12, 21, 14, 29, 55, tzinfo=IST)
+    monkeypatch.setitem(globals(), "NOW", now)
+    calendar = TradingCalendar.from_file(
+        "data/mission04/nse_equity_derivatives_calendar_2026.json"
+    )
+    clock = _Clock(now)
+    adapter, client, _, _ = _adapter(
+        candles=_early_session_history(now, {2026: calendar}), clock=clock
+    )
+    original_verify = adapter.verify
+
+    def authenticated_before_signal(reference_at):
+        status = original_verify(reference_at)
+        return AuthenticationStatus(
+            True, reference_at - timedelta(minutes=20), status.session_epoch
+        )
+
+    adapter.verify = authenticated_before_signal
+
+    def delayed_quote(key):
+        clock.value += timedelta(seconds=2)
+        token = SPOT_TOKEN if key == "NSE:NIFTY 50" else FUTURES_TOKEN
+        return {key: {
+            "last_price": 25000.0,
+            "instrument_token": token,
+            "exchange_timestamp": clock.value,
+        }}
+
+    client.quote = delayed_quote
+    original_fetch = client.historical_data
+
+    def delayed_fetch(*args):
+        result = original_fetch(*args)
+        clock.value += timedelta(seconds=2)
+        return result
+
+    client.historical_data = delayed_fetch
+    repo._clock = clock
+    worker = Mission04Worker(
+        repo, clock=clock, calendar=calendar, authentication=adapter,
+        spot_provider=adapter, futures_provider=adapter, instrument_metadata=adapter,
+        execution_policy=adapter.policy.execution,
+        master_freshness=adapter.policy.master_freshness,
+    )
+
+    worker.run_cycle()
+
+    assert clock.value.time() >= datetime_time(14, 30)
+    assert repo.get_trade_by_date(now.date()) is None
+
+
+@pytest.mark.parametrize("missing", ["previous_session", "previous_bar", "current_bar"])
+def test_diagnostic_rejects_missing_history_without_bridging(monkeypatch, missing):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    now = datetime(2026, 12, 21, 9, 45, tzinfo=IST)
+    monkeypatch.setitem(globals(), "NOW", now)
+    calendar = TradingCalendar.from_file(
+        "data/mission04/nse_equity_derivatives_calendar_2026.json"
+    )
+    candles = _early_session_history(now, {2026: calendar})
+    if missing == "previous_session":
+        candles = [row for row in candles if row["date"].date() != date(2026, 12, 18)]
+    elif missing == "previous_bar":
+        candles.pop(20)
+    else:
+        candles.pop()
+    clock = _Clock(now)
+    adapter, _, _, _ = _adapter(candles=candles, clock=clock)
+    result = run_market_data_diagnostic(
+        adapter, calendar, clock=clock, checked_at=now,
+        authentication_baseline_at=now - timedelta(minutes=5),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=adapter.policy.master_freshness,
+    )
+
+    assert result.status == "PARTIAL_OR_BLOCKED"
+    assert result.candidate_signal is None
+    assert any("coverage" in error.lower() for error in result.errors)
+
+
+def test_diagnostic_requires_verified_previous_year_calendar(monkeypatch):
+    from app.mission04.market_data_diagnostic import run_market_data_diagnostic
+
+    now = datetime(2027, 1, 4, 9, 45, tzinfo=IST)
+    monkeypatch.setitem(globals(), "NOW", now)
+    current = TradingCalendar.from_file(
+        "deploy/calendars/mission04-2027-operator-confirmed.json"
+    )
+    previous = TradingCalendar.from_file(
+        "data/mission04/nse_equity_derivatives_calendar_2026.json"
+    )
+    candles = _early_session_history(now, {2026: previous, 2027: current})
+    clock = _Clock(now)
+    adapter, _, _, _ = _adapter(candles=candles, clock=clock)
+    options = dict(
+        clock=clock, checked_at=now,
+        authentication_baseline_at=now - timedelta(minutes=5),
+        regular_session_source_reference="synthetic regular-hours source",
+        freshness_policy=adapter.policy.master_freshness,
+    )
+    blocked = run_market_data_diagnostic(adapter, current, **options)
+    assert blocked.status == "PARTIAL_OR_BLOCKED"
+    assert any("previous-year calendar" in error.lower() for error in blocked.errors)
+
+    allowed = run_market_data_diagnostic(
+        adapter, current, previous_calendar=previous, **options
+    )
+    assert allowed.status == "VALIDATED"
+    assert allowed.candidate_signal["qualified"] is True
+
+
+@pytest.mark.parametrize(("login_before", "expect_trade"), [(True, True), (False, False)])
+def test_worker_uses_history_for_current_day_pair_without_auth_replay(
+    repo, monkeypatch, login_before, expect_trade
+):
+    from app.mission04.models import Mission04LifecycleState
+    from app.mission04.worker import Mission04Worker
+
+    now = datetime(2026, 12, 21, 9, 45, tzinfo=IST)
+    monkeypatch.setitem(globals(), "NOW", now)
+    calendar = TradingCalendar.from_file(
+        "data/mission04/nse_equity_derivatives_calendar_2026.json"
+    )
+    candles = _early_session_history(now, {2026: calendar})
+    clock = _Clock(now - timedelta(minutes=5) if login_before else now)
+    adapter, client, _, _ = _adapter(candles=candles, clock=clock)
+
+    def quote(key):
+        client.calls.append(("quote", key))
+        clock.value += timedelta(seconds=2)
+        token = SPOT_TOKEN if key == "NSE:NIFTY 50" else FUTURES_TOKEN
+        return {key: {
+            "last_price": 25000.0,
+            "instrument_token": token,
+            "exchange_timestamp": clock.value - timedelta(seconds=2),
+        }}
+
+    client.quote = quote
+    original_fetch = client.historical_data
+
+    def delayed_fetch(*args):
+        result = [
+            row for row in original_fetch(*args)
+            if args[1] <= row["date"].replace(tzinfo=None) <= args[2]
+        ]
+        clock.value += timedelta(seconds=2)
+        return result
+
+    client.historical_data = delayed_fetch
+    repo._clock = clock
+    worker = Mission04Worker(
+        repo, clock=clock, calendar=calendar, authentication=adapter,
+        spot_provider=adapter, futures_provider=adapter, instrument_metadata=adapter,
+        execution_policy=adapter.policy.execution,
+        master_freshness=adapter.policy.master_freshness,
+    )
+    if login_before:
+        assert worker.run_cycle().lifecycle_state is Mission04LifecycleState.SESSION_ARMED
+        clock.value = now
+
+    session = worker.run_cycle()
+    trade = repo.get_trade_by_date(now.date())
+
+    assert (trade is not None) is expect_trade
+    if expect_trade:
+        assert session.lifecycle_state is Mission04LifecycleState.POSITION_OPEN
+        assert trade.entry_at >= now
+        clock.value = now + timedelta(seconds=30)
+        monitored = worker.run_cycle()
+        assert monitored.lifecycle_state is Mission04LifecycleState.POSITION_OPEN, monitored.reason
+    else:
+        assert session.lifecycle_state is Mission04LifecycleState.SCANNING
+    assert all(call[0] != "place_order" for call in client.calls)
 
 
 @pytest.mark.parametrize("missing", ["latest", "internal", "warmup"])

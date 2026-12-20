@@ -32,6 +32,7 @@ def test_worker_builder_starts_only_durable_lease_without_market_or_reminder_cal
     policy = _execution_policy()
     runtime = SimpleNamespace(
         calendar=calendar,
+        previous_calendar=None,
         policy=SimpleNamespace(execution=policy),
         freshness_policy=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
         contract_metadata_path=tmp_path / "contracts.json",

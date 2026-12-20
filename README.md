@@ -39,6 +39,12 @@ Quote freshness checks are unchanged. The 2027 calendar must be selected and
 deployed separately before use; see
 [worker operations](docs/mission04-worker-operations.md).
 
+Mission 04 warms its 15-minute spot Heikin Ashi and DWMA indicators with up to
+16 calendar days of verified, complete historical sessions. Only a consecutive
+pair from the current session can qualify an entry; missing history fails
+closed. Cross-year history additionally requires a verified previous-year
+calendar, as described in the worker guide.
+
 ## Local Development
 
 Requires Python 3.12 or 3.13.

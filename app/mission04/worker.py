@@ -12,10 +12,8 @@ from app.mission04.candle_engine import (
     CandleSelectionResult,
     TradingSessionWindow,
     normalize_batch,
-    require_complete_session_coverage,
     select_completed_candles,
 )
-from app.mission04.dwma_strategy import prepare_strategy_input
 from app.mission04.entry_engine import evaluate_latest_pair, persist_strategy_evaluation
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
@@ -44,6 +42,7 @@ from app.mission04.paper_execution import (
 )
 from app.mission04.repository import Mission04Repository
 from app.mission04.scheduler import Mission04Scheduler
+from app.mission04.strategy_history import load_strategy_history
 from app.mission04.trade_monitor import (
     MonitorStatus,
     monitor_open_trade,
@@ -130,6 +129,7 @@ class Mission04Worker:
         *,
         clock,
         calendar: TradingCalendar,
+        previous_calendar: TradingCalendar | None = None,
         authentication: AuthenticationReadiness,
         spot_provider: SpotMarketDataProvider,
         futures_provider: FuturesMarketDataProvider,
@@ -144,6 +144,7 @@ class Mission04Worker:
         self.repository = repository
         self.clock = clock
         self.calendar = calendar
+        self.previous_calendar = previous_calendar
         self.authentication = authentication
         self.spot_provider = spot_provider
         self.futures_provider = futures_provider
@@ -193,6 +194,8 @@ class Mission04Worker:
         try:
             self.start()
             while not stop_requested():
+                cycle_started_at = self.clock()
+                require_aware(cycle_started_at, "clock")
                 try:
                     self.run_cycle()
                     failures = 0
@@ -216,7 +219,7 @@ class Mission04Worker:
                 trading_date = self.trading_date()
                 trade = self.repository.get_trade_by_date(trading_date)
                 seconds = (
-                    30
+                    max(0.001, 30 - (self.clock() - cycle_started_at).total_seconds())
                     if trade is not None
                     and trade.state
                     in (TradeState.OPEN, TradeState.RECOVERY_REQUIRED)
@@ -642,6 +645,8 @@ class Mission04Worker:
                         window,
                         now,
                     )
+                now = self.clock()
+                require_aware(now, "clock")
             except (CandleEngineError, MarketDataError, RegistryResolutionError) as exc:
                 result = require_trade_recovery(
                     self.repository,
@@ -675,7 +680,10 @@ class Mission04Worker:
                 decision_at=now,
                 lease=lease,
                 policy=self.execution_policy,
+                clock=self.clock,
             )
+            now = self.clock()
+            require_aware(now, "clock")
             session = self.repository.get_session(session.session_id)
             if session is None:
                 raise WorkerRunError("Trading session disappeared during position monitoring.")
@@ -711,25 +719,15 @@ class Mission04Worker:
             reference_at=now,
             freshness_policy=self.master_freshness,
         )
-        spot_batch = self.spot_provider.fetch_historical_spot_candles(
-            registry.spot,
-            start_at=window.open_at,
-            end_at=now,
-            interval="15minute",
-        )
-        normalized = normalize_batch(spot_batch)
-        completed = select_completed_candles(
-            normalized,
-            reference_at=now,
-            session_windows=window,
-        )
         try:
-            require_complete_session_coverage(
-                normalized,
-                completed,
+            history = load_strategy_history(
+                self.spot_provider,
                 instrument=registry.spot,
+                calendar=self.calendar,
                 session_window=window,
-                reference_at=now,
+                requested_at=now,
+                clock=self.clock,
+                previous_calendar=self.previous_calendar,
             )
         except CandleEngineError as exc:
             return self._update_lifecycle(
@@ -738,12 +736,9 @@ class Mission04Worker:
                 now,
                 reason=str(exc),
             )
-        prepared = prepare_strategy_input(
-            completed.accepted,
-            reference_at=now,
-        )
+        now = history.evaluated_at
         evaluation = evaluate_latest_pair(
-            prepared,
+            history.prepared,
             auth_baseline_at=session.auth_baseline_at,
             evaluated_at=now,
             trading_cutoff_at=datetime.combine(trading_date, time(14, 30), _IST),
@@ -780,9 +775,15 @@ class Mission04Worker:
             decision_at=now,
             lease=lease,
             policy=self.execution_policy,
+            clock=self.clock,
         )
+        now = self.clock()
+        require_aware(now, "clock")
         current_trade = self.repository.get_trade_by_date(trading_date)
         if current_trade is not None:
+            session = self.repository.get_session(session.session_id)
+            if session is None:
+                raise WorkerRunError("Trading session disappeared after paper entry.")
             return self._update_lifecycle(
                 session,
                 Mission04LifecycleState.POSITION_OPEN,
@@ -815,7 +816,7 @@ class Mission04Worker:
         normalized = normalize_batch(batch)
         return select_completed_candles(
             normalized,
-            reference_at=now,
+            reference_at=self.clock(),
             session_windows=window,
         )
 

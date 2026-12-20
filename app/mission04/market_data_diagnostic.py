@@ -13,13 +13,10 @@ from zoneinfo import ZoneInfo
 from app.mission04.calendar import CalendarStatus, TradingCalendar
 from app.mission04.candle_engine import (
     CandleEngineError,
-    normalize_batch,
-    require_complete_session_coverage,
-    select_completed_candles,
     session_window_from_calendar,
 )
 from app.auth.zerodha import KiteAuthenticationError
-from app.mission04.dwma_strategy import DWMA_LENGTH, StrategyDataError, prepare_strategy_input
+from app.mission04.dwma_strategy import DWMA_LENGTH, StrategyDataError
 from app.mission04.entry_engine import StrategyEvaluation, evaluate_latest_pair
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
@@ -33,6 +30,7 @@ from app.mission04.kite_market_data import (
 from app.mission04.market_data import MarketDataError
 from app.mission04.models import SelectedFuturesContract, require_aware
 from app.mission04.paper_execution import FuturesQuoteError
+from app.mission04.strategy_history import load_strategy_history
 from app.mission04.worker import AuthenticationStatus
 
 
@@ -110,6 +108,7 @@ def run_market_data_diagnostic(
     authentication_baseline_at: datetime,
     regular_session_source_reference: str,
     freshness_policy: MasterFreshnessPolicy,
+    previous_calendar: TradingCalendar | None = None,
 ) -> MarketDataDiagnosticResult:
     """Fetch and validate data only; never persists or invokes paper execution."""
     require_aware(checked_at, "checked_at")
@@ -276,38 +275,24 @@ def run_market_data_diagnostic(
                 completed = None
                 normalized = None
             else:
-                batch = adapter.fetch_historical_spot_candles(
+                history = load_strategy_history(
+                    adapter,
                     registry.spot,
-                    start_at=window.open_at,
-                    end_at=candle_end_at,
-                )
-                evaluated_at = _read_clock(clock)
-                normalized = normalize_batch(
-                    batch,
-                    naive_timezone=adapter.policy.naive_timestamp_timezone,
-                )
-                completed = select_completed_candles(
-                    normalized,
-                    reference_at=evaluated_at,
-                    session_windows=window,
-                )
-                require_complete_session_coverage(
-                    normalized,
-                    completed,
-                    instrument=registry.spot,
+                    calendar,
                     session_window=window,
-                    reference_at=evaluated_at,
+                    requested_at=resolved_at,
+                    clock=clock,
+                    previous_calendar=previous_calendar,
                 )
+                evaluated_at = history.evaluated_at
+                normalized = history.normalized
+                completed = history.completed
                 if len(completed.accepted) < 2 * DWMA_LENGTH:
                     raise StrategyDataError(
                         "Insufficient completed spot candles for DWMA setup and confirmation."
                     )
-                prepared = prepare_strategy_input(
-                    completed.accepted,
-                    reference_at=evaluated_at,
-                )
                 evaluation = evaluate_latest_pair(
-                    prepared,
+                    history.prepared,
                     auth_baseline_at=authentication_baseline_at,
                     evaluated_at=evaluated_at,
                     trading_cutoff_at=datetime.combine(
