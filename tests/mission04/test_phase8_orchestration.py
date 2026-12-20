@@ -178,7 +178,7 @@ def _calendar_open() -> TradingCalendar:
         "closed_dates": [],
         "special_sessions": [],
     }
-    return TradingCalendar(artifact, max_age=timedelta(days=7))
+    return TradingCalendar(artifact)
 
 
 def test_scheduler_due_times_are_istanbul_and_deterministic():
@@ -265,7 +265,6 @@ def test_valid_session_suppresses_login_reminder(repo):
 
     calendar = TradingCalendar.from_file(
         Path("data/mission04/nse_trading_calendar_2027.json"),
-        max_age=timedelta(days=7),
     )
     reminder = Mission04Reminder(repo, calendar, RecordingDelivery())
 
@@ -293,7 +292,6 @@ def test_invalid_session_on_2027_trading_day_sends_due_reminder(repo):
 
     calendar = TradingCalendar.from_file(
         Path("data/mission04/nse_trading_calendar_2027.json"),
-        max_age=timedelta(days=7),
     )
     reminder = Mission04Reminder(repo, calendar, RecordingDelivery())
 
@@ -325,7 +323,6 @@ def test_reminder_suppresses_holidays_and_weekends(repo, trading_date):
 
     calendar = TradingCalendar.from_file(
         Path("data/mission04/nse_trading_calendar_2027.json"),
-        max_age=timedelta(days=7),
     )
     reminder = Mission04Reminder(repo, calendar, RecordingDelivery())
 
@@ -361,7 +358,6 @@ def test_worker_rejects_provisional_2027_open_calendar(repo):
     now = datetime(2027, 1, 25, 9, 20, tzinfo=IST).astimezone(UTC)
     provisional_calendar = TradingCalendar.from_file(
         "data/mission04/nse_trading_calendar_2027.json",
-        max_age=timedelta(days=7),
     )
     worker = Mission04Worker(
         repo,
@@ -383,26 +379,17 @@ def test_worker_rejects_provisional_2027_open_calendar(repo):
     assert session.reason == "Provisional operator-provided calendar is not trusted for trading."
 
 
-@pytest.mark.parametrize(
-    ("renewed", "expected"),
-    [
-        (False, Mission04LifecycleState.ERROR),
-        (True, Mission04LifecycleState.WAITING_FOR_AUTH),
-    ],
-)
-def test_worker_requires_fresh_2027_operator_confirmation(repo, renewed, expected):
+def test_worker_accepts_older_2027_operator_confirmation(repo):
     now = datetime(2027, 1, 25, 9, 20, tzinfo=IST).astimezone(UTC)
     artifact = json.loads(
         Path("deploy/calendars/mission04-2027-operator-confirmed.json").read_text(
             encoding="utf-8"
         )
     )
-    if renewed:
-        artifact["verified_at"] = (now - timedelta(hours=1)).isoformat()
     worker = Mission04Worker(
         repo,
         clock=_Clock(now),
-        calendar=TradingCalendar(artifact, max_age=timedelta(days=7)),
+        calendar=TradingCalendar(artifact),
         authentication=FakeAuthenticationReadiness(
             AuthenticationStatus(False, None, None)
         ),
@@ -413,7 +400,7 @@ def test_worker_requires_fresh_2027_operator_confirmation(repo, renewed, expecte
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
     )
 
-    assert worker.run_cycle().lifecycle_state is expected
+    assert worker.run_cycle().lifecycle_state is Mission04LifecycleState.WAITING_FOR_AUTH
 
 
 def test_worker_start_restart_does_not_create_duplicate_session(repo):

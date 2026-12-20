@@ -13,7 +13,6 @@ from app.mission04.paper_execution import PaperExecutionPolicy
 
 
 _MAX_KITE_REQUEST_TIMEOUT_SECONDS = 15
-_MAX_CALENDAR_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
 class Mission04ConfigurationError(ValueError):
@@ -55,14 +54,6 @@ def load_runtime_configuration(
             "The configured Mission 04 contract metadata file is unavailable."
         )
 
-    calendar_max_age_seconds = _positive_seconds(
-        "MISSION04_CALENDAR_MAX_AGE_SECONDS"
-    )
-    if calendar_max_age_seconds > _MAX_CALENDAR_AGE_SECONDS:
-        raise Mission04ConfigurationError(
-            "MISSION04_CALENDAR_MAX_AGE_SECONDS cannot exceed seven days."
-        )
-    calendar_max_age = timedelta(seconds=calendar_max_age_seconds)
     quote_max_age = timedelta(seconds=_positive_seconds("MISSION04_QUOTE_MAX_AGE_SECONDS"))
     quote_clock_skew = timedelta(
         seconds=_nonnegative_seconds("MISSION04_QUOTE_CLOCK_SKEW_SECONDS")
@@ -82,10 +73,7 @@ def load_runtime_configuration(
         master_freshness=freshness_policy,
         execution=execution_policy,
     )
-    calendar = TradingCalendar.from_file(
-        calendar_path,
-        max_age=calendar_max_age,
-    )
+    calendar = TradingCalendar.from_file(calendar_path)
     return Mission04RuntimeConfiguration(
         calendar=calendar,
         policy=policy,

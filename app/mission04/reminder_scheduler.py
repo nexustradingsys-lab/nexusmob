@@ -194,10 +194,9 @@ class Mission04ReminderScheduler:
         if not path.is_file():
             return TradingCalendar(
                 None,
-                max_age=timedelta(days=7),
                 load_error="calendar artifact is missing",
             )
-        return TradingCalendar.from_file(path, max_age=timedelta(days=7))
+        return TradingCalendar.from_file(path)
 
     async def _run(self) -> None:
         try:

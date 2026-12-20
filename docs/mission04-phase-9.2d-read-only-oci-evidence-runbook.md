@@ -1,5 +1,9 @@
 # Mission 04 Phase 9.2D — Read-only OCI Host Evidence Runbook
 
+**Historical runbook:** runtime settings and calendar-loader commands below
+describe the earlier release and may not apply to current source. See the
+[current runtime matrix](mission04-runtime-configuration-matrix.md).
+
 This runbook collects read-only evidence from the OCI host. It does not authorize deployment, service changes, a diagnostic request, or Kite access. The commands below have not been executed by Copilot.
 
 ## 1. Local source findings

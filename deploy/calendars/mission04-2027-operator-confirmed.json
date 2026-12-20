@@ -4,7 +4,7 @@
   "source_classification": "OPERATOR_CONFIRMED_NOT_NSE_VERIFIED",
   "calendar_year": 2027,
   "market_segment": "NSE_EQUITY_DERIVATIVES",
-  "source_description": "Operator confirmed the listed holidays, regular weekday hours 09:15-15:30 IST, weekends closed, and no known special sessions. These classifications are not independently verified NSE data and require periodic reconfirmation.",
+  "source_description": "Operator confirmed the listed holidays, regular weekday hours 09:15-15:30 IST, weekends closed, and no known special sessions. These classifications are not independently verified NSE data; the operator maintains them manually.",
   "source_reference": "Operator confirmation received in this session on 2026-12-20 (Asia/Kolkata).",
   "verified_at": "2026-12-20T22:59:15+05:30",
   "effective_from": "2027-01-01",

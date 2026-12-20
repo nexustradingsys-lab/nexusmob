@@ -28,7 +28,7 @@ def test_worker_builder_starts_only_durable_lease_without_market_or_reminder_cal
 ):
     from app.mission04 import __main__ as mission_main
 
-    calendar = TradingCalendar(None, max_age=timedelta(days=7))
+    calendar = TradingCalendar(None)
     policy = _execution_policy()
     runtime = SimpleNamespace(
         calendar=calendar,

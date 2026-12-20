@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timezone
 from enum import Enum
 import json
 from pathlib import Path
@@ -71,25 +71,21 @@ class TradingCalendar:
         self,
         artifact: object | None,
         *,
-        max_age: timedelta,
         load_error: str | None = None,
     ) -> None:
-        if max_age <= timedelta(0):
-            raise ValueError("max_age must be a positive timedelta.")
         self._artifact = artifact
-        self._max_age = max_age
         self._load_error = load_error
 
     @classmethod
-    def from_file(cls, path: str | Path, *, max_age: timedelta) -> TradingCalendar:
+    def from_file(cls, path: str | Path) -> TradingCalendar:
         try:
             with Path(path).open("r", encoding="utf-8") as artifact_file:
                 artifact = json.load(artifact_file)
         except FileNotFoundError:
-            return cls(None, max_age=max_age, load_error="calendar artifact is missing")
+            return cls(None, load_error="calendar artifact is missing")
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            return cls(None, max_age=max_age, load_error=f"calendar artifact cannot be read: {exc}")
-        return cls(artifact, max_age=max_age)
+            return cls(None, load_error=f"calendar artifact cannot be read: {exc}")
+        return cls(artifact)
 
     def evaluate(self, trading_date: date, *, checked_at: datetime) -> CalendarResult:
         if not isinstance(trading_date, date) or isinstance(trading_date, datetime):
@@ -113,13 +109,10 @@ class TradingCalendar:
 
         checked_utc = checked_at.astimezone(timezone.utc)
         verified_utc = artifact.verified_at.astimezone(timezone.utc)
-        age = checked_utc - verified_utc
-        if age < timedelta(0):
+        if verified_utc > checked_utc:
             return self._unverified(
                 trading_date, "calendar verification timestamp is in the future", artifact.version
             )
-        if age > self._max_age:
-            return self._unverified(trading_date, "calendar artifact is stale", artifact.version)
         if artifact.market_segment != _EXPECTED_MARKET_SEGMENT:
             return self._unverified(
                 trading_date, "calendar artifact is for the wrong market segment", artifact.version
@@ -484,10 +477,7 @@ def is_trading_day(
             reference_at = checked_at or datetime.now(timezone.utc)
             if not isinstance(reference_at, datetime) or not _is_aware(reference_at):
                 return False
-            result = TradingCalendar(
-                artifact,
-                max_age=timedelta(days=7),
-            ).evaluate(trading_date, checked_at=reference_at)
+            result = TradingCalendar(artifact).evaluate(trading_date, checked_at=reference_at)
             return result.status is CalendarStatus.OPEN
         calendar = _parse_simple_artifact(artifact)
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, ZoneInfoNotFoundError):

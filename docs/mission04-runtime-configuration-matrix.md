@@ -12,7 +12,6 @@ artifact, deployment, or worker startup.
 |---|---|---|
 | `MISSION04_DATABASE_PATH` | Non-empty database path. The parent directory must exist and be writable by the worker; use the persistent analysis volume. | The existing deployment layout specifies `/var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3`. Confirm the mounted path and access rights as part of a separately approved deployment. |
 | `MISSION04_CALENDAR_PATH` | Non-empty path to a readable, valid calendar artifact. | Operator must select an approved NSE calendar artifact and read-only mount. A candidate remains unapproved and must not replace the existing approved artifact without recorded approval. |
-| `MISSION04_CALENDAR_MAX_AGE_SECONDS` | Positive integer, maximum `604800` seconds (7 days). | Seven days is the code-enforced ceiling, not an approved freshness choice. Operator must approve the actual value and amendment-review process. |
 | `MISSION04_CONTRACT_METADATA_PATH` | Path to a small, readable operator-supplied contract file. | Supply the reviewed file through the existing read-only calendar mount. Missing, malformed, future-dated, or expired selected contract data fails closed. |
 | `MISSION04_QUOTE_MAX_AGE_SECONDS` | Positive integer seconds. Applied to spot and futures quotes. Stale and future-dated quotes are rejected using the clock-skew allowance. | The worker checks futures CMP every 30 seconds, which is an architectural cadence, not proof that a 30-second source-age threshold is safe. Validate observed Kite timestamps and approve the value. |
 | `MISSION04_QUOTE_CLOCK_SKEW_SECONDS` | Non-negative integer seconds. | Must be approved against host time-synchronization evidence and observed API timestamps. No production value is currently approved. |
@@ -33,9 +32,9 @@ production `.env` patch.
 | Futures identity and sizing | Validate the exact approved symbol, NFO exchange/segment, FUT type, expiry, lot size, and tick size from the small operator-supplied file. Per operator approval, entries remain valid until contract expiry without periodic age checks; the operator must update the file when exchange details change. A targeted Kite quote supplies and checks the token. No catalogue or symbol fallback is used. |
 | Candle timestamp semantics | Adapter accepts the verified candle-open timestamp convention. API source timestamps retain their timezone information; internal timestamps normalize to aware Asia/Kolkata values. Naive source timestamps are rejected; there is no timezone fallback setting. |
 | Indicator history | Only 15-minute spot candles are used. Warm-up is bounded by the current trading session and requires the completed source candles needed for DWMA(10); no broad maximum-history environment setting remains. Missing intervals are not bridged. |
-| Calendar role | The calendar validates trading days, holidays, special sessions, session boundaries, and the trading window. It does not select futures contracts. |
+| Calendar role | The calendar validates trading days, holidays, special sessions, session boundaries, and the trading window. It does not select futures contracts. There is no calendar age limit; the operator reviews and updates the artifact manually. Missing, malformed, future-dated, out-of-range, or unclassified dates still fail closed. |
 
-The removed `MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS`,
+The removed `MISSION04_CALENDAR_MAX_AGE_SECONDS`, `MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS`,
 `MISSION04_PRICE_TICK`, `MISSION04_MAX_HISTORY_RANGE_SECONDS`, `MISSION04_MASTER_MAX_AGE_SECONDS`,
 `MISSION04_CANDLE_TIMESTAMP_SEMANTICS`, and
 `MISSION04_NAIVE_TIMESTAMP_TIMEZONE` variables must not be reintroduced to

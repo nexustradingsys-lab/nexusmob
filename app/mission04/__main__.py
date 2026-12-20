@@ -97,10 +97,7 @@ def main() -> int:
         print("Mission 04 reminder requires --date YYYY-MM-DD.")
         return 2
     trading_date = datetime.strptime(args.date, "%Y-%m-%d").date()
-    calendar = TradingCalendar.from_file(
-        args.calendar,
-        max_age=timedelta(days=7),
-    )
+    calendar = TradingCalendar.from_file(args.calendar)
     checked_at = datetime.now(timezone.utc)
     lease = repository.acquire_worker_lease(
         args.owner or "mission04-reminder",

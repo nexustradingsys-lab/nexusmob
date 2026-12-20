@@ -96,7 +96,6 @@ def _configure_runtime(monkeypatch, tmp_path: Path) -> None:
     values = {
         "MISSION04_CALENDAR_PATH": str(calendar_path),
         "MISSION04_CONTRACT_METADATA_PATH": str(calendar_path),
-        "MISSION04_CALENDAR_MAX_AGE_SECONDS": "604800",
         "MISSION04_MASTER_MAX_AGE_SECONDS": "3600",
         "MISSION04_QUOTE_MAX_AGE_SECONDS": "30",
         "MISSION04_QUOTE_CLOCK_SKEW_SECONDS": "1",
@@ -152,18 +151,16 @@ def test_runtime_configuration_uses_operator_contract_validity_without_age_limit
     assert runtime.policy.execution.instrument_master_max_age is None
 
 
-def test_runtime_configuration_never_extends_calendar_freshness_past_seven_days(
+def test_runtime_configuration_does_not_require_calendar_age_limit(
     monkeypatch, tmp_path
 ):
     _configure_operator(monkeypatch)
     _configure_runtime(monkeypatch, tmp_path)
-    monkeypatch.setenv("MISSION04_CALENDAR_MAX_AGE_SECONDS", "604801")
+    monkeypatch.delenv("MISSION04_CALENDAR_MAX_AGE_SECONDS", raising=False)
 
-    with pytest.raises(
-        mission04_diagnostic.DiagnosticConfigurationError,
-        match="cannot exceed seven days",
-    ):
-        mission04_diagnostic._runtime_configuration()
+    runtime = mission04_diagnostic._runtime_configuration()
+
+    assert runtime.calendar is not None
 
 
 def _diagnostic_result() -> MarketDataDiagnosticResult:

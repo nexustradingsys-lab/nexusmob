@@ -877,7 +877,6 @@ def _diagnostic_calendar():
             "closed_dates": [],
             "special_sessions": [],
         },
-        max_age=timedelta(days=7),
     )
 
 

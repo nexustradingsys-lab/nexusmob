@@ -136,6 +136,25 @@ def test_2026_open_day_legacy_calendar_delivers_reminder(tmp_path):
     assert delivery.messages[0].calendar_status.value == "OPEN"
 
 
+def test_reminder_uses_older_operator_calendar_without_age_expiry(tmp_path):
+    now = datetime(2026, 12, 28, 9, 10, tzinfo=IST).astimezone(timezone.utc)
+    calendar_dir = tmp_path / "calendars"
+    calendar_dir.mkdir()
+    calendar_dir.joinpath("nse_equity_derivatives_calendar_2026.json").write_text(
+        Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    delivery = _Delivery()
+    service, _, _ = _scheduler(
+        tmp_path, now=now, delivery=delivery, calendar_dir=calendar_dir
+    )
+
+    assert asyncio.run(service.evaluate_once()) is True
+    assert delivery.messages[0].calendar_status.value == "OPEN"
+
+
 def test_2026_operator_confirmed_open_day_reminder_reports_provenance(tmp_path):
     now = datetime(2026, 12, 21, 9, 10, tzinfo=IST).astimezone(timezone.utc)
     calendar_dir = tmp_path / "calendars"

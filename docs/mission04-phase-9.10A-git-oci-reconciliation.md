@@ -1,5 +1,8 @@
 # Mission 04 — Phase 9.10A: GitHub, Local and OCI Reconciliation
 
+**Historical audit:** calendar-age requirements below are superseded by the
+[current runtime matrix](mission04-runtime-configuration-matrix.md).
+
 **Audit date:** 2026-12-17
 **Scope:** Read-only comparison of local Git/worktree, public GitHub history, Mission 04 artifacts, and the most recent read-only OCI evidence. No deployment, build, container restart, production configuration change, authentication request, Telegram delivery, database change, trade-worker startup, commit, or push was performed.
 

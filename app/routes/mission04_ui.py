@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import logging
@@ -16,7 +16,6 @@ router = APIRouter(prefix="/api/mission04", tags=["mission04 dashboard"])
 IST = ZoneInfo("Asia/Kolkata")
 logger = logging.getLogger(__name__)
 _CALENDAR_DIR = Path(__file__).resolve().parents[2] / "data" / "mission04"
-_CALENDAR_MAX_AGE = timedelta(days=7)
 _CALENDAR_2026_SOURCE_CLASSIFICATION = (
     "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
 )
@@ -37,7 +36,7 @@ def _calendar_result(
         path = _CALENDAR_DIR / f"nse_trading_calendar_{trading_date.year}.json"
     if not path.is_file():
         return None
-    calendar = TradingCalendar.from_file(path, max_age=_CALENDAR_MAX_AGE)
+    calendar = TradingCalendar.from_file(path)
     return calendar.evaluate(trading_date, checked_at=checked_at)
 
 

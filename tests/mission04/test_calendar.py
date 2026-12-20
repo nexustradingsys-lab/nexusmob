@@ -40,8 +40,8 @@ def _artifact(**overrides):
     return value
 
 
-def _calendar(artifact=None, *, max_age=timedelta(days=365)):
-    return TradingCalendar(_artifact() if artifact is None else artifact, max_age=max_age)
+def _calendar(artifact=None):
+    return TradingCalendar(_artifact() if artifact is None else artifact)
 
 
 def _checked_at(day=7):
@@ -80,9 +80,7 @@ def test_verified_special_session_exposes_ist_hours():
 
 
 def test_missing_calendar_artifact_is_unverified(tmp_path):
-    calendar = TradingCalendar.from_file(
-        tmp_path / "not-present.json", max_age=timedelta(days=30)
-    )
+    calendar = TradingCalendar.from_file(tmp_path / "not-present.json")
 
     result = calendar.evaluate(date(2030, 1, 7), checked_at=_checked_at())
 
@@ -108,7 +106,7 @@ def test_malformed_calendar_artifact_is_unverified(artifact):
 def test_malformed_calendar_file_is_unverified(tmp_path):
     path = tmp_path / "calendar.json"
     path.write_text("{bad json", encoding="utf-8")
-    calendar = TradingCalendar.from_file(path, max_age=timedelta(days=30))
+    calendar = TradingCalendar.from_file(path)
 
     result = calendar.evaluate(date(2030, 1, 7), checked_at=_checked_at())
 
@@ -127,14 +125,19 @@ def test_missing_required_verification_metadata_is_unverified(field):
     assert "malformed" in result.reason
 
 
-def test_stale_calendar_artifact_is_unverified():
+def test_older_calendar_artifact_remains_valid_without_periodic_review():
     artifact = _artifact(verified_at="2029-01-01T00:00:00+00:00")
-    result = _calendar(artifact, max_age=timedelta(days=30)).evaluate(
-        date(2030, 1, 7), checked_at=_checked_at()
-    )
+    result = _calendar(artifact).evaluate(date(2030, 1, 7), checked_at=_checked_at())
+
+    assert result.status is CalendarStatus.OPEN
+
+
+def test_future_calendar_verification_timestamp_remains_unverified():
+    artifact = _artifact(verified_at="2030-01-08T00:00:00+00:00")
+    result = _calendar(artifact).evaluate(date(2030, 1, 7), checked_at=_checked_at())
 
     assert result.status is CalendarStatus.UNVERIFIED
-    assert "stale" in result.reason
+    assert "future" in result.reason
 
 
 def test_date_outside_effective_range_is_unverified():
@@ -250,7 +253,7 @@ def test_2026_operator_confirmed_open_day_preserves_calendar_dates_and_provenanc
         )
     )
     checked_at = datetime.fromisoformat(artifact["verified_at"]) + timedelta(minutes=1)
-    calendar = TradingCalendar(artifact, max_age=timedelta(days=7))
+    calendar = TradingCalendar(artifact)
 
     assert artifact["source_classification"] == (
         "HISTORICAL_NSE_OFFICIAL_OPERATOR_INSTRUCTED_REMAINDER"
@@ -314,14 +317,14 @@ def test_invalid_operator_confirmation_fails_calendar_closed(tmp_path, confirmat
     )
     checked_at = datetime.fromisoformat(artifact["verified_at"]) + timedelta(minutes=1)
     artifact["operator_confirmations"] = [confirmation]
-    calendar = TradingCalendar(artifact, max_age=timedelta(days=7))
+    calendar = TradingCalendar(artifact)
 
     result = calendar.evaluate(date(2026, 12, 21), checked_at=checked_at)
 
     assert result.status is CalendarStatus.UNVERIFIED
 
 
-def test_2026_legacy_calendar_stale_artifact_fails_closed(tmp_path):
+def test_2026_legacy_calendar_does_not_expire_after_seven_days(tmp_path):
     checked_at = datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
     artifact = json.loads(
         Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(
@@ -337,7 +340,7 @@ def test_2026_legacy_calendar_stale_artifact_fails_closed(tmp_path):
         date(2026, 12, 17),
         calendar_dir=tmp_path,
         checked_at=checked_at,
-    ) is False
+    ) is True
 
 
 @pytest.mark.parametrize(
@@ -380,7 +383,6 @@ def test_missing_2027_year_coverage_fails_closed(tmp_path):
 def test_2027_simple_calendar_is_loaded_by_trading_calendar():
     calendar = TradingCalendar.from_file(
         "data/mission04/nse_trading_calendar_2027.json",
-        max_age=timedelta(days=7),
     )
     checked_at = datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc)
 
@@ -394,7 +396,7 @@ def test_2027_simple_calendar_is_loaded_by_trading_calendar():
     assert weekend_result.status is CalendarStatus.CLOSED
 
 
-def test_confirmed_2027_artifact_matches_operator_calendar_and_fails_when_stale():
+def test_confirmed_2027_artifact_matches_operator_calendar_without_age_expiry():
     artifact = json.loads(
         Path("deploy/calendars/mission04-2027-operator-confirmed.json").read_text(
             encoding="utf-8"
@@ -417,17 +419,16 @@ def test_confirmed_2027_artifact_matches_operator_calendar_and_fails_when_stale(
     assert artifact["special_sessions"] == []
 
     verified_at = datetime.fromisoformat(artifact["verified_at"])
-    calendar = TradingCalendar(artifact, max_age=timedelta(days=7))
+    calendar = TradingCalendar(artifact)
     confirmed = calendar.evaluate(date(2027, 1, 25), checked_at=verified_at)
     assert confirmed.status is CalendarStatus.OPEN
     assert confirmed.provisional is False
     assert calendar.evaluate(date(2027, 1, 26), checked_at=verified_at).status is CalendarStatus.CLOSED
     assert calendar.evaluate(date(2027, 1, 30), checked_at=verified_at).status is CalendarStatus.CLOSED
-    stale = calendar.evaluate(
+    later = calendar.evaluate(
         date(2027, 1, 25), checked_at=verified_at + timedelta(days=7, seconds=1)
     )
-    assert stale.status is CalendarStatus.UNVERIFIED
-    assert "stale" in stale.reason
+    assert later.status is CalendarStatus.OPEN
 
 
 def test_2027_calendar_has_exactly_the_ten_operator_holidays_and_requested_dates():
@@ -451,7 +452,6 @@ def test_2027_calendar_has_exactly_the_ten_operator_holidays_and_requested_dates
     }
     calendar = TradingCalendar.from_file(
         "data/mission04/nse_trading_calendar_2027.json",
-        max_age=timedelta(days=7),
     )
     checked_at = datetime(2027, 1, 25, 8, 0, tzinfo=timezone.utc)
 
@@ -477,7 +477,7 @@ def test_2027_calendar_has_exactly_the_ten_operator_holidays_and_requested_dates
 def test_malformed_simple_calendar_fails_closed(tmp_path, payload):
     path = tmp_path / "nse_trading_calendar_2027.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
-    calendar = TradingCalendar.from_file(path, max_age=timedelta(days=7))
+    calendar = TradingCalendar.from_file(path)
 
     result = calendar.evaluate(
         date(2027, 1, 25),

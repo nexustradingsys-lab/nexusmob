@@ -15,7 +15,6 @@ services:
       MISSION04_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3
       MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
       MISSION04_CONTRACT_METADATA_PATH: /opt/nexus-mobile/data/mission04/mission04-operator-contracts.json
-      MISSION04_CALENDAR_MAX_AGE_SECONDS: "${MISSION04_CALENDAR_MAX_AGE_SECONDS:?Set the approved calendar age limit}"
       MISSION04_QUOTE_MAX_AGE_SECONDS: "${MISSION04_QUOTE_MAX_AGE_SECONDS:?Set the approved quote age limit}"
       MISSION04_QUOTE_CLOCK_SKEW_SECONDS: "${MISSION04_QUOTE_CLOCK_SKEW_SECONDS:?Set the approved quote clock-skew limit}"
       MISSION04_REGULAR_SESSION_SOURCE_REFERENCE: "${MISSION04_REGULAR_SESSION_SOURCE_REFERENCE:?Set the verified regular-session source}"

@@ -29,6 +29,16 @@ Each scanner service UUID has its own `intraday/runs/<uuid>/` directory and pers
 
 The shared canonical Intraday scanner qualifies LONG candidates with a strict HA body crossover above DWMA(10), followed by an immediately consecutive completed candle closing above the setup HA high. SHORT candidates use the strict reverse: setup HA open above DWMA(10), setup HA close below it, and the next completed candle closing below the setup HA low. Both directions reuse the same normalized 15-minute history, indicator context, Asia/Kolkata completion boundary, and archive/API pipeline. Direction and positive-magnitude breakout metrics are additive; legacy directionless rows are marked LONG only when their original Long pair can be verified from archived candle fields.
 
+## Mission 04 calendar
+
+The paper-only Mission 04 worker uses an operator-maintained annual trading
+calendar. Calendar verification does not expire after seven days; the operator
+reviews and updates the calendar when needed. Missing, malformed, future-dated,
+wrong-year, out-of-range, and unclassified calendar data still fails closed.
+Quote freshness checks are unchanged. The 2027 calendar must be selected and
+deployed separately before use; see
+[worker operations](docs/mission04-worker-operations.md).
+
 ## Local Development
 
 Requires Python 3.12 or 3.13.

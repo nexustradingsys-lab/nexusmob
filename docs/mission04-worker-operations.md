@@ -11,18 +11,19 @@ Normal Compose startup therefore leaves it stopped.
   SQLite database at
   `/var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3` on the
   existing persistent `analysis-runs` volume.
-- Mount the operator-approved calendar artifact read-only. Calendar freshness
-  must be a positive integer no greater than seven days; the actual threshold
-  and artifact require operator approval. Do not use an unapproved candidate.
+- Mount the operator-approved calendar artifact read-only. There is no
+  automatic calendar-age expiry; the operator is responsible for reviewing and
+  updating it when needed. Do not use an unapproved candidate.
   The 2027 operator-confirmed artifact is
   `deploy/calendars/mission04-2027-operator-confirmed.json`: it records the
   supplied holidays, weekday 09:15-15:30 IST hours, closed weekends, and no
   known special sessions. It is not independently NSE-verified. Its
-  confirmation is dated 2026-12-20 and must be reconfirmed before it becomes
-  stale; never update its timestamp without an actual review. The deployment
+  confirmation is dated 2026-12-20; never update its timestamp without an
+  actual review. The deployment
   calendar mount and `MISSION04_CALENDAR_PATH` must be configured to use the
   reviewed artifact for 2027. The existing provisional file does not authorize
-  worker trading.
+  worker trading. The worker loads its calendar at startup; after a manual
+  calendar update, restart the worker through the approved deployment process.
 - Provide `MISSION04_CONTRACT_METADATA_PATH` with the reviewed
   `deploy/contracts/mission04-operator-contracts.json` in the existing
   read-only mount. The operator must verify the expiry, lot size, and tick
@@ -34,7 +35,7 @@ Normal Compose startup therefore leaves it stopped.
   place an open trade in recovery. Write a complete reviewed replacement to
   a temporary file in the same directory and atomically rename it into place;
   never edit the live file in place.
-- Configure the required metadata/quote freshness limits, clock-skew
+- Configure the required quote freshness limit, clock-skew
   allowance, and regular-session source reference. Existing production
   approvals still apply.
 - Futures selection uses the explicit IST-based allowlist in
