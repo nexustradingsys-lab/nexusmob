@@ -665,6 +665,7 @@ class Mission04Worker:
                 registry.futures,
                 self.futures_provider,
                 spot_instrument=registry.spot,
+                spot_provider=self.spot_provider,
                 spot_candles=spot_selection,
                 session_window=window,
                 decision_at=now,
@@ -708,7 +709,7 @@ class Mission04Worker:
         )
         spot_batch = self.spot_provider.fetch_historical_spot_candles(
             registry.spot,
-            start_at=datetime.combine(trading_date, time(9, 45), _IST),
+            start_at=window.open_at,
             end_at=now,
             interval="15minute",
         )
@@ -754,6 +755,8 @@ class Mission04Worker:
             signal,
             registry.futures,
             self.futures_provider,
+            spot_instrument=registry.spot,
+            spot_provider=self.spot_provider,
             session_window=window,
             decision_at=now,
             lease=lease,

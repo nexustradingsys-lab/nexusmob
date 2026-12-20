@@ -17,9 +17,8 @@ from app.mission04.runtime_configuration import Mission04ConfigurationError
 
 def _execution_policy() -> PaperExecutionPolicy:
     return PaperExecutionPolicy(
-        futures_quote_max_age=timedelta(seconds=30),
+        quote_max_age=timedelta(seconds=30),
         instrument_master_max_age=timedelta(hours=1),
-        price_tick=Decimal("0.05"),
         quote_clock_skew=timedelta(seconds=1),
     )
 

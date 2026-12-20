@@ -6,9 +6,11 @@ from enum import Enum
 import json
 import math
 from typing import Any, Mapping, TypeAlias
+from zoneinfo import ZoneInfo
 
 
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+_IST = ZoneInfo("Asia/Kolkata")
 
 
 class SessionState(str, Enum):
@@ -150,6 +152,9 @@ class SelectedFuturesContract:
             raise ValueError("Selected contract must identify the NIFTY futures underlying.")
         _require_date(self.expiry, "expiry")
         require_aware(self.master_fetched_at, "master_fetched_at")
+        object.__setattr__(
+            self, "master_fetched_at", self.master_fetched_at.astimezone(_IST)
+        )
 
 
 @dataclass(frozen=True)
@@ -206,16 +211,21 @@ class SpotCandle:
     volume: float | None
     source: str
     received_at: datetime
+    api_timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
         _required_text(self.candle_id, "candle_id")
         _required_text(self.source, "source")
-        if self.instrument_token <= 0:
-            raise ValueError("instrument_token must be positive.")
+        if self.instrument_token != 256265:
+            raise ValueError("Mission 04 candles require the NIFTY 50 spot token 256265.")
         if self.interval != "15minute":
             raise ValueError("Mission 04 candles must use the 15minute interval.")
         require_aware(self.candle_open_at, "candle_open_at")
         require_aware(self.received_at, "received_at")
+        object.__setattr__(self, "candle_open_at", self.candle_open_at.astimezone(_IST))
+        object.__setattr__(self, "received_at", self.received_at.astimezone(_IST))
+        if self.api_timestamp is not None:
+            require_aware(self.api_timestamp, "api_timestamp")
         _validate_ohlc(self.open, self.high, self.low, self.close)
         if self.volume is not None and (not math.isfinite(self.volume) or self.volume < 0):
             raise ValueError("volume must be finite and non-negative.")
@@ -261,6 +271,9 @@ class Signal:
             raise TypeError("direction must be a Direction.")
         for name in ("candle_a_open_at", "candle_b_open_at", "opportunity_at", "created_at"):
             require_aware(getattr(self, name), name)
+            object.__setattr__(
+                self, name, getattr(self, name).astimezone(_IST)
+            )
         if self.candle_b_open_at - self.candle_a_open_at != timedelta(minutes=15):
             raise ValueError("Signal candles must be consecutive 15-minute bars.")
         if self.opportunity_at - self.candle_b_open_at != timedelta(minutes=15):
@@ -287,6 +300,8 @@ class PaperTrade:
     version: int
     created_at: datetime
     updated_at: datetime
+    target_basis: str = "FUTURES"
+    spot_entry_price: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("trade_id", "session_id", "signal_id"):
@@ -300,12 +315,27 @@ class PaperTrade:
             raise ValueError("Paper trade quantity must equal the recorded one-lot size.")
         _finite_positive(self.entry_price, "entry_price")
         _finite_positive(self.target_price, "target_price")
-        expected_target = self.entry_price + 100 if self.direction is Direction.LONG else self.entry_price - 100
+        if self.target_basis not in {"FUTURES", "SPOT"}:
+            raise ValueError("target_basis must identify the target's price source.")
+        if self.target_basis == "SPOT":
+            if self.spot_entry_price is None:
+                raise ValueError("Spot-based targets require the spot entry reference price.")
+            _finite_positive(self.spot_entry_price, "spot_entry_price")
+            target_reference = self.spot_entry_price
+        else:
+            if self.spot_entry_price is not None:
+                raise ValueError("Legacy futures-based targets cannot contain a spot reference.")
+            target_reference = self.entry_price
+        expected_target = (
+            target_reference + 100
+            if self.direction is Direction.LONG
+            else target_reference - 100
+        )
         if not math.isclose(self.target_price, expected_target, rel_tol=0, abs_tol=1e-9):
-            raise ValueError("target_price must be exactly 100 futures points from entry.")
-        require_aware(self.entry_at, "entry_at")
-        require_aware(self.created_at, "created_at")
-        require_aware(self.updated_at, "updated_at")
+            raise ValueError("target_price must be exactly 100 points from its declared basis.")
+        for name in ("entry_at", "created_at", "updated_at"):
+            require_aware(getattr(self, name), name)
+            object.__setattr__(self, name, getattr(self, name).astimezone(_IST))
         exit_fields = (self.exit_price, self.exit_at, self.exit_reason)
         if self.state in (TradeState.OPEN, TradeState.RECOVERY_REQUIRED):
             if any(value is not None for value in exit_fields):
@@ -315,6 +345,7 @@ class PaperTrade:
                 raise ValueError("Closed trades require exit price, time and reason.")
             _finite_positive(self.exit_price, "exit_price")
             require_aware(self.exit_at, "exit_at")
+            object.__setattr__(self, "exit_at", self.exit_at.astimezone(_IST))
             required_reason = {
                 TradeState.CLOSED_TARGET: ExitReason.TARGET,
                 TradeState.CLOSED_STOP_LOSS: ExitReason.STOP_LOSS,
@@ -350,6 +381,7 @@ class MarketSnapshot:
         if self.instrument_token <= 0:
             raise ValueError("instrument_token must be positive.")
         require_aware(self.sampled_at, "sampled_at")
+        object.__setattr__(self, "sampled_at", self.sampled_at.astimezone(_IST))
         if self.source_at is not None:
             require_aware(self.source_at, "source_at")
         _finite_positive(self.last_price, "last_price")

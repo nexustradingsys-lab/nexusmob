@@ -27,7 +27,7 @@ from app.mission04.repository import Mission04Repository
 
 
 UTC = timezone.utc
-BASE = datetime.now(UTC).replace(microsecond=0)
+BASE = datetime(2026, 12, 20, 7, 0, tzinfo=UTC)
 TRADING_DATE = BASE.date()
 
 
@@ -133,7 +133,7 @@ def make_contract() -> SelectedFuturesContract:
         segment="NFO-FUT",
         instrument_type="FUT",
         underlying="NIFTY",
-        tradingsymbol="NIFTY26DEC-FUT",
+        tradingsymbol="NIFTY26DECFUT",
         instrument_token=987654,
         expiry=date(2026, 12, 31),
         lot_size=65,
@@ -152,7 +152,12 @@ def make_trade(
     entry_at: datetime = BASE + timedelta(minutes=46),
 ) -> PaperTrade:
     entry_price = 25000.0
-    target = entry_price + 100 if direction is Direction.LONG else entry_price - 100
+    spot_entry_price = 25000.0
+    target = (
+        spot_entry_price + 100
+        if direction is Direction.LONG
+        else spot_entry_price - 100
+    )
     return PaperTrade(
         trade_id=trade_id,
         session_id=session_id,
@@ -165,6 +170,8 @@ def make_trade(
         entry_price=entry_price,
         entry_at=entry_at,
         target_price=target,
+        target_basis="SPOT",
+        spot_entry_price=spot_entry_price,
         exit_price=None,
         exit_at=None,
         exit_reason=None,
@@ -255,7 +262,7 @@ def make_system_event(
 def make_candle(
     *,
     candle_id: str = "candle-1",
-    instrument_token: int = 12345,
+    instrument_token: int = 256265,
     candle_open_at: datetime = BASE,
     open_: float = 100.0,
     high: float = 103.0,

@@ -45,10 +45,10 @@ from app.mission04.paper_execution import (
 
 UTC = timezone.utc
 IST = ZoneInfo("Asia/Kolkata")
-NOW = datetime(2030, 1, 7, 9, 0, tzinfo=UTC)
-SPOT_TOKEN = 256
+NOW = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
+SPOT_TOKEN = 256265
 FUTURES_TOKEN = 900001
-FUTURES_SYMBOL = "SYNTH-NIFTY-MONTHLY"
+FUTURES_SYMBOL = "NIFTY27JANFUT"
 
 
 def _spot_record(**overrides):
@@ -68,7 +68,7 @@ def _future_record(
     *,
     token=FUTURES_TOKEN,
     symbol=FUTURES_SYMBOL,
-    expiry=date(2030, 1, 31),
+    expiry=date(2027, 1, 28),
     cycle="MONTHLY",
     underlying="NIFTY",
     **overrides,
@@ -142,24 +142,15 @@ class _FakeAuthSession:
         return self.client
 
 
-def _policy(
-    *,
-    timestamp_semantics=CandleTimestampSemantics.CANDLE_OPEN,
-    naive_timezone=None,
-):
+def _policy():
     return KiteMarketDataPolicy(
         expected_spot_instrument_type="EQ",
-        candle_timestamp_semantics=timestamp_semantics,
-        naive_timestamp_timezone=naive_timezone,
         master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
         execution=PaperExecutionPolicy(
-            futures_quote_max_age=timedelta(seconds=30),
+            quote_max_age=timedelta(seconds=30),
             instrument_master_max_age=timedelta(hours=1),
-            price_tick=Decimal("0.05"),
             quote_clock_skew=timedelta(seconds=1),
         ),
-        spot_quote_max_age=timedelta(seconds=30),
-        maximum_history_range=timedelta(days=5),
     )
 
 
@@ -170,7 +161,6 @@ def _adapter(
     quotes=None,
     clock=None,
     policy=None,
-    resolver=None,
     auth_failure=None,
     deadline_at=None,
 ):
@@ -185,7 +175,6 @@ def _adapter(
         auth,
         clock=current_clock,
         policy=policy or _policy(),
-        futures_metadata_resolver=resolver,
         deadline_at=deadline_at,
     )
     return adapter, client, auth, current_clock
@@ -284,16 +273,26 @@ def test_spot_identity_mismatches_are_rejected(overrides):
         adapter.fetch_master(NOW)
 
 
+def test_spot_resolution_does_not_require_descriptive_name_field():
+    raw = _spot_record()
+    raw.pop("name")
+    adapter, _, _, _ = _adapter(records=[raw, _future_record()])
+
+    adapter.verify(NOW)
+
+    assert _resolved(adapter).spot.instrument_token == SPOT_TOKEN
+
+
 def test_ambiguous_spot_candidates_are_rejected():
     adapter, _, _, _ = _adapter(
         records=[
             _spot_record(),
-            _spot_record(instrument_token=SPOT_TOKEN + 1),
+            _spot_record(),
             _future_record(),
         ]
     )
     adapter.verify(NOW)
-    with pytest.raises(MarketDataMalformedError, match="ambiguous"):
+    with pytest.raises(MarketDataMalformedError, match="duplicate token"):
         adapter.fetch_master(NOW)
 
 
@@ -303,62 +302,42 @@ def test_conflicting_local_spot_type_assumptions_are_not_silently_accepted():
 
 
 def _policy_for_spot_type(spot_type):
-    policy = _policy()
     return KiteMarketDataPolicy(
         expected_spot_instrument_type=spot_type,
-        candle_timestamp_semantics=policy.candle_timestamp_semantics,
-        naive_timestamp_timezone=policy.naive_timestamp_timezone,
-        master_freshness=policy.master_freshness,
-        execution=policy.execution,
-        spot_quote_max_age=policy.spot_quote_max_age,
-        maximum_history_range=policy.maximum_history_range,
+        master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
+        execution=PaperExecutionPolicy(
+            quote_max_age=timedelta(seconds=30),
+            instrument_master_max_age=timedelta(hours=1),
+            quote_clock_skew=timedelta(seconds=1),
+        ),
     )
 
 
-def test_futures_cycle_and_underlying_must_be_explicit_or_resolved():
+def test_futures_identity_does_not_depend_on_master_underlying_or_cycle_fields():
     raw = _future_record()
     raw.pop("contract_cycle")
     raw.pop("underlying")
     adapter, _, _, _ = _adapter(records=[_spot_record(), raw])
     adapter.verify(NOW)
-    with pytest.raises(MarketDataMalformedError, match="no symbol-prefix inference"):
-        adapter.fetch_master(NOW)
+    selected = _resolved(adapter).futures
+    assert selected.tradingsymbol == FUTURES_SYMBOL
 
 
-def test_metadata_resolver_must_return_explicit_classification():
+def test_exact_symbol_is_authoritative_even_without_classification_fields():
     raw = _future_record()
     raw.pop("contract_cycle")
     raw.pop("underlying")
-    adapter, _, _, _ = _adapter(
-        records=[_spot_record(), raw],
-        resolver=lambda record: {
-            "underlying": record.get("underlying") or "NIFTY",
-            "contract_cycle": "MONTHLY",
-        },
-    )
+    adapter, _, _, _ = _adapter(records=[_spot_record(), raw])
     adapter.verify(NOW)
-    snapshot = adapter.fetch_master(NOW)
-    selected = resolve_instrument_registry(
-        snapshot.records,
-        trading_at=NOW,
-        master_fetched_at=snapshot.fetched_at,
-        reference_at=NOW,
-        freshness_policy=adapter.policy.master_freshness,
-    ).futures
-    assert selected.contract_cycle == "MONTHLY"
+    assert _resolved(adapter).futures.tradingsymbol == FUTURES_SYMBOL
 
 
-def test_futures_metadata_conflict_is_rejected():
+def test_futures_contract_cycle_metadata_does_not_override_allowlist_identity():
     adapter, _, _, _ = _adapter(
         records=[_spot_record(), _future_record(cycle="WEEKLY")],
-        resolver=lambda record: {
-            "underlying": record.get("underlying") or "NIFTY",
-            "contract_cycle": "MONTHLY",
-        },
     )
     adapter.verify(NOW)
-    with pytest.raises(MarketDataMalformedError, match="conflicts"):
-        adapter.fetch_master(NOW)
+    assert _resolved(adapter).futures.tradingsymbol == FUTURES_SYMBOL
 
 
 def test_master_contains_fingerprints_and_registry_selects_only_monthly_nifty():
@@ -381,26 +360,26 @@ def test_master_contains_fingerprints_and_registry_selects_only_monthly_nifty():
 
 
 def test_monthly_preference_and_day_24_rollover_use_existing_registry():
-    now_day_23 = datetime(2030, 1, 23, 9, 0, tzinfo=UTC)
+    now_day_23 = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
     records = [
         _spot_record(),
-        _future_record(token=900001, symbol="SYNTH-JAN", expiry=date(2030, 1, 31)),
-        _future_record(token=900002, symbol="SYNTH-FEB", expiry=date(2030, 2, 28)),
+        _future_record(token=900001, symbol="NIFTY26DECFUT", expiry=date(2026, 12, 31)),
+        _future_record(token=900002, symbol="NIFTY27JANFUT", expiry=date(2027, 1, 28)),
     ]
     adapter, _, _, clock = _adapter(records=records, clock=_Clock(now_day_23))
     adapter.verify(now_day_23)
     selected = _resolved(adapter, now_day_23).futures
-    assert selected.tradingsymbol == "SYNTH-JAN"
+    assert selected.tradingsymbol == "NIFTY26DECFUT"
 
-    now_day_24 = datetime(2030, 1, 24, 9, 0, tzinfo=UTC)
+    now_day_24 = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
     clock.value = now_day_24
     adapter.verify(now_day_24)
     selected = _resolved(adapter, now_day_24).futures
-    assert selected.tradingsymbol == "SYNTH-FEB"
+    assert selected.tradingsymbol == "NIFTY27JANFUT"
 
 
 def test_historical_request_uses_bounded_15_minute_range_and_preserves_open_time():
-    candle_open = datetime(2030, 1, 7, 9, 15, tzinfo=IST)
+    candle_open = datetime(2026, 12, 20, 9, 15, tzinfo=IST)
     adapter, client, _, _ = _adapter(
         candles=[
             {
@@ -415,16 +394,16 @@ def test_historical_request_uses_bounded_15_minute_range_and_preserves_open_time
     )
     adapter.verify(NOW)
     resolved = _resolved(adapter)
-    start = datetime(2030, 1, 7, 9, 15, tzinfo=IST)
-    end = datetime(2030, 1, 7, 9, 30, tzinfo=IST)
+    start = datetime(2026, 12, 20, 9, 15, tzinfo=IST)
+    end = datetime(2026, 12, 20, 9, 30, tzinfo=IST)
     batch = adapter.fetch_historical_spot_candles(
         resolved.spot, start_at=start, end_at=end
     )
 
     request = next(call for call in client.calls if call[0] == "historical_data")
     assert request[1] == SPOT_TOKEN
-    assert request[2] == datetime(2030, 1, 7, 9, 15)
-    assert request[3] == datetime(2030, 1, 7, 9, 30)
+    assert request[2] == datetime(2026, 12, 20, 9, 15)
+    assert request[3] == datetime(2026, 12, 20, 9, 30)
     assert request[4] == "15minute"
     assert batch.candles[0]["timestamp"] == candle_open.astimezone(UTC)
     assert batch.candles[0]["timestamp"] != (
@@ -438,6 +417,15 @@ def test_observed_kite_offset_timestamp_is_open_label_and_completes_at_boundary(
     )
     observed_at = datetime(2026, 12, 16, 9, 29, 59, tzinfo=IST)
     adapter, _, _, _ = _adapter(
+        records=[
+            _spot_record(),
+            _future_record(
+                token=900002,
+                symbol="NIFTY26DECFUT",
+                expiry=date(2026, 12, 31),
+            ),
+            _future_record(),
+        ],
         candles=[
             {
                 "date": candle_open,
@@ -495,9 +483,9 @@ def test_observed_kite_offset_timestamp_is_open_label_and_completes_at_boundary(
     assert len(at_close.accepted) == 1
 
 
-def test_naive_candle_timestamp_requires_explicit_timezone():
+def test_naive_candle_timestamp_is_rejected_without_timezone_guessing():
     candle = {
-        "date": datetime(2030, 1, 7, 9, 15),
+        "date": datetime(2026, 12, 20, 9, 15),
         "open": 100,
         "high": 102,
         "low": 99,
@@ -510,36 +498,17 @@ def test_naive_candle_timestamp_requires_explicit_timezone():
     with pytest.raises(MarketDataMalformedError, match="naive"):
         adapter.fetch_historical_spot_candles(
             spot,
-            start_at=datetime(2030, 1, 7, 9, 15, tzinfo=IST),
-            end_at=datetime(2030, 1, 7, 9, 30, tzinfo=IST),
+            start_at=datetime(2026, 12, 20, 9, 15, tzinfo=IST),
+            end_at=datetime(2026, 12, 20, 9, 30, tzinfo=IST),
         )
 
-    adapter, _, _, _ = _adapter(
-        candles=[candle],
-        policy=_policy(naive_timezone=IST),
-    )
-    adapter.verify(NOW)
-    spot = _resolved(adapter).spot
-    batch = adapter.fetch_historical_spot_candles(
-        spot,
-        start_at=datetime(2030, 1, 7, 9, 15, tzinfo=IST),
-        end_at=datetime(2030, 1, 7, 9, 30, tzinfo=IST),
-    )
-    assert batch.candles[0]["timestamp"] == datetime(2030, 1, 7, 3, 45, tzinfo=UTC)
+    with pytest.raises(TypeError):
+        _policy(naive_timezone=IST)
 
 
-def test_unverified_candle_timestamp_semantics_blocks_historical_use():
-    adapter, _, _, _ = _adapter(
-        policy=_policy(timestamp_semantics=CandleTimestampSemantics.UNVERIFIED)
-    )
-    adapter.verify(NOW)
-    spot = _resolved(adapter).spot
-    with pytest.raises(MarketDataMalformedError, match="semantics are unverified"):
-        adapter.fetch_historical_spot_candles(
-            spot,
-            start_at=datetime(2030, 1, 7, 9, 15, tzinfo=IST),
-            end_at=datetime(2030, 1, 7, 9, 30, tzinfo=IST),
-        )
+def test_unverified_candle_timestamp_semantics_cannot_be_configured():
+    with pytest.raises(TypeError):
+        _policy(timestamp_semantics=CandleTimestampSemantics.UNVERIFIED)
 
 
 def test_malformed_candle_shape_and_history_bounds_fail_explicitly():
@@ -550,7 +519,7 @@ def test_malformed_candle_shape_and_history_bounds_fail_explicitly():
         adapter.fetch_historical_spot_candles(
             spot, start_at=NOW, end_at=NOW + timedelta(minutes=15)
         )
-    with pytest.raises(MarketDataMalformedError, match="history bound"):
+    with pytest.raises(MarketDataMalformedError, match="one-session safety bound"):
         adapter.fetch_historical_spot_candles(
             spot, start_at=NOW, end_at=NOW + timedelta(days=6)
         )
@@ -560,7 +529,7 @@ def test_candle_engine_still_rejects_malformed_ohlc_from_adapter_batch():
     adapter, _, _, _ = _adapter(
         candles=[
             {
-                "date": datetime(2030, 1, 7, 9, 15, tzinfo=IST),
+                "date": datetime(2026, 12, 20, 9, 15, tzinfo=IST),
                 "open": 100,
                 "high": 98,
                 "low": 99,
@@ -573,8 +542,8 @@ def test_candle_engine_still_rejects_malformed_ohlc_from_adapter_batch():
     spot = _resolved(adapter).spot
     batch = adapter.fetch_historical_spot_candles(
         spot,
-        start_at=datetime(2030, 1, 7, 9, 15, tzinfo=IST),
-        end_at=datetime(2030, 1, 7, 9, 30, tzinfo=IST),
+        start_at=datetime(2026, 12, 20, 9, 15, tzinfo=IST),
+        end_at=datetime(2026, 12, 20, 9, 30, tzinfo=IST),
     )
     normalized = normalize_batch(batch)
     assert not normalized.accepted
@@ -615,12 +584,12 @@ def test_futures_quote_market_data_outage_uses_provider_unavailable_error():
     [
         ({}, FuturesQuoteMalformedError),
         (
-            {"NFO:SYNTH-NIFTY-MONTHLY": {"last_price": 0}},
+            {"NFO:NIFTY26DECFUT": {"last_price": 0}},
             FuturesQuoteMalformedError,
         ),
         (
             {
-                "NFO:SYNTH-NIFTY-MONTHLY": {
+                "NFO:NIFTY26DECFUT": {
                     "last_price": 25000,
                     "instrument_token": FUTURES_TOKEN + 1,
                     "exchange_timestamp": NOW,
@@ -690,12 +659,11 @@ def test_stale_master_and_changed_original_contract_fail_closed():
         adapter.fetch_futures_quote(_stored_contract(selected))
 
     clock = _Clock()
-    changed = _future_record(expiry=date(2030, 2, 28))
+    changed = _future_record(expiry=date(2027, 2, 25))
     adapter, _, _, _ = _adapter(records=[_spot_record(), changed], clock=clock)
     adapter.verify(NOW)
-    _resolved(adapter)
-    with pytest.raises(FuturesQuoteMalformedError, match="does not verify"):
-        adapter.fetch_futures_quote(_stored_contract(selected))
+    with pytest.raises(ValueError, match="expiry outside"):
+        _resolved(adapter)
 
 
 def test_future_dated_quote_source_is_rejected():
@@ -711,7 +679,7 @@ def test_future_dated_quote_source_is_rejected():
     )
     adapter.verify(NOW)
     selected = _resolved(adapter).futures
-    with pytest.raises(FuturesQuoteMalformedError, match="validation failed"):
+    with pytest.raises(FuturesQuoteStaleError, match="future-dated"):
         adapter.fetch_futures_quote(_stored_contract(selected))
 
 
@@ -732,8 +700,8 @@ def test_monthly_selection_rejects_missing_lot_size_and_invalid_expiry():
     ):
         adapter, _, _, _ = _adapter(records=[_spot_record(), _future_record(**overrides)])
         adapter.verify(NOW)
-        with pytest.raises(MarketDataMalformedError):
-            adapter.fetch_master(NOW)
+        with pytest.raises(ValueError):
+            _resolved(adapter)
 
 
 def test_market_data_adapter_and_worker_have_no_broker_mutation_capabilities():
@@ -778,7 +746,7 @@ def test_cli_explicit_live_flag_is_disabled_without_network(monkeypatch, capsys)
 
 def _synthetic_candles():
     candles = []
-    start = datetime(2030, 1, 7, 9, 15, tzinfo=IST)
+    start = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
     for index in range(20):
         opening = start + timedelta(minutes=15 * index)
         row = {
@@ -807,15 +775,15 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution()
     calendar = TradingCalendar(
         {
             "schema_version": 1,
-            "calendar_version": "synthetic-2030",
-            "calendar_year": 2030,
+            "calendar_version": "synthetic-2026",
+            "calendar_year": 2026,
             "market_segment": "NSE_EQUITY_DERIVATIVES",
             "source_description": "Synthetic test calendar",
             "source_reference": "TEST-CALENDAR",
-            "verified_at": "2030-01-07T08:00:00Z",
-            "effective_from": "2030-01-07",
-            "effective_to": "2030-01-07",
-            "open_dates": ["2030-01-07"],
+            "verified_at": "2026-12-21T08:00:00Z",
+            "effective_from": "2026-12-21",
+            "effective_to": "2026-12-21",
+            "open_dates": ["2026-12-21"],
             "closed_dates": [],
             "special_sessions": [],
         },
@@ -826,7 +794,7 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution()
         calendar,
         clock=clock,
         checked_at=NOW,
-        authentication_baseline_at=datetime(2030, 1, 7, 9, 0, tzinfo=IST),
+        authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
         regular_session_source_reference="synthetic regular-hours source",
         freshness_policy=adapter.policy.master_freshness,
     )
@@ -836,7 +804,7 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution()
     assert result.spot_identity["instrument_token"] == SPOT_TOKEN
     assert result.futures_identity["lot_size"] == 25
     assert result.latest_completed_spot_candle["close_at"] == (
-        datetime(2030, 1, 7, 14, 15, tzinfo=IST).astimezone(UTC).isoformat()
+        datetime(2026, 12, 21, 14, 15, tzinfo=IST).isoformat()
     )
     assert result.candidate_signal["qualified"] is True
     assert result.candidate_signal["direction"] == "LONG"
@@ -845,27 +813,26 @@ def test_synthetic_diagnostic_shows_candidate_without_persistence_or_execution()
     assert not hasattr(result, "trade_id")
 
 
-def test_unverified_timestamp_diagnostic_inspects_raw_candles_without_strategy_use():
+def test_verified_timestamp_diagnostic_uses_normalized_strategy_candles():
     from app.mission04.market_data_diagnostic import run_market_data_diagnostic
 
     clock = _Clock(NOW)
     adapter, client, _, _ = _adapter(
         candles=_synthetic_candles(),
         clock=clock,
-        policy=_policy(timestamp_semantics=CandleTimestampSemantics.UNVERIFIED),
     )
     calendar = TradingCalendar(
         {
             "schema_version": 1,
-            "calendar_version": "synthetic-2030",
-            "calendar_year": 2030,
+            "calendar_version": "synthetic-2026",
+            "calendar_year": 2026,
             "market_segment": "NSE_EQUITY_DERIVATIVES",
             "source_description": "Synthetic test calendar",
             "source_reference": "TEST-CALENDAR",
-            "verified_at": "2030-01-07T08:00:00Z",
-            "effective_from": "2030-01-07",
-            "effective_to": "2030-01-07",
-            "open_dates": ["2030-01-07"],
+            "verified_at": "2026-12-21T08:00:00Z",
+            "effective_from": "2026-12-21",
+            "effective_to": "2026-12-21",
+            "open_dates": ["2026-12-21"],
             "closed_dates": [],
             "special_sessions": [],
         },
@@ -877,33 +844,21 @@ def test_unverified_timestamp_diagnostic_inspects_raw_candles_without_strategy_u
         calendar,
         clock=clock,
         checked_at=NOW,
-        authentication_baseline_at=datetime(2030, 1, 7, 9, 0, tzinfo=IST),
+        authentication_baseline_at=datetime(2026, 12, 21, 9, 0, tzinfo=IST),
         regular_session_source_reference="synthetic regular-hours source",
         freshness_policy=adapter.policy.master_freshness,
     )
 
-    assert result.status == "PARTIAL_OR_BLOCKED"
-    assert result.candidate_signal is None
-    assert result.latest_completed_spot_candle is None
-    assert result.raw_candle_inspection["returned_candle_count"] == 20
-    assert result.raw_candle_inspection["ordering"] == "STRICTLY_INCREASING"
-    assert result.raw_candle_inspection["duplicate_timestamp_count"] == 0
-    assert result.raw_candle_inspection["missing_15_minute_intervals"] == 0
-    assert (
-        result.raw_candle_inspection["latest_timestamp_by_value"]["timezone_aware"]
-        is True
-    )
-    assert len(result.raw_candle_inspection["sample_candles"]) == 5
-    assert (
-        result.raw_candle_inspection["completion_status"]
-        == "UNVERIFIED_TIMESTAMP_SEMANTICS"
-    )
+    assert result.status == "VALIDATED"
+    assert result.candidate_signal is not None
+    assert result.latest_completed_spot_candle is not None
+    assert result.raw_candle_inspection is None
     assert any(call[0] == "historical_data" for call in client.calls)
     assert all(call[0] != "place_order" for call in client.calls)
 
 
 def test_raw_candle_inspection_preserves_naive_timestamp_without_localizing():
-    naive_timestamp = datetime(2030, 1, 7, 9, 15)
+    naive_timestamp = datetime(2026, 12, 20, 9, 15)
     adapter, _, _, _ = _adapter(
         candles=[
             {
@@ -914,15 +869,14 @@ def test_raw_candle_inspection_preserves_naive_timestamp_without_localizing():
                 "close": 100.0,
             }
         ],
-        policy=_policy(timestamp_semantics=CandleTimestampSemantics.UNVERIFIED),
     )
     assert adapter.verify(NOW).authenticated
     spot = _resolved(adapter).spot
 
     sample = adapter.inspect_historical_spot_candles(
         spot,
-        start_at=datetime(2030, 1, 7, 9, 15, tzinfo=IST),
-        end_at=datetime(2030, 1, 7, 9, 30, tzinfo=IST),
+        start_at=datetime(2026, 12, 20, 9, 15, tzinfo=IST),
+        end_at=datetime(2026, 12, 20, 9, 30, tzinfo=IST),
     )
 
     assert sample.candles[0]["date"] is naive_timestamp

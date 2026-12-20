@@ -93,18 +93,17 @@ class _ReadyMaster:
                     "exchange": "NSE",
                     "segment": "INDICES",
                     "instrument_type": "EQ",
-                    "instrument_token": 256,
+                    "instrument_token": 256265,
                 },
                 {
-                    "tradingsymbol": "SYNTH-NIFTY-MONTHLY",
+                    "tradingsymbol": "NIFTY26DECFUT",
                     "exchange": "NFO",
                     "segment": "NFO-FUT",
                     "instrument_type": "FUT",
                     "instrument_token": 999,
-                    "underlying": "NIFTY",
-                    "contract_cycle": "MONTHLY",
                     "expiry": "2026-12-31",
-                    "lot_size": 25,
+                    "lot_size": 65,
+                    "tick_size": 0.05,
                 },
             ),
             fetched_at=reference_at,
@@ -140,9 +139,8 @@ class _EmptyCompletedSpot:
 
 def _policy() -> PaperExecutionPolicy:
     return PaperExecutionPolicy(
-        futures_quote_max_age=timedelta(seconds=30),
+        quote_max_age=timedelta(seconds=30),
         instrument_master_max_age=timedelta(hours=1),
-        price_tick=Decimal("0.05"),
         quote_clock_skew=timedelta(seconds=1),
     )
 
@@ -1019,6 +1017,7 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check():
             return FuturesQuote(
                 instrument=contract,
                 last_price=Decimal("25050.00"),
+                tick_size=Decimal("0.05"),
                 source_timestamp=decision_at,
                 received_at=decision_at,
                 source="synthetic",
@@ -1035,9 +1034,10 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check():
             segment="INDICES",
             instrument_type="EQ",
             tradingsymbol="NIFTY 50",
-            instrument_token=256,
+            instrument_token=256265,
             underlying_identity="NIFTY 50",
         ),
+        spot_provider=_EmptyCompletedSpot(),
         spot_candles=CandleSelectionResult((), (), ()),
         session_window=TradingSessionWindow(
             trading_date=trading_date,
@@ -1064,6 +1064,7 @@ def test_open_trade_auth_expiry_recovers_and_squares_off_after_restart(repo):
             return FuturesQuote(
                 instrument=instrument,
                 last_price=Decimal("25050.00"),
+                tick_size=Decimal("0.05"),
                 source_timestamp=clock.value,
                 received_at=clock.value,
                 source="synthetic",
@@ -1128,10 +1129,10 @@ def test_open_trade_auth_expiry_recovers_and_squares_off_after_restart(repo):
         segment="NFO-FUT",
         instrument_type="FUT",
         underlying="NIFTY",
-        tradingsymbol="SYNTH-NIFTY-MONTHLY",
+        tradingsymbol="NIFTY26DECFUT",
         instrument_token=999,
         expiry=date(2026, 12, 31),
-        lot_size=25,
+        lot_size=65,
         master_fetched_at=clock.value,
         master_fingerprint="synthetic-master-hash",
     )

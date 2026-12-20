@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import hashlib
@@ -51,12 +51,6 @@ _MAX_RAW_CANDLE_SAMPLE_SIZE = 32
 class CandleTimestampSemantics(str, Enum):
     UNVERIFIED = "UNVERIFIED"
     CANDLE_OPEN = "CANDLE_OPEN"
-
-
-class FuturesMetadataResolver(Protocol):
-    def __call__(
-        self, record: Mapping[str, object]
-    ) -> Mapping[str, object] | None: ...
 
 
 class _KiteReadOnlyClientView:
@@ -121,12 +115,12 @@ class RawHistoricalCandleSample:
 @dataclass(frozen=True)
 class KiteMarketDataPolicy:
     expected_spot_instrument_type: str
-    candle_timestamp_semantics: CandleTimestampSemantics
-    naive_timestamp_timezone: tzinfo | None
     master_freshness: MasterFreshnessPolicy
     execution: PaperExecutionPolicy
-    spot_quote_max_age: timedelta
-    maximum_history_range: timedelta
+    candle_timestamp_semantics: CandleTimestampSemantics = (
+        CandleTimestampSemantics.CANDLE_OPEN
+    )
+    naive_timestamp_timezone: None = None
 
     def __post_init__(self) -> None:
         if self.expected_spot_instrument_type != "EQ":
@@ -135,22 +129,14 @@ class KiteMarketDataPolicy:
                 "NIFTY 50 spot instrument_type EQ only; confirm actual Kite identity "
                 "before changing this policy."
             )
-        if not isinstance(self.candle_timestamp_semantics, CandleTimestampSemantics):
-            raise TypeError("An explicit candle timestamp semantics value is required.")
         if not isinstance(self.master_freshness, MasterFreshnessPolicy):
             raise TypeError("An explicit master freshness policy is required.")
         if not isinstance(self.execution, PaperExecutionPolicy):
             raise TypeError("The centralized PaperExecutionPolicy is required.")
-        if (
-            not isinstance(self.spot_quote_max_age, timedelta)
-            or self.spot_quote_max_age <= timedelta(0)
-        ):
-            raise ValueError("spot_quote_max_age must be positive.")
-        if (
-            not isinstance(self.maximum_history_range, timedelta)
-            or self.maximum_history_range <= timedelta(0)
-        ):
-            raise ValueError("maximum_history_range must be positive.")
+        if self.candle_timestamp_semantics is not CandleTimestampSemantics.CANDLE_OPEN:
+            raise ValueError("Mission 04 only accepts verified candle-open timestamps.")
+        if self.naive_timestamp_timezone is not None:
+            raise ValueError("Naive Kite timestamps are rejected; no timezone fallback is allowed.")
 
 
 class KiteReadOnlyMarketDataAdapter:
@@ -167,7 +153,6 @@ class KiteReadOnlyMarketDataAdapter:
         clock: Callable[[], datetime],
         policy: KiteMarketDataPolicy | None = None,
         diagnostic_only: bool = False,
-        futures_metadata_resolver: FuturesMetadataResolver | None = None,
         deadline_at: float | None = None,
     ) -> None:
         if not isinstance(diagnostic_only, bool):
@@ -180,7 +165,6 @@ class KiteReadOnlyMarketDataAdapter:
         self._clock = clock
         self._policy = policy
         self._diagnostic_only = diagnostic_only
-        self._futures_metadata_resolver = futures_metadata_resolver
         self._deadline_at = deadline_at
         self._client: _KiteReadOnlyClientView | None = None
         self._authenticated = False
@@ -311,11 +295,6 @@ class KiteReadOnlyMarketDataAdapter:
         interval: str = SPOT_CANDLE_INTERVAL,
     ) -> HistoricalCandleBatch:
         instrument = validate_spot_instrument(instrument)
-        if self.policy.candle_timestamp_semantics is not CandleTimestampSemantics.CANDLE_OPEN:
-            raise MarketDataMalformedError(
-                "Kite candle timestamp semantics are unverified; refusing to pass "
-                "timestamps into strategy calculations."
-            )
         master, rows = self._historical_spot_rows(
             instrument,
             start_at=start_at,
@@ -327,12 +306,12 @@ class KiteReadOnlyMarketDataAdapter:
             timestamp = row.get("date")
             parsed_timestamp = _parse_timestamp(
                 timestamp,
-                naive_timezone=self.policy.naive_timestamp_timezone,
                 field=f"Kite historical candle {index} date",
             )
             normalized_rows.append(
                 {
                     "timestamp": parsed_timestamp,
+                    "api_timestamp": parsed_timestamp,
                     "open": row["open"],
                     "high": row["high"],
                     "low": row["low"],
@@ -420,8 +399,10 @@ class KiteReadOnlyMarketDataAdapter:
         require_aware(end_at, "end_at")
         if end_at < start_at:
             raise MarketDataMalformedError("Candle request end precedes its start.")
-        if end_at - start_at > self.policy.maximum_history_range:
-            raise MarketDataMalformedError("Candle request exceeds the configured history bound.")
+        if end_at - start_at > timedelta(minutes=15 * 25):
+            raise MarketDataMalformedError(
+                "Candle request exceeds the fixed one-session safety bound."
+            )
         master = self._require_fresh_master(reference_at=self._now())
         resolved_spot = self._resolve_spot(reference_at=self._now())
         if instrument != resolved_spot:
@@ -479,7 +460,8 @@ class KiteReadOnlyMarketDataAdapter:
         return require_fresh_quote(
             result,
             reference_at=received_at,
-            max_age=self.policy.spot_quote_max_age,
+            max_age=self.policy.execution.quote_max_age,
+            clock_skew=self.policy.execution.quote_clock_skew,
         )
 
     def fetch_futures_quote(self, instrument: SelectedFuturesContract) -> FuturesQuote:
@@ -491,13 +473,7 @@ class KiteReadOnlyMarketDataAdapter:
             reference_at = self._now()
             master = self._require_fresh_master(reference_at=reference_at)
             row = self._match_futures_record(instrument, master)
-            tick_size = _positive_decimal(
-                row.get("tick_size"), "selected futures tick_size"
-            )
-            if tick_size != self.policy.execution.price_tick:
-                raise FuturesQuoteMalformedError(
-                    "Selected futures tick size does not match the centralized quote policy."
-                )
+            tick_size = _positive_decimal(row.get("tick_size"), "selected futures tick_size")
             key = f"{instrument.exchange}:{instrument.tradingsymbol}"
             quote_payload = self._quote_payload(key, instrument.instrument_token)
             last_price = _positive_decimal(
@@ -506,6 +482,7 @@ class KiteReadOnlyMarketDataAdapter:
             result = FuturesQuote(
                 instrument=instrument,
                 last_price=last_price,
+                tick_size=tick_size,
                 source_timestamp=_quote_source_timestamp(quote_payload),
                 received_at=self._now(),
                 source="kite-connect-readonly",
@@ -514,7 +491,7 @@ class KiteReadOnlyMarketDataAdapter:
                 result,
                 expected_instrument=instrument,
                 reference_at=result.received_at,
-                max_age=self.policy.execution.futures_quote_max_age,
+                max_age=self.policy.execution.quote_max_age,
                 clock_skew=self.policy.execution.quote_clock_skew,
             )
         except KiteAuthenticationError:
@@ -559,39 +536,7 @@ class KiteReadOnlyMarketDataAdapter:
                 f"Kite instrument record {index} has an invalid instrument_token."
             )
 
-        canonical = dict(record)
-        if _normalize(record.get("instrument_type")) == "FUT":
-            metadata = None
-            if self._futures_metadata_resolver is not None:
-                metadata = self._futures_metadata_resolver(record)
-                if metadata is not None and not isinstance(metadata, Mapping):
-                    raise MarketDataMalformedError(
-                        f"Futures metadata resolver returned an invalid record at row {index}."
-                    )
-            for field in ("underlying", "contract_cycle"):
-                resolved = metadata.get(field) if metadata is not None else None
-                existing = canonical.get(field)
-                if existing is not None and resolved is not None and (
-                    _normalize(existing) != _normalize(resolved)
-                ):
-                    raise MarketDataMalformedError(
-                        f"Futures metadata conflicts with Kite field {field} at row {index}."
-                    )
-                if existing is None and resolved is not None:
-                    canonical[field] = resolved
-            if not isinstance(canonical.get("underlying"), str) or not isinstance(
-                canonical.get("contract_cycle"), str
-            ):
-                raise MarketDataMalformedError(
-                    "Kite futures records lack explicit underlying and MONTHLY/WEEKLY "
-                    "metadata; no symbol-prefix inference is permitted."
-                )
-            if _normalize(canonical["contract_cycle"]) not in {"MONTHLY", "WEEKLY"}:
-                raise MarketDataMalformedError(
-                    f"Kite futures record {index} has an unsupported contract cycle."
-                )
-            _positive_decimal(canonical.get("tick_size"), f"row {index} tick_size")
-        return canonical
+        return dict(record)
 
     def _resolve_spot(self, *, reference_at: datetime) -> SpotInstrument:
         master = self._master
@@ -611,9 +556,17 @@ class KiteReadOnlyMarketDataAdapter:
             ) from exc
         row = self._row_for_token(instrument.instrument_token, master)
         identity = row.get("name") or row.get("underlying")
-        if _normalize(identity) != _SPOT_SYMBOL:
+        if (
+            (
+                identity is not None
+                and _normalize(identity) != _SPOT_SYMBOL
+            )
+            or instrument.exchange != "NSE"
+            or instrument.tradingsymbol != _SPOT_SYMBOL
+            or instrument.instrument_token != 256265
+        ):
             raise MarketDataMalformedError(
-                "Kite NIFTY 50 spot name/underlying metadata is missing or ambiguous."
+                "Kite NIFTY 50 spot identity does not match NSE:NIFTY 50 token 256265."
             )
         return instrument
 
@@ -625,14 +578,12 @@ class KiteReadOnlyMarketDataAdapter:
         self._assert_fresh_snapshot(master, self._now())
         row = self._row_for_token(instrument.instrument_token, master)
         identity_matches = (
-            row.get("exchange") == instrument.exchange
-            and row.get("segment") == instrument.segment
-            and row.get("instrument_type") == instrument.instrument_type
+            _normalize(row.get("exchange")) == instrument.exchange
+            and _normalize(row.get("segment")) == instrument.segment
+            and _normalize(row.get("instrument_type")) == instrument.instrument_type
             and row.get("tradingsymbol") == instrument.tradingsymbol
-            and row.get("underlying") == instrument.underlying
-            and row.get("expiry") == instrument.expiry
+            and _parse_master_expiry(row.get("expiry")) == instrument.expiry
             and row.get("lot_size") == instrument.lot_size
-            and row.get("contract_cycle") == "MONTHLY"
         )
         if not identity_matches:
             raise FuturesQuoteMalformedError(
@@ -733,14 +684,14 @@ def _quote_source_timestamp(payload: Mapping[str, object]) -> datetime | None:
         if value is None:
             continue
         try:
-            return _parse_timestamp(value, naive_timezone=None, field=field)
+            return _parse_timestamp(value, field=field)
         except MarketDataMalformedError:
             continue
     return None
 
 
 def _parse_timestamp(
-    value: object, *, naive_timezone: tzinfo | None, field: str
+    value: object, *, field: str
 ) -> datetime:
     if isinstance(value, datetime):
         parsed = value
@@ -752,10 +703,21 @@ def _parse_timestamp(
     else:
         raise MarketDataMalformedError(f"{field} has an unsupported timestamp type.")
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        if naive_timezone is None:
-            raise MarketDataMalformedError(f"{field} is naive without an explicit timezone.")
-        parsed = parsed.replace(tzinfo=naive_timezone)
-    return parsed.astimezone(timezone.utc)
+        raise MarketDataMalformedError(f"{field} is naive without a verified timezone.")
+    return parsed
+
+
+def _parse_master_expiry(value: object) -> date | None:
+    if isinstance(value, datetime):
+        return None
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _positive_float(value: object, field: str) -> float:

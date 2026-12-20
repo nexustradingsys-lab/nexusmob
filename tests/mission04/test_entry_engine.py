@@ -57,7 +57,7 @@ def _ha(
     low: float,
     close: float,
     *,
-    token: int = 12345,
+    token: int = 256265,
 ) -> HeikinAshiCandle:
     opened = opening.astimezone(UTC)
     return HeikinAshiCandle(
@@ -145,7 +145,7 @@ def _normalized(index: int, *, day: date = TRADING_DATE) -> NormalizedSpotCandle
     opened = local_open.astimezone(UTC)
     closed = opened + timedelta(minutes=15)
     return NormalizedSpotCandle(
-        instrument_token=12345,
+        instrument_token=256265,
         tradingsymbol="NIFTY 50",
         exchange="NSE",
         segment="INDICES",
@@ -180,7 +180,7 @@ def _prepared_latest_pair(
         )
     regular = tuple(
         NormalizedSpotCandle(
-            instrument_token=12345,
+            instrument_token=256265,
             tradingsymbol="NIFTY 50",
             exchange="NSE",
             segment="INDICES",

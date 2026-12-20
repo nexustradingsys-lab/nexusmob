@@ -32,7 +32,7 @@ def _candle(
     opened = TRADING_DATE_UTC + timedelta(minutes=15 * index)
     closed = opened + timedelta(minutes=15)
     return NormalizedSpotCandle(
-        instrument_token=12345,
+        instrument_token=256265,
         tradingsymbol="NIFTY 50",
         exchange="NSE",
         segment="INDICES",
@@ -150,7 +150,7 @@ def test_heikin_ashi_first_and_subsequent_candles_preserve_regular_ohlc():
     assert [item.candle_open_at for item in result] == [
         item.candle_open_at for item in regular
     ]
-    assert all(item.instrument_token == 12345 for item in result)
+    assert all(item.instrument_token == 256265 for item in result)
 
 
 def test_heikin_ashi_matches_canonical_implementation(canonical_indicators):

@@ -10,6 +10,16 @@ from zoneinfo import ZoneInfo
 
 from app.mission04.candle_engine import TradingSessionWindow
 from app.mission04.instrument_registry import SelectedContract
+from app.mission04.market_data import (
+    MarketDataMalformedError,
+    MarketDataStaleError,
+    MarketDataUnavailableError,
+    SpotInstrument,
+    SpotMarketDataProvider,
+    SpotQuote,
+    require_fresh_quote,
+    validate_spot_instrument,
+)
 from app.mission04.models import (
     Direction,
     EventSeverity,
@@ -85,6 +95,7 @@ class PaperEntryBlockReason(str, Enum):
 class FuturesQuote:
     instrument: SelectedFuturesContract
     last_price: Decimal
+    tick_size: Decimal
     source_timestamp: datetime | None
     received_at: datetime
     source: str
@@ -96,13 +107,16 @@ class FuturesQuote:
             raise TypeError("Futures quote last_price must be Decimal.")
         if not self.last_price.is_finite() or self.last_price <= 0:
             raise ValueError("Futures quote last_price must be finite and positive.")
+        if (
+            not isinstance(self.tick_size, Decimal)
+            or not self.tick_size.is_finite()
+            or self.tick_size <= 0
+        ):
+            raise ValueError("Futures quote tick_size must be positive and supplied by the master.")
         require_aware(self.received_at, "received_at")
+        object.__setattr__(self, "received_at", self.received_at.astimezone(_IST))
         if self.source_timestamp is not None:
             require_aware(self.source_timestamp, "source_timestamp")
-            if self.source_timestamp.astimezone(timezone.utc) > self.received_at.astimezone(
-                timezone.utc
-            ):
-                raise ValueError("Futures quote source timestamp cannot follow receipt.")
         if not isinstance(self.source, str) or not self.source.strip():
             raise ValueError("Futures quote source is required.")
 
@@ -116,28 +130,21 @@ class FuturesMarketDataProvider(Protocol):
 
 @dataclass(frozen=True)
 class PaperExecutionPolicy:
-    futures_quote_max_age: timedelta
+    quote_max_age: timedelta
     instrument_master_max_age: timedelta
-    price_tick: Decimal
     quote_clock_skew: timedelta
 
     def __post_init__(self) -> None:
         if (
-            not isinstance(self.futures_quote_max_age, timedelta)
-            or self.futures_quote_max_age <= timedelta(0)
+            not isinstance(self.quote_max_age, timedelta)
+            or self.quote_max_age <= timedelta(0)
         ):
-            raise ValueError("futures_quote_max_age must be a positive timedelta.")
+            raise ValueError("quote_max_age must be a positive timedelta.")
         if (
             not isinstance(self.instrument_master_max_age, timedelta)
             or self.instrument_master_max_age <= timedelta(0)
         ):
             raise ValueError("instrument_master_max_age must be a positive timedelta.")
-        if (
-            not isinstance(self.price_tick, Decimal)
-            or not self.price_tick.is_finite()
-            or self.price_tick <= 0
-        ):
-            raise ValueError("price_tick must be an explicit positive Decimal.")
         if (
             not isinstance(self.quote_clock_skew, timedelta)
             or self.quote_clock_skew < timedelta(0)
@@ -181,7 +188,7 @@ def require_fresh_futures_quote(
     if (
         received > reference + clock_skew
         or source > reference + clock_skew
-        or age < timedelta(0)
+        or age < -clock_skew
         or age > max_age
     ):
         raise FuturesQuoteStaleError("Futures quote is future-dated or stale.")
@@ -195,6 +202,8 @@ def execute_paper_entry(
     contract: SelectedContract,
     provider: FuturesMarketDataProvider,
     *,
+    spot_instrument: SpotInstrument,
+    spot_provider: SpotMarketDataProvider,
     session_window: TradingSessionWindow,
     decision_at: datetime,
     lease: WorkerLease,
@@ -205,6 +214,16 @@ def execute_paper_entry(
         raise TypeError("A verified TradingSessionWindow is required.")
     if not isinstance(policy, PaperExecutionPolicy):
         raise TypeError("An explicit PaperExecutionPolicy is required.")
+    try:
+        validate_spot_instrument(spot_instrument)
+    except (TypeError, ValueError):
+        return _blocked(
+            repository,
+            session_id=session.session_id,
+            signal_id=signal.signal_id,
+            decision_at=decision_at,
+            reason=PaperEntryBlockReason.QUOTE_INVALID,
+        )
 
     stored_session = repository.get_session(session.session_id)
     if stored_session is None or stored_session.trading_date != session.trading_date:
@@ -325,13 +344,38 @@ def execute_paper_entry(
 
     existing_contract = contract_snapshot
     try:
+        spot_quote = spot_provider.fetch_latest_spot_quote(spot_instrument)
+        if not isinstance(spot_quote, SpotQuote) or spot_quote.instrument != spot_instrument:
+            raise MarketDataMalformedError("Spot quote identity does not match the validated index.")
+        spot_quote = require_fresh_quote(
+            spot_quote,
+            reference_at=decision_at,
+            max_age=policy.quote_max_age,
+            clock_skew=policy.quote_clock_skew,
+        )
         quote = provider.fetch_futures_quote(existing_contract)
         quote = require_fresh_futures_quote(
             quote,
             expected_instrument=existing_contract,
             reference_at=decision_at,
-            max_age=policy.futures_quote_max_age,
+            max_age=policy.quote_max_age,
             clock_skew=policy.quote_clock_skew,
+        )
+    except MarketDataUnavailableError:
+        return _blocked(
+            repository,
+            session_id=stored_session.session_id,
+            signal_id=signal.signal_id,
+            decision_at=decision_at,
+            reason=PaperEntryBlockReason.QUOTE_UNAVAILABLE,
+        )
+    except (MarketDataStaleError, FuturesQuoteStaleError):
+        return _blocked(
+            repository,
+            session_id=stored_session.session_id,
+            signal_id=signal.signal_id,
+            decision_at=decision_at,
+            reason=PaperEntryBlockReason.QUOTE_STALE,
         )
     except FuturesQuoteUnavailableError:
         return _blocked(
@@ -341,15 +385,7 @@ def execute_paper_entry(
             decision_at=decision_at,
             reason=PaperEntryBlockReason.QUOTE_UNAVAILABLE,
         )
-    except FuturesQuoteStaleError:
-        return _blocked(
-            repository,
-            session_id=stored_session.session_id,
-            signal_id=signal.signal_id,
-            decision_at=decision_at,
-            reason=PaperEntryBlockReason.QUOTE_STALE,
-        )
-    except (FuturesQuoteMalformedError, ValueError):
+    except (FuturesQuoteMalformedError, MarketDataMalformedError, ValueError):
         return _blocked(
             repository,
             session_id=stored_session.session_id,
@@ -358,7 +394,7 @@ def execute_paper_entry(
             reason=PaperEntryBlockReason.QUOTE_INVALID,
         )
 
-    if quote.last_price % policy.price_tick != 0:
+    if quote.last_price % quote.tick_size != 0:
         return _blocked(
             repository,
             session_id=stored_session.session_id,
@@ -367,11 +403,11 @@ def execute_paper_entry(
             reason=PaperEntryBlockReason.PRICE_TICK_MISMATCH,
         )
     target_price = (
-        quote.last_price + _TARGET_POINTS
+        Decimal(str(spot_quote.last_price)) + _TARGET_POINTS
         if signal.direction is Direction.LONG
-        else quote.last_price - _TARGET_POINTS
+        else Decimal(str(spot_quote.last_price)) - _TARGET_POINTS
     )
-    if target_price <= 0 or target_price % policy.price_tick != 0:
+    if target_price <= 0:
         return _blocked(
             repository,
             session_id=stored_session.session_id,
@@ -393,6 +429,8 @@ def execute_paper_entry(
         entry_price=float(quote.last_price),
         entry_at=decision_at,
         target_price=float(target_price),
+        target_basis="SPOT",
+        spot_entry_price=float(spot_quote.last_price),
         exit_price=None,
         exit_at=None,
         exit_reason=None,
@@ -413,6 +451,14 @@ def execute_paper_entry(
             "fill_label": "PAPER_CMP",
             "entry_price": str(quote.last_price),
             "target_price": str(target_price),
+            "target_basis": "SPOT",
+            "spot_entry_price": str(spot_quote.last_price),
+            "spot_quote_source_timestamp": (
+                spot_quote.source_timestamp.isoformat()
+                if spot_quote.source_timestamp is not None
+                else None
+            ),
+            "futures_tick_size": str(quote.tick_size),
             "quantity": contract_snapshot.lot_size,
             "decision_at": utc_iso(decision_at),
             "quote_source_timestamp": utc_iso(quote.source_timestamp),

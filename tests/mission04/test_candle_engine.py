@@ -32,7 +32,7 @@ SPOT = SpotInstrument(
     segment="INDICES",
     instrument_type="EQ",
     tradingsymbol="NIFTY 50",
-    instrument_token=12345,
+    instrument_token=256265,
     underlying_identity="NIFTY 50",
 )
 
@@ -124,15 +124,15 @@ def _recovery_window():
     return _window(close_time=time(10, 0))
 
 
-def test_normalizes_utc_and_asia_kolkata_timestamps_to_utc_and_preserves_identity():
+def test_normalizes_instants_to_ist_and_preserves_spot_identity():
     utc_record = _row(timestamp="2030-01-07T03:45:00Z")
     ist_record = _row(timestamp="2030-01-07T09:30:00+05:30")
     result = _normalize([utc_record, ist_record])
 
     assert len(result.accepted) == 2
-    assert result.accepted[0].candle_open_at == datetime(2030, 1, 7, 3, 45, tzinfo=UTC)
-    assert result.accepted[1].candle_open_at == datetime(2030, 1, 7, 4, 0, tzinfo=UTC)
-    assert result.accepted[1].candle_close_at == datetime(2030, 1, 7, 4, 15, tzinfo=UTC)
+    assert result.accepted[0].candle_open_at == datetime(2030, 1, 7, 9, 15, tzinfo=IST)
+    assert result.accepted[1].candle_open_at == datetime(2030, 1, 7, 9, 30, tzinfo=IST)
+    assert result.accepted[1].candle_close_at == datetime(2030, 1, 7, 9, 45, tzinfo=IST)
     assert result.accepted[0].tradingsymbol == "NIFTY 50"
     assert result.accepted[0].exchange == "NSE"
     assert result.accepted[0].segment == "INDICES"
@@ -146,8 +146,11 @@ def test_offset_timestamp_source_time_and_payload_fingerprint_are_preserved():
     )
     candle = result.accepted[0]
 
-    assert candle.source_timestamp == datetime(2030, 1, 7, 4, 0, 2, tzinfo=UTC)
-    assert candle.received_at == datetime(2030, 1, 7, 5, 0, tzinfo=UTC)
+    assert candle.source_timestamp == datetime(2030, 1, 7, 9, 30, 2, tzinfo=IST)
+    assert candle.api_timestamp == datetime(
+        2030, 1, 7, 3, 45, tzinfo=UTC
+    )
+    assert candle.received_at == datetime(2030, 1, 7, 10, 30, tzinfo=IST)
     assert len(candle.payload_fingerprint) == 64
 
 
@@ -159,19 +162,19 @@ def test_day_and_year_boundary_timestamps_normalize_without_host_timezone():
         ]
     )
 
-    assert result.accepted[0].candle_open_at == datetime(2029, 12, 31, 18, 15, tzinfo=UTC)
-    assert result.accepted[1].candle_open_at == datetime(2030, 1, 6, 18, 35, tzinfo=UTC)
+    assert result.accepted[0].candle_open_at == datetime(2029, 12, 31, 23, 45, tzinfo=IST)
+    assert result.accepted[1].candle_open_at == datetime(2030, 1, 7, 0, 5, tzinfo=IST)
     assert result.out_of_order_timestamps
 
 
-def test_naive_timestamp_is_rejected_unless_adapter_timezone_is_explicit():
+def test_naive_timestamp_is_rejected_without_timezone_guessing():
     naive = _row(timestamp=datetime(2030, 1, 7, 9, 15))
     rejected = _normalize([naive])
-    adapted = _normalize([naive], naive_timezone=IST)
 
     assert rejected.accepted == ()
     assert rejected.rejected[0].code is CandleRejectionCode.NAIVE_TIMESTAMP
-    assert adapted.accepted[0].candle_open_at == datetime(2030, 1, 7, 3, 45, tzinfo=UTC)
+    with pytest.raises(CandleEngineError, match="Naive candle timestamps"):
+        _normalize([naive], naive_timezone=IST)
 
 
 @pytest.mark.parametrize(
@@ -708,26 +711,16 @@ def test_recovery_rejects_batch_with_a_different_spot_instrument(repo):
     window = _recovery_window()
     other_spot = replace(SPOT, instrument_token=54321)
     rows = _all_window_rows(window)
-    batch = HistoricalCandleBatch(
-        instrument=other_spot,
-        interval="15minute",
-        requested_start_at=window.open_at,
-        requested_end_at=expected_candle_openings(window)[-1],
-        fetched_at=window.close_at + timedelta(minutes=5),
-        source="synthetic-historical",
-        candles=tuple(rows),
-    )
-    result = recover_historical_spot_candles(
-        repo,
-        SPOT,
-        requested_start_at=window.open_at,
-        requested_end_at=expected_candle_openings(window)[-1],
-        batches=[batch],
-        session_windows=[window],
-        reference_at=window.close_at + timedelta(minutes=5),
-    )
-
-    assert result.status is RecoveryStatus.INVALID_INSTRUMENT
+    with pytest.raises(MarketDataMalformedError, match="identity"):
+        HistoricalCandleBatch(
+            instrument=other_spot,
+            interval="15minute",
+            requested_start_at=window.open_at,
+            requested_end_at=expected_candle_openings(window)[-1],
+            fetched_at=window.close_at + timedelta(minutes=5),
+            source="synthetic-historical",
+            candles=tuple(rows),
+        )
     assert repo.spot_candles_between(
         SPOT.instrument_token,
         start_at=window.open_at,

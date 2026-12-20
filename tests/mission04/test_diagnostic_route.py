@@ -81,10 +81,8 @@ def _configure_runtime(monkeypatch, tmp_path: Path) -> None:
         "MISSION04_CALENDAR_PATH": str(calendar_path),
         "MISSION04_CALENDAR_MAX_AGE_SECONDS": "604800",
         "MISSION04_MASTER_MAX_AGE_SECONDS": "3600",
-        "MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS": "30",
+        "MISSION04_QUOTE_MAX_AGE_SECONDS": "30",
         "MISSION04_QUOTE_CLOCK_SKEW_SECONDS": "1",
-        "MISSION04_PRICE_TICK": "0.05",
-        "MISSION04_MAX_HISTORY_RANGE_SECONDS": "22500",
         "MISSION04_REGULAR_SESSION_SOURCE_REFERENCE": "synthetic test source",
     }
     for name, value in values.items():
@@ -105,19 +103,18 @@ def test_runtime_configuration_missing_required_value_fails_closed(monkeypatch, 
 def test_runtime_configuration_rejects_invalid_values(monkeypatch, tmp_path):
     _configure_operator(monkeypatch)
     _configure_runtime(monkeypatch, tmp_path)
-    monkeypatch.setenv("MISSION04_CANDLE_TIMESTAMP_SEMANTICS", "INVALID")
+    monkeypatch.setenv("MISSION04_QUOTE_MAX_AGE_SECONDS", "invalid")
 
     with pytest.raises(
         mission04_diagnostic.DiagnosticConfigurationError,
-        match="CANDLE_TIMESTAMP_SEMANTICS",
+        match="MISSION04_QUOTE_MAX_AGE_SECONDS",
     ):
         mission04_diagnostic._runtime_configuration()
 
 
-def test_runtime_configuration_accepts_verified_candle_open(monkeypatch, tmp_path):
+def test_runtime_configuration_uses_verified_candle_open_semantics(monkeypatch, tmp_path):
     _configure_operator(monkeypatch)
     _configure_runtime(monkeypatch, tmp_path)
-    monkeypatch.setenv("MISSION04_CANDLE_TIMESTAMP_SEMANTICS", "CANDLE_OPEN")
 
     runtime = mission04_diagnostic._runtime_configuration()
 

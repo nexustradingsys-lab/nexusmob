@@ -43,7 +43,7 @@ def spot_instrument() -> SpotInstrument:
         segment="INDICES",
         instrument_type="EQ",
         tradingsymbol="NIFTY 50",
-        instrument_token=256,
+        instrument_token=256265,
         underlying_identity="NIFTY 50",
     )
 
@@ -58,7 +58,7 @@ def candle(
     fingerprint: str | None = None,
 ) -> NormalizedSpotCandle:
     return NormalizedSpotCandle(
-        instrument_token=256,
+        instrument_token=256265,
         tradingsymbol="NIFTY 50",
         exchange="NSE",
         segment="INDICES",
@@ -297,6 +297,7 @@ def test_quote_rejects_naive_future_and_invalid_prices():
     base_quote = FuturesQuote(
         instrument=model_instrument,
         last_price=Decimal("25000"),
+        tick_size=Decimal("0.05"),
         source_timestamp=BASE,
         received_at=BASE,
         source="synthetic",

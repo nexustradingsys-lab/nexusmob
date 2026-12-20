@@ -15,7 +15,13 @@ from app.mission04.candle_engine import (
     expected_candle_openings,
 )
 from app.mission04.instrument_registry import SelectedContract, SpotInstrument
-from app.mission04.market_data import validate_spot_instrument
+from app.mission04.market_data import (
+    MarketDataError,
+    SpotMarketDataProvider,
+    SpotQuote,
+    require_fresh_quote,
+    validate_spot_instrument,
+)
 from app.mission04.models import (
     Direction,
     EventSeverity,
@@ -196,6 +202,7 @@ def monitor_open_trade(
     provider: FuturesMarketDataProvider,
     *,
     spot_instrument: SpotInstrument,
+    spot_provider: SpotMarketDataProvider,
     spot_candles: CandleSelectionResult,
     session_window: TradingSessionWindow,
     decision_at: datetime,
@@ -210,6 +217,14 @@ def monitor_open_trade(
         raise KeyError(f"Unknown paper trade: {trade_id}")
     if trade.state not in (TradeState.OPEN, TradeState.RECOVERY_REQUIRED):
         return MonitorResult(MonitorStatus.ALREADY_TERMINAL, trade_id)
+    if trade.target_basis != "SPOT" or trade.spot_entry_price is None:
+        return _require_recovery(
+            repository,
+            trade,
+            decision_at=decision_at,
+            lease=lease,
+            reason="LEGACY_TARGET_BASIS_UNVERIFIED",
+        )
     session = repository.get_session(trade.session_id)
     if session is None:
         return _require_recovery(
@@ -279,11 +294,11 @@ def monitor_open_trade(
             quote,
             expected_instrument=trade.contract,
             reference_at=decision_at,
-            max_age=policy.futures_quote_max_age,
+            max_age=policy.quote_max_age,
             clock_skew=policy.quote_clock_skew,
         )
-        if quote.last_price % policy.price_tick != 0:
-            raise FuturesQuoteError("Quote does not align with the configured price tick.")
+        if quote.last_price % quote.tick_size != 0:
+            raise FuturesQuoteError("Quote does not align with the selected contract tick.")
     except FuturesQuoteError:
         return _require_recovery(
             repository,
@@ -354,7 +369,7 @@ def monitor_open_trade(
         or previous_quote.source_at is None
         or quote.source_timestamp.astimezone(timezone.utc)
         - previous_quote.source_at.astimezone(timezone.utc)
-        > policy.futures_quote_max_age + policy.quote_clock_skew
+        > policy.quote_max_age + policy.quote_clock_skew
     ):
         return _require_recovery(
             repository,
@@ -381,12 +396,6 @@ def monitor_open_trade(
         spot_candles.accepted,
         reference_at=decision_at,
         spot_instrument=spot_instrument,
-    )
-    _record_market_observations(
-        repository,
-        trade,
-        quote,
-        completed,
     )
     coverage_complete, coverage_reason, expected_count = _spot_coverage(
         trade,
@@ -420,6 +429,33 @@ def monitor_open_trade(
         )
     _record_stop_sequence(repository, trade, stop)
 
+    try:
+        spot_quote = spot_provider.fetch_latest_spot_quote(spot_instrument)
+        if not isinstance(spot_quote, SpotQuote) or spot_quote.instrument != spot_instrument:
+            raise ValueError("Spot quote identity does not match the validated index.")
+        spot_quote = require_fresh_quote(
+            spot_quote,
+            reference_at=decision_at,
+            max_age=policy.quote_max_age,
+            clock_skew=policy.quote_clock_skew,
+        )
+    except (MarketDataError, ValueError):
+        return _require_recovery(
+            repository,
+            trade,
+            decision_at=decision_at,
+            lease=lease,
+            reason="SPOT_QUOTE_UNVERIFIED",
+        )
+
+    _record_market_observations(
+        repository,
+        trade,
+        quote,
+        spot_quote,
+        completed,
+    )
+
     if trade.state is TradeState.RECOVERY_REQUIRED:
         verification = SystemEvent(
             event_id=_stable_id(
@@ -452,16 +488,20 @@ def monitor_open_trade(
     conditions: list[tuple[ExitReason, datetime, dict[str, object]]] = []
     target = Decimal(str(trade.target_price))
     target_hit = (
-        quote.last_price >= target
+        Decimal(str(spot_quote.last_price)) >= target
         if trade.direction is Direction.LONG
-        else quote.last_price <= target
+        else Decimal(str(spot_quote.last_price)) <= target
     )
     if target_hit:
         target_details = {
             "target_price": str(target),
-            "futures_cmp": str(quote.last_price),
-            "quote_source_at": utc_iso(quote.source_timestamp),
-            "entry_price": str(Decimal(str(trade.entry_price))),
+            "spot_cmp": str(spot_quote.last_price),
+            "spot_quote_source_at": (
+                spot_quote.source_timestamp.isoformat()
+                if spot_quote.source_timestamp is not None
+                else None
+            ),
+            "spot_entry_price": str(Decimal(str(trade.spot_entry_price))),
         }
         persist_execution_event(
             repository,
@@ -469,7 +509,7 @@ def monitor_open_trade(
             event_type="TARGET_REACHED",
             idempotency_key=(
                 f"mission04:target-reached:{trade.trade_id}:"
-                f"{utc_iso(quote.source_timestamp)}:{quote.last_price}"
+                f"{spot_quote.source_timestamp.isoformat()}:{spot_quote.last_price}"
             ),
             occurred_at=decision_at,
             payload=target_details,
@@ -724,6 +764,7 @@ def _record_market_observations(
     repository: Mission04Repository,
     trade: PaperTrade,
     quote: FuturesQuote,
+    spot_quote: SpotQuote,
     candles: Sequence[NormalizedSpotCandle],
 ) -> None:
     quote_source_at = utc_iso(quote.source_timestamp)
@@ -745,6 +786,31 @@ def _record_market_observations(
             freshness="FRESH",
             source=quote.source,
             idempotency_key=quote_key,
+        )
+    )
+    spot_source_at = (
+        spot_quote.source_timestamp.isoformat()
+        if spot_quote.source_timestamp is not None
+        else None
+    )
+    spot_received_at = utc_iso(spot_quote.received_at)
+    spot_key = (
+        f"mission04:spot-cmp:{trade.trade_id}:{spot_source_at}:"
+        f"{spot_received_at}:{spot_quote.last_price}"
+    )
+    repository.persist_market_snapshot(
+        MarketSnapshot(
+            snapshot_id=_stable_id("market-snapshot", spot_key),
+            session_id=trade.session_id,
+            trade_id=trade.trade_id,
+            role=MarketRole.SPOT,
+            instrument_token=spot_quote.instrument.instrument_token,
+            sampled_at=spot_quote.received_at,
+            source_at=spot_quote.source_timestamp,
+            last_price=float(spot_quote.last_price),
+            freshness="FRESH",
+            source=spot_quote.source,
+            idempotency_key=spot_key,
         )
     )
     persist_execution_event(

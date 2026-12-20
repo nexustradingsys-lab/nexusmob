@@ -11,16 +11,21 @@ Normal Compose startup therefore leaves it stopped.
   SQLite database at
   `/var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3` on the
   existing persistent `analysis-runs` volume.
-- Mount the calendar directory read-only and keep calendar freshness at or
-  below seven days. The provisional 2027 calendar cannot authorize trading.
-- Approve and supply all runtime policy values required by
-  `compose.option-a.mission04.override.yaml`; do not use synthetic test values.
-- Set `MISSION04_CANDLE_TIMESTAMP_SEMANTICS` only after confirming the deployed
-  Kite timestamp convention.
-- The read-only market-data adapter requires explicit `underlying` and
-  `contract_cycle` metadata for futures. It deliberately does not infer these
-  fields from symbols. Until an approved metadata source supplies them, the
-  worker fails closed and cannot select a futures contract.
+- Mount the operator-approved calendar artifact read-only. Calendar freshness
+  must be a positive integer no greater than seven days; the actual threshold
+  and artifact require operator approval. Do not use an unapproved candidate.
+- Configure the required master/quote freshness limits, clock-skew allowance,
+  and regular-session source reference. Their production values require
+  operator approval; synthetic test values are not production recommendations.
+- Futures selection uses the explicit IST-based allowlist in
+  `app/mission04/futures_contract_schedule.py`. The exact selected symbol must
+  resolve to one valid NFO futures row. Lot size and tick size come from that
+  row; the worker does not infer identity from or require Kite `underlying` or
+  `contract_cycle` fields.
+- Strategy candles, indicators, target/stop triggers, and spot identity use
+  NIFTY 50 spot only. Futures quotes are used only for simulated fills and
+  futures-based P&L. Source timestamps must be timezone-aware; internal
+  strategy timestamps normalize to Asia/Kolkata.
 - The Kite session volume is mounted read-only. Complete the normal operator
   authentication process separately; this worker does not refresh credentials.
 - The worker receives only the Kite API key and secret Docker secrets. It does
@@ -80,3 +85,6 @@ The durable SQLite lease is exclusive, renews while the worker waits, and
 retains a monotonically increasing fencing token after release. A restart
 resumes only from verified persisted state; it must not fabricate fills, exits,
 or missing market data.
+
+See [the runtime configuration matrix](mission04-runtime-configuration-matrix.md)
+for exact setting validation and approval status.

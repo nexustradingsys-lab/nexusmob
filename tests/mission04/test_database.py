@@ -99,6 +99,8 @@ def test_schema_v4_migration_adds_durable_worker_lease_release_marker(tmp_path):
         )
         """
     )
+    connection.execute("CREATE TABLE paper_trades (trade_id TEXT)")
+    connection.execute("CREATE TABLE market_candles (candle_id TEXT)")
     connection.execute(
         """
         INSERT INTO worker_leases
@@ -140,6 +142,8 @@ def test_schema_v5_migration_adds_retry_state_for_failed_recovery_alerts(tmp_pat
         )
         """
     )
+    connection.execute("CREATE TABLE paper_trades (trade_id TEXT)")
+    connection.execute("CREATE TABLE market_candles (candle_id TEXT)")
     connection.execute(
         "INSERT INTO system_events VALUES ('failed-recovery', 'RECOVERY_REQUIRED', 'FAILED')"
     )

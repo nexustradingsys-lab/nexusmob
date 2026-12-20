@@ -9,7 +9,7 @@ from typing import Generator
 
 
 DEFAULT_DATABASE_PATH = Path("/var/lib/nexus-mobile/mission04/mission04.sqlite3")
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 
 
 class Mission04DatabaseError(RuntimeError):
@@ -289,6 +289,14 @@ SET notification_attempt_count = 1
 WHERE notification_state = 'FAILED';
 """
 
+_MIGRATION_7 = """
+ALTER TABLE paper_trades ADD COLUMN target_basis TEXT NOT NULL DEFAULT 'FUTURES'
+    CHECK (target_basis IN ('FUTURES', 'SPOT'));
+ALTER TABLE paper_trades ADD COLUMN spot_entry_price REAL
+    CHECK (spot_entry_price IS NULL OR spot_entry_price > 0);
+ALTER TABLE market_candles ADD COLUMN api_timestamp TEXT;
+"""
+
 
 class Mission04Database:
     def __init__(
@@ -451,6 +459,9 @@ class Mission04Database:
                         version = 5
                     if version == 5:
                         self._apply_migration_6(connection)
+                        version = 6
+                    if version == 6:
+                        self._apply_migration_7(connection)
                     connection.commit()
                 except BaseException:
                     connection.rollback()
@@ -537,6 +548,16 @@ class Mission04Database:
         connection.execute(
             "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
             (6, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_7(connection: sqlite3.Connection) -> None:
+        for statement in _MIGRATION_7.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (7, _migration_timestamp()),
         )
 
 

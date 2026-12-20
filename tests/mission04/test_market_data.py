@@ -23,7 +23,7 @@ SPOT = SpotInstrument(
     segment="INDICES",
     instrument_type="EQ",
     tradingsymbol="NIFTY 50",
-    instrument_token=12345,
+    instrument_token=256265,
     underlying_identity="NIFTY 50",
 )
 

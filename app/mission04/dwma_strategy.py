@@ -40,14 +40,15 @@ class HeikinAshiCandle:
     received_at: datetime
     data_source: str
     payload_fingerprint: str
+    api_timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
         if (
             isinstance(self.instrument_token, bool)
             or not isinstance(self.instrument_token, int)
-            or self.instrument_token <= 0
+            or self.instrument_token != 256265
         ):
-            raise ValueError("Heikin Ashi instrument token must be positive.")
+            raise ValueError("Heikin Ashi candles require NIFTY 50 spot token 256265.")
         if (
             self.tradingsymbol != "NIFTY 50"
             or self.exchange != "NSE"
@@ -59,8 +60,11 @@ class HeikinAshiCandle:
             raise ValueError("Heikin Ashi candles must preserve NIFTY 50 spot identity.")
         for field in ("candle_open_at", "candle_close_at", "received_at"):
             require_aware(getattr(self, field), field)
+            object.__setattr__(self, field, getattr(self, field).astimezone(_IST))
         if self.source_timestamp is not None:
             require_aware(self.source_timestamp, "source_timestamp")
+        if self.api_timestamp is not None:
+            require_aware(self.api_timestamp, "api_timestamp")
         if self.candle_close_at - self.candle_open_at != _CANDLE_DURATION:
             raise ValueError("Heikin Ashi candle must span exactly 15 minutes.")
         _validate_ohlc(self.open, self.high, self.low, self.close)
@@ -108,7 +112,7 @@ class PreparedStrategyInput:
                 or value <= 0
             ):
                 raise ValueError("DWMA values must be finite and positive.")
-        object.__setattr__(self, "reference_at", self.reference_at.astimezone(timezone.utc))
+        object.__setattr__(self, "reference_at", self.reference_at.astimezone(_IST))
 
 
 def wma(values: Iterable[float | None], length: int) -> tuple[float | None, ...]:
@@ -174,6 +178,7 @@ def to_heikin_ashi(
                 received_at=candle.received_at,
                 data_source=candle.data_source,
                 payload_fingerprint=candle.payload_fingerprint,
+                api_timestamp=candle.api_timestamp,
             )
         )
         previous_open = ha_open
@@ -191,17 +196,17 @@ def prepare_strategy_input(
         require_aware(reference_at, "reference_at")
     except ValueError as exc:
         raise StrategyDataError(str(exc)) from exc
-    reference_utc = reference_at.astimezone(timezone.utc)
+    reference_ist = reference_at.astimezone(_IST)
     regular = tuple(candles)
     if any(not isinstance(candle, NormalizedSpotCandle) for candle in regular):
         raise StrategyDataError("Strategy input accepts only Phase 5 normalized spot candles.")
     _validate_candle_sequence(regular)
     for candle in regular:
-        if candle.candle_close_at > reference_utc:
+        if candle.candle_close_at > reference_ist:
             raise StrategyDataError("Strategy input contains an incomplete spot candle.")
-        if candle.received_at > reference_utc or (
+        if candle.received_at > reference_ist or (
             candle.source_timestamp is not None
-            and candle.source_timestamp > reference_utc
+            and candle.source_timestamp.astimezone(_IST) > reference_ist
         ):
             raise StrategyDataError("Strategy input contains future-dated candle metadata.")
     ha_candles = to_heikin_ashi(regular)
@@ -213,7 +218,7 @@ def prepare_strategy_input(
         regular_candles=regular,
         heikin_ashi_candles=ha_candles,
         dwma_values=dwma_values,
-        reference_at=reference_utc,
+        reference_at=reference_ist,
     )
 
 
@@ -261,6 +266,13 @@ def _validate_candle_sequence(candles: Sequence[NormalizedSpotCandle]) -> None:
         if previous is not None and open_at <= previous:
             reason = "duplicate" if open_at == previous else "out-of-order"
             raise StrategyDataError(f"Strategy candles contain a {reason} timestamp.")
+        if previous is not None and (
+            open_at - previous != _CANDLE_DURATION
+            or open_at.astimezone(_IST).date() != previous.astimezone(_IST).date()
+        ):
+            raise StrategyDataError(
+                "Strategy candles contain a missing bar or a trading-session boundary."
+            )
         local_open = open_at.astimezone(_IST)
         if (
             local_open.second != 0

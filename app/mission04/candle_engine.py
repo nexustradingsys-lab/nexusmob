@@ -87,12 +87,13 @@ class NormalizedSpotCandle:
     received_at: datetime
     data_source: str
     payload_fingerprint: str
+    api_timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
         if (
             isinstance(self.instrument_token, bool)
             or not isinstance(self.instrument_token, int)
-            or self.instrument_token <= 0
+            or self.instrument_token != 256265
         ):
             raise ValueError("instrument_token must be positive.")
         if (
@@ -110,13 +111,11 @@ class NormalizedSpotCandle:
         if self.source_timestamp is not None:
             require_aware(self.source_timestamp, "source_timestamp")
         for field in ("candle_open_at", "candle_close_at", "received_at"):
-            if getattr(self, field).utcoffset() != timedelta(0):
-                raise ValueError("Normalized candle timestamps must be UTC.")
-        if (
-            self.source_timestamp is not None
-            and self.source_timestamp.utcoffset() != timedelta(0)
-        ):
-            raise ValueError("Normalized source_timestamp must be UTC.")
+            object.__setattr__(
+                self, field, getattr(self, field).astimezone(_IST)
+            )
+        if self.api_timestamp is not None:
+            require_aware(self.api_timestamp, "api_timestamp")
         if self.candle_close_at - self.candle_open_at != _CANDLE_DURATION:
             raise ValueError("Candle close must be exactly 15 minutes after its open.")
         _validate_ohlc(self.open, self.high, self.low, self.close)
@@ -147,6 +146,7 @@ class NormalizedSpotCandle:
             volume=self.volume,
             source=self.data_source,
             received_at=self.received_at,
+            api_timestamp=self.api_timestamp,
         )
 
 
@@ -219,8 +219,8 @@ class TradingSessionWindow:
             or not self.source_reference.strip()
         ):
             raise ValueError("Session window requires verified calendar provenance.")
-        object.__setattr__(self, "open_at", local_open.astimezone(timezone.utc))
-        object.__setattr__(self, "close_at", local_close.astimezone(timezone.utc))
+        object.__setattr__(self, "open_at", local_open)
+        object.__setattr__(self, "close_at", local_close)
 
 
 @dataclass(frozen=True)
@@ -371,18 +371,20 @@ def normalize_spot_candles(
     naive_timezone: tzinfo | None = None,
 ) -> CandleNormalizationResult:
     instrument = validate_spot_instrument(instrument)
+    if naive_timezone is not None:
+        raise CandleEngineError("Naive candle timestamps are rejected without a verified API timezone.")
     if interval != SPOT_CANDLE_INTERVAL:
         raise CandleEngineError("Mission 04 candle interval must be 15minute.")
     _require_source(data_source, "data_source")
-    received_utc = _to_utc(received_at, "received_at")
+    received_ist = received_at.astimezone(_IST)
     if (requested_start_at is None) != (requested_end_at is None):
         raise ValueError("Both requested_start_at and requested_end_at must be supplied together.")
-    request_start = _to_utc(requested_start_at, "requested_start_at") if requested_start_at else None
-    request_end = _to_utc(requested_end_at, "requested_end_at") if requested_end_at else None
+    request_start = requested_start_at.astimezone(_IST) if requested_start_at else None
+    request_end = requested_end_at.astimezone(_IST) if requested_end_at else None
     if request_start is not None and request_end is not None and request_end < request_start:
         raise ValueError("requested_end_at must not precede requested_start_at.")
     batch_source_utc = (
-        _to_utc(batch_source_timestamp, "batch_source_timestamp")
+        batch_source_timestamp
         if batch_source_timestamp is not None
         else None
     )
@@ -407,7 +409,10 @@ def normalize_spot_candles(
             candle_open_at = _record_timestamp(
                 raw.get("timestamp", raw.get("date")),
                 "timestamp",
-                naive_timezone=naive_timezone,
+            )
+            api_timestamp = _parse_api_timestamp(
+                raw.get("api_timestamp", raw.get("timestamp", raw.get("date"))),
+                "api_timestamp",
             )
         except _RecordFailure as exc:
             rejected.append(CandleRejection(index, exc.code, str(exc)))
@@ -445,7 +450,6 @@ def normalize_spot_candles(
                 _record_timestamp(
                     source_timestamp_value,
                     "source_timestamp",
-                    naive_timezone=naive_timezone,
                 )
                 if source_timestamp_value is not None
                 else None
@@ -502,6 +506,7 @@ def normalize_spot_candles(
             interval=interval,
             candle_open_at=candle_open_at,
             source_timestamp=source_timestamp,
+            api_timestamp=api_timestamp,
             open_price=open_price,
             high_price=high_price,
             low_price=low_price,
@@ -526,9 +531,10 @@ def normalize_spot_candles(
                 close=close_price,
                 volume=volume,
                 source_timestamp=source_timestamp,
-                received_at=received_utc,
+                received_at=received_ist,
                 data_source=data_source,
                 payload_fingerprint=payload_fingerprint,
+                api_timestamp=api_timestamp,
             )
         except ValueError as exc:
             rejected.append(
@@ -1024,7 +1030,7 @@ def _record_timestamp(
     value: object,
     field: str,
     *,
-    naive_timezone: tzinfo | None,
+    naive_timezone: tzinfo | None = None,
 ) -> datetime:
     if value is None:
         code = (
@@ -1055,18 +1061,10 @@ def _record_timestamp(
             CandleRejectionCode.INVALID_TIMESTAMP, f"{field} has an invalid timezone."
         ) from exc
     if parsed.tzinfo is None or offset is None:
-        if naive_timezone is None:
-            raise _RecordFailure(
-                CandleRejectionCode.NAIVE_TIMESTAMP,
-                f"{field} is naive and no explicit adapter timezone was supplied.",
-            )
-        try:
-            parsed = parsed.replace(tzinfo=naive_timezone)
-        except (TypeError, ValueError) as exc:
-            raise _RecordFailure(
-                CandleRejectionCode.INVALID_TIMESTAMP,
-                f"{field} could not use the explicitly supplied timezone.",
-            ) from exc
+        raise _RecordFailure(
+            CandleRejectionCode.NAIVE_TIMESTAMP,
+            f"{field} is naive; Mission 04 requires timezone-aware timestamps.",
+        )
     try:
         offset = parsed.utcoffset()
     except (OverflowError, TypeError, ValueError) as exc:
@@ -1077,7 +1075,40 @@ def _record_timestamp(
         raise _RecordFailure(
             CandleRejectionCode.INVALID_TIMESTAMP, f"{field} has an invalid timezone."
         )
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(_IST)
+
+
+def _parse_api_timestamp(value: object, field: str) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+            )
+        except ValueError as exc:
+            raise _RecordFailure(
+                CandleRejectionCode.INVALID_TIMESTAMP,
+                f"{field} is not a valid ISO-8601 timestamp.",
+            ) from exc
+    else:
+        raise _RecordFailure(
+            CandleRejectionCode.INVALID_TIMESTAMP,
+            f"{field} must be a datetime or ISO-8601 string.",
+        )
+    try:
+        offset = parsed.utcoffset()
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise _RecordFailure(
+            CandleRejectionCode.INVALID_TIMESTAMP,
+            f"{field} has an invalid timezone.",
+        ) from exc
+    if parsed.tzinfo is None or offset is None:
+        raise _RecordFailure(
+            CandleRejectionCode.NAIVE_TIMESTAMP,
+            f"{field} is naive; Mission 04 requires timezone-aware timestamps.",
+        )
+    return parsed
 
 
 def _identity_mismatch(raw: Mapping[str, object], instrument: SpotInstrument) -> str | None:
@@ -1157,6 +1188,7 @@ def _fingerprint_candle(
     interval: str,
     candle_open_at: datetime,
     source_timestamp: datetime | None,
+    api_timestamp: datetime | None,
     open_price: float,
     high_price: float,
     low_price: float,
@@ -1179,6 +1211,7 @@ def _fingerprint_candle(
         "close": close_price,
         "volume": volume,
         "source_timestamp": utc_iso(source_timestamp) if source_timestamp else None,
+        "api_timestamp": api_timestamp.isoformat() if api_timestamp else None,
         "data_source": data_source,
     }
     encoded = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
@@ -1219,6 +1252,7 @@ def _from_persisted(row: SpotCandle, instrument: SpotInstrument) -> NormalizedSp
         interval=row.interval,
         candle_open_at=row.candle_open_at.astimezone(timezone.utc),
         source_timestamp=None,
+        api_timestamp=row.api_timestamp,
         open_price=row.open,
         high_price=row.high,
         low_price=row.low,
@@ -1245,6 +1279,7 @@ def _from_persisted(row: SpotCandle, instrument: SpotInstrument) -> NormalizedSp
         received_at=row.received_at.astimezone(timezone.utc),
         data_source=row.source,
         payload_fingerprint=payload_fingerprint,
+        api_timestamp=row.api_timestamp,
     )
 
 

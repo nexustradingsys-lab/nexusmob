@@ -128,7 +128,7 @@ def test_spot_candle_history_is_ordered_and_market_snapshot_is_idempotent(repo):
     repo.persist_candle(later)
     repo.persist_candle(earlier)
     candles = repo.spot_candles_between(
-        12345,
+        256265,
         start_at=BASE,
         end_at=BASE + timedelta(minutes=15),
     )
@@ -139,7 +139,7 @@ def test_spot_candle_history_is_ordered_and_market_snapshot_is_idempotent(repo):
         session_id=session.session_id,
         trade_id=None,
         role=MarketRole.SPOT,
-        instrument_token=12345,
+        instrument_token=256265,
         sampled_at=BASE + timedelta(minutes=15),
         source_at=None,
         last_price=101.0,
@@ -151,7 +151,7 @@ def test_spot_candle_history_is_ordered_and_market_snapshot_is_idempotent(repo):
     assert repo.persist_market_snapshot(snapshot) is False
     with pytest.raises(ValueError):
         repo.spot_candles_between(
-            12345,
+            256265,
             start_at=BASE,
             end_at=BASE,
             limit=10_001,

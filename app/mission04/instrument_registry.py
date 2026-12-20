@@ -1,32 +1,31 @@
-"""Pure resolvers over caller-supplied, canonicalized instrument-master records.
-
-The shared Kite field names follow the repository's market-data code. Futures
-records additionally require explicit ``underlying`` and ``contract_cycle``
-metadata; the latter must be supplied by an audited normalizer, not inferred
-from a symbol prefix.
-"""
+"""Pure resolvers over caller-supplied Kite instrument-master records."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import unicodedata
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
+from app.mission04.futures_contract_schedule import (
+    select_futures_contract_for_time,
+)
+
 _IST = ZoneInfo("Asia/Kolkata")
 _SPOT_SYMBOL = "NIFTY 50"
 _SPOT_EXCHANGE = "NSE"
 _SPOT_SEGMENT = "INDICES"
 _SPOT_TYPE = "EQ"
+_SPOT_TOKEN = 256265
 _FUTURES_EXCHANGE = "NFO"
 _FUTURES_SEGMENT = "NFO-FUT"
 _FUTURES_TYPE = "FUT"
 _NIFTY_UNDERLYING = "NIFTY"
 _MONTHLY_CYCLE = "MONTHLY"
-_WEEKLY_CYCLE = "WEEKLY"
 
 
 class RegistryResolutionError(ValueError):
@@ -195,27 +194,10 @@ def _prepare_master(
         if token in tokens:
             raise RegistryResolutionError(f"instrument master has duplicate token {token}")
         tokens.add(token)
-        if _normalize(row["instrument_type"]) == _FUTURES_TYPE:
-            _validate_futures_master_row(row, index)
         canonical_rows.append(row)
 
     fingerprint = _fingerprint(canonical_rows)
     return _PreparedMaster(rows, master_fetched_at, fingerprint)
-
-
-def _validate_futures_master_row(row: Mapping[str, object], index: int) -> None:
-    underlying = row.get("underlying")
-    if not isinstance(underlying, str) or not underlying.strip():
-        raise RegistryResolutionError(
-            f"futures row {index} is missing canonical underlying metadata"
-        )
-    cycle = _normalize(row.get("contract_cycle"))
-    if cycle not in {_MONTHLY_CYCLE, _WEEKLY_CYCLE}:
-        raise RegistryResolutionError(
-            f"futures row {index} must identify MONTHLY or WEEKLY contract_cycle"
-        )
-    _parse_expiry(row.get("expiry"), f"futures row {index} expiry")
-    _positive_integer(row.get("lot_size"), f"futures row {index} lot_size")
 
 
 def _resolve_spot(rows: tuple[Mapping[str, object], ...]) -> SpotInstrument:
@@ -226,10 +208,11 @@ def _resolve_spot(rows: tuple[Mapping[str, object], ...]) -> SpotInstrument:
         and _normalize(row["exchange"]) == _SPOT_EXCHANGE
         and _normalize(row["segment"]) == _SPOT_SEGMENT
         and _normalize(row["instrument_type"]) == _SPOT_TYPE
+        and row.get("instrument_token") == _SPOT_TOKEN
     ]
     if not candidates:
         raise RegistryResolutionError(
-            "no valid NIFTY 50 spot instrument (expected NSE/INDICES/EQ and exact NIFTY 50 symbol)"
+            "no valid NIFTY 50 spot instrument (expected NSE/INDICES/EQ, exact NIFTY 50 symbol, and token 256265)"
         )
     if len(candidates) != 1:
         raise RegistryResolutionError(
@@ -247,105 +230,61 @@ def _resolve_spot(rows: tuple[Mapping[str, object], ...]) -> SpotInstrument:
 
 
 def _select_contract(prepared: _PreparedMaster, trading_at: datetime) -> SelectedContract:
-    selection_date = _trading_date(trading_at)
-    candidates: list[FuturesInstrument] = []
-    for index, row in enumerate(prepared.rows):
-        if (
-            _normalize(row["exchange"]) != _FUTURES_EXCHANGE
-            or _normalize(row["segment"]) != _FUTURES_SEGMENT
-            or _normalize(row["instrument_type"]) != _FUTURES_TYPE
-            or _normalize(row.get("underlying")) != _NIFTY_UNDERLYING
-            or _normalize(row.get("contract_cycle")) != _MONTHLY_CYCLE
-        ):
-            continue
-        candidates.append(
-            FuturesInstrument(
-                exchange=_FUTURES_EXCHANGE,
-                segment=_FUTURES_SEGMENT,
-                instrument_type=_FUTURES_TYPE,
-                tradingsymbol=str(row["tradingsymbol"]).strip(),
-                instrument_token=_positive_integer(
-                    row.get("instrument_token"), f"futures row {index} instrument_token"
-                ),
-                underlying_identity=_NIFTY_UNDERLYING,
-                expiry=_parse_expiry(row.get("expiry"), f"futures row {index} expiry"),
-                lot_size=_positive_integer(
-                    row.get("lot_size"), f"futures row {index} lot_size"
-                ),
-                contract_cycle=_MONTHLY_CYCLE,
-            )
-        )
+    try:
+        selection = select_futures_contract_for_time(trading_at)
+    except (TypeError, ValueError) as exc:
+        raise RegistryResolutionError(str(exc)) from exc
 
-    if not candidates:
-        raise RegistryResolutionError(
-            "no NFO/NFO-FUT NIFTY monthly futures candidates in the supplied master"
-        )
-    _reject_ambiguous_contracts(candidates)
-
-    preferred_month = _preferred_month(selection_date)
-    eligible = [
-        candidate
-        for candidate in candidates
-        if candidate.expiry >= selection_date
-        and _month_index(candidate.expiry) >= _month_index(preferred_month)
+    matches = [
+        row for row in prepared.rows
+        if row.get("tradingsymbol") == selection.tradingsymbol
     ]
-    if not eligible:
+    if not matches:
         raise RegistryResolutionError(
-            f"no unexpired monthly NIFTY futures contract on or after preferred month "
-            f"{preferred_month:%Y-%m}"
+            f"selected futures symbol {selection.tradingsymbol} is absent from the instrument master"
         )
-    selected = min(eligible, key=lambda candidate: candidate.expiry)
-    reason = (
-        "PREFERRED_MONTH"
-        if (selected.expiry.year, selected.expiry.month)
-        == (preferred_month.year, preferred_month.month)
-        else "NEXT_VALID_MONTH_FALLBACK"
-    )
+    if len(matches) != 1:
+        raise RegistryResolutionError(
+            f"selected futures symbol {selection.tradingsymbol} is ambiguous in the instrument master"
+        )
+    row = matches[0]
+    if (
+        _normalize(row["exchange"]) != _FUTURES_EXCHANGE
+        or _normalize(row["segment"]) != _FUTURES_SEGMENT
+        or _normalize(row["instrument_type"]) != _FUTURES_TYPE
+    ):
+        raise RegistryResolutionError(
+            f"selected futures symbol {selection.tradingsymbol} has invalid NFO futures identity"
+        )
+
+    expiry = _parse_expiry(row.get("expiry"), "selected futures expiry")
+    if (expiry.year, expiry.month) != selection.contract_month:
+        raise RegistryResolutionError(
+            f"selected futures symbol {selection.tradingsymbol} has an expiry outside its mapped month"
+        )
+    if expiry < selection.trading_date:
+        raise RegistryResolutionError(
+            f"selected futures symbol {selection.tradingsymbol} is expired"
+        )
+    lot_size = _positive_integer(row.get("lot_size"), "selected futures lot_size")
+    _positive_decimal(row.get("tick_size"), "selected futures tick_size")
+    token = _positive_integer(row.get("instrument_token"), "selected futures instrument_token")
+
     return SelectedContract(
-        exchange=selected.exchange,
-        segment=selected.segment,
-        instrument_type=selected.instrument_type,
-        tradingsymbol=selected.tradingsymbol,
-        instrument_token=selected.instrument_token,
-        underlying_identity=selected.underlying_identity,
-        expiry=selected.expiry,
-        lot_size=selected.lot_size,
-        contract_cycle=selected.contract_cycle,
+        exchange=_FUTURES_EXCHANGE,
+        segment=_FUTURES_SEGMENT,
+        instrument_type=_FUTURES_TYPE,
+        tradingsymbol=selection.tradingsymbol,
+        instrument_token=token,
+        underlying_identity=_NIFTY_UNDERLYING,
+        expiry=expiry,
+        lot_size=lot_size,
+        contract_cycle=_MONTHLY_CYCLE,
         master_fetched_at=prepared.fetched_at,
         master_fingerprint=prepared.fingerprint,
-        selection_date=selection_date,
-        selection_reason=reason,
+        selection_date=selection.trading_date,
+        selection_reason=selection.selection_reason,
     )
-
-
-def _reject_ambiguous_contracts(candidates: list[FuturesInstrument]) -> None:
-    seen_months: set[tuple[int, int]] = set()
-    seen_symbols: set[str] = set()
-    for candidate in candidates:
-        month = (candidate.expiry.year, candidate.expiry.month)
-        symbol = _normalize(candidate.tradingsymbol)
-        if month in seen_months:
-            raise RegistryResolutionError(
-                f"duplicate or ambiguous NIFTY monthly futures contracts for {month[0]:04d}-{month[1]:02d}"
-            )
-        if symbol in seen_symbols:
-            raise RegistryResolutionError(
-                f"duplicate NIFTY monthly futures tradingsymbol {candidate.tradingsymbol}"
-            )
-        seen_months.add(month)
-        seen_symbols.add(symbol)
-
-
-def _preferred_month(trading_date: date) -> date:
-    if trading_date.day <= 23:
-        return trading_date.replace(day=1)
-    year = trading_date.year + (1 if trading_date.month == 12 else 0)
-    month = 1 if trading_date.month == 12 else trading_date.month + 1
-    return date(year, month, 1)
-
-
-def _month_index(value: date) -> int:
-    return value.year * 12 + value.month
 
 
 def _trading_date(trading_at: datetime) -> date:
@@ -374,6 +313,20 @@ def _positive_integer(value: object, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise RegistryResolutionError(f"{field} must be a positive integer")
     return value
+
+
+def _positive_decimal(value: object, field: str) -> Decimal:
+    if isinstance(value, bool):
+        raise RegistryResolutionError(f"{field} must be a finite positive decimal")
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise RegistryResolutionError(
+            f"{field} must be a finite positive decimal"
+        ) from exc
+    if not parsed.is_finite() or parsed <= 0:
+        raise RegistryResolutionError(f"{field} must be a finite positive decimal")
+    return parsed
 
 
 def _normalize(value: object) -> str:

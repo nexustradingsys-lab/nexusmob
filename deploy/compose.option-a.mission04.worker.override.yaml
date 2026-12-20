@@ -16,13 +16,9 @@ services:
       MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
       MISSION04_CALENDAR_MAX_AGE_SECONDS: "${MISSION04_CALENDAR_MAX_AGE_SECONDS:?Set the approved calendar age limit}"
       MISSION04_MASTER_MAX_AGE_SECONDS: "${MISSION04_MASTER_MAX_AGE_SECONDS:?Set the approved instrument-master age limit}"
-      MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS: "${MISSION04_FUTURES_QUOTE_MAX_AGE_SECONDS:?Set the approved futures quote age limit}"
-      MISSION04_PRICE_TICK: "${MISSION04_PRICE_TICK:?Set the validated futures price tick}"
+      MISSION04_QUOTE_MAX_AGE_SECONDS: "${MISSION04_QUOTE_MAX_AGE_SECONDS:?Set the approved quote age limit}"
       MISSION04_QUOTE_CLOCK_SKEW_SECONDS: "${MISSION04_QUOTE_CLOCK_SKEW_SECONDS:?Set the approved quote clock-skew limit}"
-      MISSION04_MAX_HISTORY_RANGE_SECONDS: "${MISSION04_MAX_HISTORY_RANGE_SECONDS:?Set the approved history range}"
       MISSION04_REGULAR_SESSION_SOURCE_REFERENCE: "${MISSION04_REGULAR_SESSION_SOURCE_REFERENCE:?Set the verified regular-session source}"
-      MISSION04_CANDLE_TIMESTAMP_SEMANTICS: "${MISSION04_CANDLE_TIMESTAMP_SEMANTICS:?Set only after verifying Kite candle timestamps}"
-      MISSION04_NAIVE_TIMESTAMP_TIMEZONE: "${MISSION04_NAIVE_TIMESTAMP_TIMEZONE:-}"
       MOBILE_AUTH_SESSION_PATH: /var/lib/nexus-mobile/auth/zerodha_session.json
     secrets:
       - kite_api_key

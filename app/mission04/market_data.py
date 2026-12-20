@@ -4,12 +4,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import math
 from typing import Mapping, Protocol, Sequence
+from zoneinfo import ZoneInfo
 
 from app.mission04.instrument_registry import SpotInstrument
 from app.mission04.models import require_aware
 
 
 SPOT_CANDLE_INTERVAL = "15minute"
+_IST = ZoneInfo("Asia/Kolkata")
 
 
 class MarketDataError(RuntimeError):
@@ -39,7 +41,7 @@ def validate_spot_instrument(instrument: object) -> SpotInstrument:
         or instrument.underlying_identity != "NIFTY 50"
         or isinstance(instrument.instrument_token, bool)
         or not isinstance(instrument.instrument_token, int)
-        or instrument.instrument_token <= 0
+        or instrument.instrument_token != 256265
     ):
         raise MarketDataMalformedError("Spot instrument identity failed validation.")
     return instrument
@@ -74,6 +76,8 @@ class HistoricalCandleBatch:
                 raise MarketDataMalformedError(str(exc)) from exc
         if self.requested_end_at < self.requested_start_at:
             raise MarketDataMalformedError("Requested end must not precede requested start.")
+        for field in ("requested_start_at", "requested_end_at", "fetched_at"):
+            object.__setattr__(self, field, getattr(self, field).astimezone(_IST))
         if not isinstance(self.source, str) or not self.source.strip():
             raise MarketDataMalformedError("Market-data source must be a non-empty string.")
         if not isinstance(self.candles, Sequence):
@@ -104,6 +108,7 @@ class SpotQuote:
             raise MarketDataMalformedError(str(exc)) from exc
         if not isinstance(self.source, str) or not self.source.strip():
             raise MarketDataMalformedError("Market-data source must be a non-empty string.")
+        object.__setattr__(self, "received_at", self.received_at.astimezone(_IST))
 
 
 class SpotMarketDataProvider(Protocol):
@@ -124,6 +129,7 @@ def require_fresh_quote(
     *,
     reference_at: datetime,
     max_age: timedelta,
+    clock_skew: timedelta = timedelta(0),
 ) -> SpotQuote:
     try:
         require_aware(reference_at, "reference_at")
@@ -131,11 +137,19 @@ def require_fresh_quote(
         raise MarketDataMalformedError(str(exc)) from exc
     if not isinstance(max_age, timedelta) or max_age <= timedelta(0):
         raise ValueError("max_age must be a positive timedelta.")
+    if not isinstance(clock_skew, timedelta) or clock_skew < timedelta(0):
+        raise ValueError("clock_skew must be a non-negative timedelta.")
     if quote.source_timestamp is None:
         raise MarketDataStaleError("Quote has no verified source timestamp.")
-    age = reference_at.astimezone(timezone.utc) - quote.source_timestamp.astimezone(
-        timezone.utc
-    )
-    if age < timedelta(0) or age > max_age:
+    reference = reference_at.astimezone(timezone.utc)
+    received = quote.received_at.astimezone(timezone.utc)
+    source = quote.source_timestamp.astimezone(timezone.utc)
+    age = reference - source
+    if (
+        received > reference + clock_skew
+        or source > reference + clock_skew
+        or age < -clock_skew
+        or age > max_age
+    ):
         raise MarketDataStaleError("Quote source timestamp is future-dated or stale.")
     return quote

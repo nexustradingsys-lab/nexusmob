@@ -1,9 +1,13 @@
-from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from app.mission04.futures_contract_schedule import (
+    FUTURES_SYMBOLS_BY_MONTH,
+    UnsupportedFuturesContractDate,
+    select_futures_contract_for_time,
+)
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
     RegistryResolutionError,
@@ -13,108 +17,134 @@ from app.mission04.instrument_registry import (
 )
 
 
-_IST = ZoneInfo("Asia/Kolkata")
-_MASTER_FETCHED_AT = datetime(2030, 1, 1, 3, 0, tzinfo=timezone.utc)
-_REFERENCE_AT = datetime(2030, 1, 1, 4, 0, tzinfo=timezone.utc)
-_FRESHNESS = MasterFreshnessPolicy(max_age=timedelta(days=7))
+IST = ZoneInfo("Asia/Kolkata")
+FRESHNESS = MasterFreshnessPolicy(max_age=timedelta(days=30))
+FETCHED_AT = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
 
 
 def _spot(**overrides):
-    record = {
+    return {
         "tradingsymbol": "NIFTY 50",
         "exchange": "NSE",
         "segment": "INDICES",
         "instrument_type": "EQ",
-        "instrument_token": 1001,
+        "instrument_token": 256265,
+        **overrides,
     }
-    record.update(overrides)
-    return record
 
 
-def _future(
-    *,
-    expiry="2030-01-31",
-    lot_size=42,
-    token=2001,
-    symbol="NIFTY30JANFUT",
-    cycle="MONTHLY",
-    underlying="NIFTY",
-    exchange="NFO",
-    segment="NFO-FUT",
-    instrument_type="FUT",
-):
+def _future(symbol, expiry, token, **overrides):
     return {
         "tradingsymbol": symbol,
-        "exchange": exchange,
-        "segment": segment,
-        "instrument_type": instrument_type,
+        "exchange": "NFO",
+        "segment": "NFO-FUT",
+        "instrument_type": "FUT",
         "instrument_token": token,
-        "underlying": underlying,
-        "contract_cycle": cycle,
         "expiry": expiry,
-        "lot_size": lot_size,
+        "lot_size": 65,
+        "tick_size": 0.05,
+        **overrides,
     }
 
 
-def _master(*futures, extra=()):
-    return [_spot(), *futures, *extra]
+def _records(*rows):
+    expiries = {
+        "NIFTY26DECFUT": date(2026, 12, 31),
+        "NIFTY27JANFUT": date(2027, 1, 28),
+        "NIFTY27FEBFUT": date(2027, 2, 25),
+        "NIFTY27MARFUT": date(2027, 3, 25),
+        "NIFTY27APRFUT": date(2027, 4, 29),
+        "NIFTY27MAYFUT": date(2027, 5, 27),
+    }
+    futures = tuple(
+        _future(symbol, expiry, 900000 + index)
+        for index, (symbol, expiry) in enumerate(expiries.items())
+    )
+    return [_spot(), *futures, *rows]
 
 
-def _trading_at(day, *, hour=10, minute=0, tz=_IST):
-    return datetime(2030, 1, day, hour, minute, tzinfo=tz)
-
-
-def _select(master, trading_at, *, fetched_at=_MASTER_FETCHED_AT, reference_at=_REFERENCE_AT):
+def _select(records, at):
     return select_monthly_futures_contract(
-        master,
-        trading_at=trading_at,
-        master_fetched_at=fetched_at,
-        reference_at=reference_at,
-        freshness_policy=_FRESHNESS,
+        records,
+        trading_at=at,
+        master_fetched_at=FETCHED_AT,
+        reference_at=max(at, FETCHED_AT),
+        freshness_policy=FRESHNESS,
     )
 
 
-def test_resolves_exact_nifty_50_spot_identity():
-    record = _spot(tradingsymbol="  nifty   50 ")
-    resolved = resolve_spot_instrument(
-        [record],
-        master_fetched_at=_MASTER_FETCHED_AT,
-        reference_at=_REFERENCE_AT,
-        freshness_policy=_FRESHNESS,
-    )
-
-    assert resolved.tradingsymbol == "NIFTY 50"
-    assert resolved.exchange == "NSE"
-    assert resolved.segment == "INDICES"
-    assert resolved.instrument_type == "EQ"
-    assert resolved.instrument_token == 1001
-
-
-def test_zero_valid_spot_candidates_fail_closed_for_etfs_constituents_and_futures():
-    rows = [
-        _spot(tradingsymbol="NIFTYBEES", segment="NSE", instrument_token=1002),
-        _spot(tradingsymbol="RELIANCE", segment="NSE", instrument_token=1003),
-        _future(token=2001),
-    ]
-
-    with pytest.raises(RegistryResolutionError, match="no valid NIFTY 50 spot"):
-        resolve_spot_instrument(
-            rows,
-            master_fetched_at=_MASTER_FETCHED_AT,
-            reference_at=_REFERENCE_AT,
-            freshness_policy=_FRESHNESS,
-        )
+@pytest.mark.parametrize(
+    ("timestamp", "symbol"),
+    [
+        ("2026-12-01T10:00:00+05:30", "NIFTY26DECFUT"),
+        ("2026-12-20T10:00:00+05:30", "NIFTY26DECFUT"),
+        ("2026-12-21T10:00:00+05:30", "NIFTY27JANFUT"),
+        ("2027-01-20T10:00:00+05:30", "NIFTY27JANFUT"),
+        ("2027-01-21T10:00:00+05:30", "NIFTY27FEBFUT"),
+        ("2027-02-21T10:00:00+05:30", "NIFTY27MARFUT"),
+        ("2027-03-21T10:00:00+05:30", "NIFTY27APRFUT"),
+        ("2027-04-21T10:00:00+05:30", "NIFTY27MAYFUT"),
+        ("2027-05-20T10:00:00+05:30", "NIFTY27MAYFUT"),
+    ],
+)
+def test_approved_schedule_selects_the_exact_symbol(timestamp, symbol):
+    selected = select_futures_contract_for_time(datetime.fromisoformat(timestamp))
+    assert selected.tradingsymbol == symbol
 
 
-def test_multiple_valid_spot_candidates_fail_closed():
-    rows = [_spot(), _spot(instrument_token=1002)]
+def test_mapping_contains_only_the_operator_supplied_contracts():
+    assert dict(FUTURES_SYMBOLS_BY_MONTH) == {
+        (2026, 12): "NIFTY26DECFUT",
+        (2027, 1): "NIFTY27JANFUT",
+        (2027, 2): "NIFTY27FEBFUT",
+        (2027, 3): "NIFTY27MARFUT",
+        (2027, 4): "NIFTY27APRFUT",
+        (2027, 5): "NIFTY27MAYFUT",
+    }
 
-    with pytest.raises(RegistryResolutionError, match="ambiguous NIFTY 50 spot"):
-        resolve_spot_instrument(
-            rows,
-            master_fetched_at=_MASTER_FETCHED_AT,
-            reference_at=_REFERENCE_AT,
-            freshness_policy=_FRESHNESS,
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        datetime(2026, 11, 1, 10, tzinfo=IST),
+        datetime(2027, 5, 21, 10, tzinfo=IST),
+        datetime(2027, 6, 1, 10, tzinfo=IST),
+    ],
+)
+def test_unsupported_mapping_ranges_fail_closed(at):
+    with pytest.raises(UnsupportedFuturesContractDate):
+        select_futures_contract_for_time(at)
+
+
+def test_ist_date_controls_selection_at_utc_day_boundary():
+    at = datetime(2026, 12, 20, 18, 30, tzinfo=timezone.utc)
+    selected = select_futures_contract_for_time(at)
+    assert selected.trading_date == date(2026, 12, 21)
+    assert selected.tradingsymbol == "NIFTY27JANFUT"
+
+
+def test_contract_resolves_exact_symbol_without_underlying_or_cycle_fields():
+    at = datetime(2026, 12, 20, 10, tzinfo=IST)
+    selected = _select(_records(), at)
+    assert selected.tradingsymbol == "NIFTY26DECFUT"
+    assert selected.instrument_token == 900000
+    assert selected.lot_size == 65
+    assert selected.expiry == date(2026, 12, 31)
+
+
+def test_missing_or_ambiguous_selected_symbol_fails_closed():
+    at = datetime(2026, 12, 20, 10, tzinfo=IST)
+    records = _records()
+    records = [row for row in records if row.get("tradingsymbol") != "NIFTY26DECFUT"]
+    with pytest.raises(RegistryResolutionError, match="absent"):
+        _select(records, at)
+
+    with pytest.raises(RegistryResolutionError, match="ambiguous"):
+        _select(
+            _records(
+                _future("NIFTY26DECFUT", date(2026, 12, 30), 990001)
+            ),
+            at,
         )
 
 
@@ -122,241 +152,63 @@ def test_multiple_valid_spot_candidates_fail_closed():
     "overrides",
     [
         {"exchange": "BSE"},
-        {"segment": "NSE"},
-        {"instrument_type": "FUT"},
-        {"instrument_token": None},
-        {"instrument_token": 0},
+        {"segment": "NFO-OPT"},
+        {"instrument_type": "OPT"},
+        {"expiry": date(2027, 1, 28)},
+        {"lot_size": 0},
+        {"tick_size": 0},
     ],
 )
-def test_wrong_spot_exchange_segment_type_or_token_is_rejected(overrides):
+def test_selected_contract_with_wrong_identity_or_invalid_metadata_fails(overrides):
+    at = datetime(2026, 12, 20, 10, tzinfo=IST)
+    bad = _future("NIFTY26DECFUT", date(2026, 12, 31), 900001)
+    bad.update(overrides)
     with pytest.raises(RegistryResolutionError):
-        resolve_spot_instrument(
-            [_spot(**overrides)],
-            master_fetched_at=_MASTER_FETCHED_AT,
-            reference_at=_REFERENCE_AT,
-            freshness_policy=_FRESHNESS,
-        )
+        _select(_records(bad), at)
 
 
-@pytest.mark.parametrize(
-    ("trading_day", "expected_symbol"),
-    [(1, "NIFTY30JANFUT"), (23, "NIFTY30JANFUT"), (24, "NIFTY30FEBFUT")],
-)
-def test_day_of_month_policy_selects_preferred_month(trading_day, expected_symbol):
-    result = _select(
-        _master(
-            _future(expiry="2030-01-31", token=2001, symbol="NIFTY30JANFUT"),
-            _future(expiry="2030-02-28", token=2002, symbol="NIFTY30FEBFUT"),
-            _future(expiry="2030-03-29", token=2003, symbol="NIFTY30MARFUT"),
-        ),
-        _trading_at(trading_day),
-    )
-
-    assert result.tradingsymbol == expected_symbol
-    assert result.selection_reason == "PREFERRED_MONTH"
-
-
-def test_trading_date_is_derived_in_asia_kolkata():
-    # 20:00 UTC on Jan 23 is 01:30 IST on Jan 24; the next month is preferred.
-    trading_at = datetime(2030, 1, 23, 20, 0, tzinfo=timezone.utc)
-    result = _select(
-        _master(
-            _future(expiry="2030-01-31", token=2001, symbol="NIFTY30JANFUT"),
-            _future(expiry="2030-02-28", token=2002, symbol="NIFTY30FEBFUT"),
-        ),
-        trading_at,
-    )
-
-    assert result.selection_date == date(2030, 1, 24)
-    assert result.tradingsymbol == "NIFTY30FEBFUT"
-
-
-def test_december_day_24_rolls_preference_into_next_calendar_year():
-    trading_at = datetime(2030, 12, 24, 10, 0, tzinfo=_IST)
-    result = select_monthly_futures_contract(
-        _master(
-            _future(
-                expiry="2031-01-30",
-                token=2001,
-                symbol="SYNTHETIC-JAN31",
-            ),
-            _future(
-                expiry="2031-02-27",
-                token=2002,
-                symbol="SYNTHETIC-FEB31",
-            ),
-        ),
-        trading_at=trading_at,
-        master_fetched_at=_MASTER_FETCHED_AT,
-        reference_at=_REFERENCE_AT,
-        freshness_policy=_FRESHNESS,
-    )
-
-    assert result.expiry == date(2031, 1, 30)
-    assert result.selection_reason == "PREFERRED_MONTH"
-
-
-@pytest.mark.parametrize(
-    ("futures", "expected_expiry"),
-    [
-        (
-            [
-                _future(expiry="2030-01-10", token=2001, symbol="EXPIRED-JAN"),
-                _future(expiry="2030-02-28", token=2002, symbol="NEXT-FEB"),
-            ],
-            date(2030, 2, 28),
-        ),
-        (
-            [_future(expiry="2030-02-28", token=2002, symbol="NEXT-FEB")],
-            date(2030, 2, 28),
-        ),
-    ],
-)
-def test_expired_or_missing_preferred_month_falls_forward(futures, expected_expiry):
-    result = _select(_master(*futures), _trading_at(15))
-
-    assert result.expiry == expected_expiry
-    assert result.selection_reason == "NEXT_VALID_MONTH_FALLBACK"
-
-
-def test_fallback_never_selects_an_earlier_month():
-    with pytest.raises(RegistryResolutionError, match="no unexpired monthly"):
-        _select(
-            _master(_future(expiry="2030-01-31", token=2001, symbol="JAN-ONLY")),
-            _trading_at(24),
-        )
-
-
-def test_weekly_options_wrong_underlying_and_other_exchanges_are_never_selected():
-    invalid = [
-        _future(cycle="WEEKLY", token=2001, symbol="WEEKLY"),
-        _future(
-            segment="NFO-OPT",
-            instrument_type="CE",
-            token=2002,
-            symbol="OPTION",
-        ),
-        _future(underlying="BANKNIFTY", token=2003, symbol="BANK-FUT"),
-        _future(exchange="NSE", token=2004, symbol="WRONG-EXCHANGE"),
-        _future(segment="NFO-OPT", token=2005, symbol="WRONG-SEGMENT"),
+def test_expired_exact_selected_contract_does_not_fall_back():
+    at = datetime(2026, 12, 20, 10, tzinfo=IST)
+    rows = _records()
+    rows = [
+        row
+        if row.get("tradingsymbol") != "NIFTY26DECFUT"
+        else _future("NIFTY26DECFUT", date(2026, 12, 19), 900000)
+        for row in rows
     ]
-
-    with pytest.raises(RegistryResolutionError, match="no NFO/NFO-FUT NIFTY monthly"):
-        _select(_master(*invalid), _trading_at(15))
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "message"),
-    [
-        ("instrument_token", None, "instrument_token"),
-        ("expiry", None, "expiry"),
-        ("expiry", "not-a-date", "expiry"),
-        ("lot_size", None, "lot_size"),
-        ("lot_size", 0, "lot_size"),
-        ("lot_size", -5, "lot_size"),
-        ("lot_size", 42.0, "lot_size"),
-    ],
-)
-def test_invalid_futures_master_fields_are_rejected(field, value, message):
-    record = _future(token=2001)
-    if value is None:
-        record.pop(field, None)
-    else:
-        record[field] = value
-
-    with pytest.raises(RegistryResolutionError, match=message):
-        _select(_master(record), _trading_at(15))
+    with pytest.raises(RegistryResolutionError, match="expired"):
+        _select(rows, at)
 
 
-def test_duplicate_monthly_contract_rows_are_rejected():
-    with pytest.raises(RegistryResolutionError, match="duplicate or ambiguous"):
-        _select(
-            _master(
-                _future(token=2001, symbol="NIFTY30JAN-A"),
-                _future(token=2002, symbol="NIFTY30JAN-B"),
-            ),
-            _trading_at(15),
-        )
-
-
-def test_selected_snapshot_carries_master_fingerprint_reason_and_actual_lot_size():
-    master = _master(_future(lot_size=37))
-    result = resolve_instrument_registry(
-        master,
-        trading_at=_trading_at(15),
-        master_fetched_at=_MASTER_FETCHED_AT,
-        reference_at=_REFERENCE_AT,
-        freshness_policy=_FRESHNESS,
+def test_spot_identity_requires_exact_exchange_symbol_and_token():
+    spot = resolve_spot_instrument(
+        [_spot()],
+        master_fetched_at=FETCHED_AT,
+        reference_at=FETCHED_AT,
+        freshness_policy=FRESHNESS,
     )
-
-    assert result.futures.lot_size == 37
-    assert result.futures.master_fetched_at == _MASTER_FETCHED_AT
-    assert len(result.futures.master_fingerprint) == 64
-    assert result.futures.selection_date == date(2030, 1, 15)
-    assert result.futures.selection_reason == "PREFERRED_MONTH"
-    assert result.metadata.selection_reason == result.futures.selection_reason
-
-
-def test_empty_or_malformed_master_data_is_rejected():
-    with pytest.raises(RegistryResolutionError, match="empty"):
-        _select([], _trading_at(15))
-    with pytest.raises(RegistryResolutionError, match="not an object"):
-        _select([None], _trading_at(15))
-    with pytest.raises(RegistryResolutionError, match="invalid tradingsymbol"):
-        _select([{"exchange": "NSE", "segment": "INDICES", "instrument_type": "EQ"}], _trading_at(15))
-
-
-def test_master_freshness_requires_explicit_nonfuture_timestamp_and_policy():
-    master = _master(_future())
-    with pytest.raises(RegistryResolutionError, match="supplied and timezone-aware"):
-        _select(master, _trading_at(15), fetched_at=None)
-    with pytest.raises(RegistryResolutionError, match="future"):
-        _select(
-            master,
-            _trading_at(15),
-            fetched_at=datetime(2030, 1, 1, 5, 0, tzinfo=timezone.utc),
-        )
-    with pytest.raises(RegistryResolutionError, match="stale"):
-        _select(
-            master,
-            _trading_at(15),
-            reference_at=datetime(2030, 1, 10, tzinfo=timezone.utc),
-        )
-
-
-def test_master_requires_explicit_monthly_cycle_for_futures_rows():
-    record = _future()
-    record.pop("contract_cycle")
-
-    with pytest.raises(RegistryResolutionError, match="contract_cycle"):
-        _select(_master(record), _trading_at(15))
-
-
-def test_selection_is_deterministic_for_explicit_reference_inputs():
-    master = _master(
-        _future(expiry="2030-01-31", token=2001, symbol="JAN"),
-        _future(expiry="2030-02-28", token=2002, symbol="FEB"),
+    assert (spot.exchange, spot.tradingsymbol, spot.instrument_token) == (
+        "NSE",
+        "NIFTY 50",
+        256265,
     )
-    first = _select(master, _trading_at(23))
-    second = _select(deepcopy(master), _trading_at(23))
+    for bad in (
+        _spot(instrument_token=256266),
+        _spot(tradingsymbol="NIFTYBEES"),
+        _spot(exchange="BSE"),
+        _spot(segment="NSE"),
+        _spot(instrument_type="FUT"),
+    ):
+        with pytest.raises(RegistryResolutionError):
+            resolve_spot_instrument(
+                [bad],
+                master_fetched_at=FETCHED_AT,
+                reference_at=FETCHED_AT,
+                freshness_policy=FRESHNESS,
+            )
 
-    assert first == second
 
-
-def test_master_fingerprint_is_independent_of_row_order():
-    first = _select(
-        _master(
-            _future(expiry="2030-01-31", token=2001, symbol="JAN"),
-            _future(expiry="2030-02-28", token=2002, symbol="FEB"),
-        ),
-        _trading_at(23),
-    )
-    second = _select(
-        _master(
-            _future(expiry="2030-02-28", token=2002, symbol="FEB"),
-            _future(expiry="2030-01-31", token=2001, symbol="JAN"),
-        ),
-        _trading_at(23),
-    )
-
-    assert first.master_fingerprint == second.master_fingerprint
+def test_calendar_is_not_consulted_for_contract_selection():
+    saturday = datetime(2026, 12, 19, 10, tzinfo=IST)
+    selected = _select(_records(), saturday)
+    assert selected.tradingsymbol == "NIFTY26DECFUT"

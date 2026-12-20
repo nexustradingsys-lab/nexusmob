@@ -552,8 +552,8 @@ class Mission04Repository:
                     INSERT INTO market_candles (
                         candle_id, instrument_role, instrument_token, interval,
                         candle_open_at, open, high, low, close, volume, source,
-                        received_at, payload_hash
-                    ) VALUES (?, 'SPOT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        received_at, payload_hash, api_timestamp
+                    ) VALUES (?, 'SPOT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         candle.candle_id,
@@ -567,6 +567,11 @@ class Mission04Repository:
                         candle.source,
                         utc_iso(candle.received_at),
                         payload_hash,
+                        (
+                            candle.api_timestamp.isoformat()
+                            if candle.api_timestamp is not None
+                            else None
+                        ),
                     ),
                 )
                 return True
@@ -1955,8 +1960,8 @@ class Mission04Repository:
                 futures_underlying, futures_symbol, futures_token, futures_expiry,
                 lot_size, quantity, master_fetched_at, master_fingerprint,
                 entry_price, entry_at, target_price, exit_price, exit_at, exit_reason,
-                version, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)
+                version, created_at, updated_at, target_basis, spot_entry_price
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)
             """,
             (
                 trade.trade_id,
@@ -1982,6 +1987,8 @@ class Mission04Repository:
                 trade.version,
                 utc_iso(trade.created_at),
                 utc_iso(trade.updated_at),
+                trade.target_basis,
+                trade.spot_entry_price,
             ),
         )
 
@@ -2071,6 +2078,11 @@ def _candle_hash(candle: SpotCandle) -> str:
             "low": candle.low,
             "close": candle.close,
             "volume": candle.volume,
+            "api_timestamp": (
+                candle.api_timestamp.isoformat()
+                if candle.api_timestamp is not None
+                else None
+            ),
         },
         allow_nan=False,
         sort_keys=True,
@@ -2380,6 +2392,12 @@ def _trade_from_row(row: sqlite3.Row) -> PaperTrade:
         version=int(row["version"]),
         created_at=_parse_required(row["created_at"]),
         updated_at=_parse_required(row["updated_at"]),
+        target_basis=row["target_basis"],
+        spot_entry_price=(
+            float(row["spot_entry_price"])
+            if row["spot_entry_price"] is not None
+            else None
+        ),
     )
 
 
@@ -2396,6 +2414,7 @@ def _candle_from_row(row: sqlite3.Row) -> SpotCandle:
         volume=float(row["volume"]) if row["volume"] is not None else None,
         source=row["source"],
         received_at=_parse_required(row["received_at"]),
+        api_timestamp=_parse_api_timestamp(row["api_timestamp"]),
     )
 
 
@@ -2447,6 +2466,19 @@ def _parse_required(value: str) -> datetime:
 
 def _parse_optional(value: str | None) -> datetime | None:
     return _parse_required(value) if value is not None else None
+
+
+def _parse_api_timestamp(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            value[:-1] + "+00:00" if value.endswith("Z") else value
+        )
+        require_aware(parsed, "api_timestamp")
+    except (TypeError, ValueError) as exc:
+        raise RepositoryError("Persisted API candle timestamp is invalid.") from exc
+    return parsed
 
 
 def _scheduler_task_from_row(row: sqlite3.Row) -> SchedulerTask:
