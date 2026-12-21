@@ -69,6 +69,7 @@ def test_home_auth_navigation_and_cached_telemetry_state_machine():
 
     program = r"""
 const nodes = new Map();
+process.env.TZ='America/New_York';
 const windowListeners = {};
 const documentListeners = {};
 const requests = [];
@@ -123,7 +124,7 @@ __HOME_SCRIPT__
   authState={authenticated:true,session_valid:true};
   documentListeners.visibilitychange();
   await new Promise(resolve=>setTimeout(resolve,0));
-  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,nifty:document.getElementById('telemetry-nifty').textContent,market:document.getElementById('telemetry-market-status').textContent};
+  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,nifty:document.getElementById('telemetry-nifty').textContent,market:document.getElementById('telemetry-market-status').textContent,updated:document.getElementById('telemetry-updated').textContent};
   cards.find(card=>card.dataset.openScreen==='stage-operations').click();
   const stageNavigation={view:document.body.dataset.activeView,hidden:document.getElementById('stage-screen').hidden,hash:new URL(window.location.href).hash};
   window.location.href='http://nexus.test/mobile';
@@ -150,6 +151,7 @@ __HOME_SCRIPT__
     assert result_data["connected"]["missionsHidden"] is False
     assert result_data["connected"]["nifty"] == "DATA UNAVAILABLE"
     assert result_data["connected"]["market"].endswith("OPEN")
+    assert result_data["connected"]["updated"] == "Last scanner status: 26 Nov 2026, 11:30:00 am IST"
     assert result_data["stageNavigation"]["view"] == "stage-operations"
     assert result_data["stageNavigation"]["hidden"] is False
     assert result_data["stageNavigation"]["hash"] == "#stage-operations"

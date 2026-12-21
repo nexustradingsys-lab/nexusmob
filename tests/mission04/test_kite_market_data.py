@@ -856,7 +856,7 @@ def _synthetic_candles():
         elif index == 18:
             row.update(open=90.0, high=130.0, low=90.0, close=120.0)
         elif index == 19:
-            row.update(open=110.0, high=120.0, low=100.0, close=115.0)
+            row.update(open=140.0, high=150.0, low=135.0, close=145.0)
         candles.append(row)
     return candles
 
@@ -905,7 +905,7 @@ def _early_session_history(now, calendars):
             })
     rows[-3].update(open=100.0, high=100.0, low=60.0, close=100.0)
     rows[-2].update(open=90.0, high=130.0, low=90.0, close=120.0)
-    rows[-1].update(open=110.0, high=120.0, low=100.0, close=115.0)
+    rows[-1].update(open=140.0, high=150.0, low=135.0, close=145.0)
     return rows
 
 

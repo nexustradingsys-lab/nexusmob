@@ -341,7 +341,7 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
     monkeypatch.setattr(mobile, "Stage2Acquisition", lambda provider: SimpleNamespace(acquire=lambda symbols: {"schema_version": "mobile_raw_v2", "stage": 2, "symbols_requested": symbols, "symbols": [], "market_context": {"nifty": {}, "segment_indices": {}}}))
     with TestClient(app) as client:
         paths = {route.path for route in app.routes if hasattr(route, "methods")}
-        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/runs/{run_id}/stage0/preflight", "/automation/runs/{run_id}/stage0/analyze", "/automation/health", "/api/intraday-scanner/run", "/api/intraday-scanner/status", "/api/intraday-scanner/latest", "/api/intraday-scanner/history", "/api/intraday-scanner/history/{run_id}", "/api/daily-scanner/run", "/api/daily-scanner/status", "/api/daily-scanner/latest", "/api/daily-scanner/history", "/api/daily-scanner/history/{run_id}", "/api/daily-scanner/analytics", "/api/mission04/market-data/diagnostic", "/api/mission04/status"}
+        assert paths == {"/mobile", "/mobile/stage0/raw", "/mobile/stage1/raw", "/mobile/stage2/raw", "/auth/zerodha/login", "/api/callback", "/auth/zerodha/status", "/auth/zerodha/logout", "/automation/runs", "/automation/runs/{run_id}", "/automation/runs/{run_id}/artifacts", "/automation/runs/{run_id}/stage0/preflight", "/automation/runs/{run_id}/stage0/analyze", "/automation/health", "/api/intraday-scanner/run", "/api/intraday-scanner/status", "/api/intraday-scanner/latest", "/api/intraday-scanner/history", "/api/intraday-scanner/history/{run_id}", "/api/daily-scanner/run", "/api/daily-scanner/status", "/api/daily-scanner/latest", "/api/daily-scanner/history", "/api/daily-scanner/history/{run_id}", "/api/daily-scanner/analytics", "/api/mission04/market-data/diagnostic", "/api/mission04/status", "/api/mission04/activity/days", "/api/mission04/activity/{activity_date}"}
         assert client.get("/mobile").status_code == 200
         mobile_html = client.get("/mobile").text
         assert (
@@ -377,6 +377,38 @@ def test_mobile_route_inventory_and_contracts(monkeypatch, tmp_path):
         assert response.headers["X-Acquisition-Status"] == "ERROR"
 
 
+def test_stage0_analysis_displays_nested_timestamps_in_ist():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the analysis display.")
+    script = mobile.MOBILE_HTML.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    script = script[script.index("function formatAnalysisIst"):script.index(
+        "document.getElementById('stage0-raw')"
+    )]
+    program = r"""
+process.env.TZ='America/New_York';
+const nodes=new Map();
+global.document={getElementById(id){if(!nodes.has(id))nodes.set(id,{textContent:'',disabled:false});return nodes.get(id);}};
+const analysis={run_status:'COMPLETED',preflight:{
+  execution_timestamp:'2026-12-21T04:45:00.402871Z',
+  inputs:[{source_timestamp:'2026-12-21T09:30:00+05:30',actual_value:'2026-12-21'}]
+},reasoning:{received_at_utc:'2026-12-20T20:00:00Z'}};
+global.fetch=async path=>({ok:true,json:async()=>path==='/automation/runs'?{run_id:'NX-20261221-001'}:analysis});
+__SCRIPT__
+(async()=>{
+  await runStage0Analysis();
+  console.log(JSON.stringify({display:JSON.parse(nodes.get('stage0-analysis-result').textContent),original:analysis}));
+})().catch(error=>{console.error(error);process.exit(1);});
+""".replace("__SCRIPT__", script)
+    result = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+    rendered = json.loads(result.stdout)
+    assert rendered["display"]["preflight"]["execution_timestamp"] == "21 Dec 2026, 10:15:00 am IST"
+    assert rendered["display"]["preflight"]["inputs"][0]["source_timestamp"] == "21 Dec 2026, 9:30:00 am IST"
+    assert rendered["display"]["preflight"]["inputs"][0]["actual_value"] == "2026-12-21"
+    assert rendered["display"]["reasoning"]["received_at_utc (IST display)"] == "21 Dec 2026, 1:30:00 am IST"
+    assert rendered["original"]["reasoning"]["received_at_utc"] == "2026-12-20T20:00:00Z"
+
+
 def test_stage0_raw_download_status_errors_and_stage1_flow():
     node = shutil.which("node")
     if node is None:
@@ -384,7 +416,7 @@ def test_stage0_raw_download_status_errors_and_stage1_flow():
 
     html = mobile.MOBILE_HTML
     script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
-    acquire_start = script.index("async function acquire")
+    acquire_start = script.index("function formatAnalysisIst")
     acquire_end = script.index("async function runStage0Analysis", acquire_start)
     acquire_source = script[acquire_start:acquire_end]
     program = """
@@ -428,7 +460,7 @@ __ACQUIRE__
     assert "stage0-raw-result" not in html
     assert observed["stage0Status"].startswith("Complete")
     assert "ERROR" in observed["stage0Status"]
-    assert "2026-11-26T06:00:00Z" in observed["stage0Status"]
+    assert "26 Nov 2026, 11:30:00 am IST" in observed["stage0Status"]
     assert "nse.indices: upstream unavailable" in observed["stage0Status"]
     assert observed["stage0Download"]["filename"] == "stage0.json"
     assert observed["stage0Download"]["content"] == json.dumps(

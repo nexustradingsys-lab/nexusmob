@@ -88,9 +88,9 @@ def _long_pair(
     a_low: float = 99.0,
     a_close: float = 102.0,
     b_open: float = 101.0,
-    b_high: float = 103.0,
+    b_high: float = 106.0,
     b_low: float = 98.0,
-    b_close: float = 102.0,
+    b_close: float = 105.0,
     a_at: datetime | None = None,
 ) -> tuple[HeikinAshiCandle, HeikinAshiCandle]:
     a_at = a_at or datetime.combine(TRADING_DATE, time(9, 30), tzinfo=IST)
@@ -108,8 +108,8 @@ def _short_pair(
     a_close: float = 100.0,
     b_open: float = 101.0,
     b_high: float = 103.0,
-    b_low: float = 99.0,
-    b_close: float = 100.0,
+    b_low: float = 96.0,
+    b_close: float = 97.0,
 ) -> tuple[HeikinAshiCandle, HeikinAshiCandle]:
     a_at = datetime.combine(TRADING_DATE, time(9, 30), tzinfo=IST)
     return (
@@ -204,7 +204,7 @@ def _prepared_latest_pair(
     if ha_candles is None:
         ha_candles = (
             _ha(opens[-2], 100.0, 104.0, 99.0, 102.0),
-            _ha(opens[-1], 101.0, 103.0, 98.0, 102.0),
+            _ha(opens[-1], 101.0, 106.0, 98.0, 105.0),
         )
     if dwma_values is None:
         dwma_values = (101.0, 101.0)
@@ -229,10 +229,10 @@ def test_long_uses_all_three_strict_conditions_and_returns_audit_values():
     assert result.comparisons.as_dict() == {
         "long_a_open_below_dwma": True,
         "long_a_close_above_dwma": True,
-        "long_b_high_above_a_close": True,
+        "long_b_close_above_a_high": True,
         "short_a_open_above_dwma": False,
         "short_a_close_below_dwma": False,
-        "short_b_low_below_a_close": True,
+        "short_b_close_below_a_low": False,
     }
 
 
@@ -241,10 +241,10 @@ def test_long_uses_all_three_strict_conditions_and_returns_audit_values():
     [
         (_long_pair(a_open=101.0), "long_a_open_below_dwma"),
         (_long_pair(a_close=101.0), "long_a_close_above_dwma"),
-        (_long_pair(b_high=102.0), "long_b_high_above_a_close"),
+        (_long_pair(b_close=104.0), "long_b_close_above_a_high"),
         (
-            _long_pair(b_open=100.0, b_high=101.5, b_close=100.5),
-            "long_b_high_above_a_close",
+            _long_pair(b_open=100.0, b_high=106.0, b_close=103.0),
+            "long_b_close_above_a_high",
         ),
     ],
 )
@@ -258,7 +258,7 @@ def test_long_rejects_each_failed_or_equal_strict_condition(pair, failed_compari
 
 
 def test_long_does_not_use_b_low_as_a_filter():
-    pair = _long_pair(b_open=103.0, b_high=105.0, b_low=102.5, b_close=104.0)
+    pair = _long_pair(b_open=103.0, b_high=106.0, b_low=102.5, b_close=105.0)
 
     result = _evaluate(pair)
 
@@ -274,7 +274,7 @@ def test_short_uses_all_three_strict_conditions():
     assert result.direction is Direction.SHORT
     assert result.comparisons.short_a_open_above_dwma is True
     assert result.comparisons.short_a_close_below_dwma is True
-    assert result.comparisons.short_b_low_below_a_close is True
+    assert result.comparisons.short_b_close_below_a_low is True
 
 
 @pytest.mark.parametrize(
@@ -282,8 +282,8 @@ def test_short_uses_all_three_strict_conditions():
     [
         (_short_pair(a_open=101.0), "short_a_open_above_dwma"),
         (_short_pair(a_close=101.0), "short_a_close_below_dwma"),
-        (_short_pair(b_low=100.0), "short_b_low_below_a_close"),
-        (_short_pair(b_low=100.5, b_close=101.0), "short_b_low_below_a_close"),
+        (_short_pair(b_close=98.0), "short_b_close_below_a_low"),
+        (_short_pair(b_low=96.0, b_close=99.0), "short_b_close_below_a_low"),
     ],
 )
 def test_short_rejects_each_failed_or_equal_strict_condition(pair, failed_comparison):
@@ -300,6 +300,34 @@ def test_short_does_not_use_b_high_as_a_filter():
 
     assert result.direction is Direction.SHORT
     assert result.candle_b.high > result.candle_a.close
+
+
+def test_december_21_chart_pair_does_not_confirm_long():
+    pair = _long_pair(
+        a_open=25566.30,
+        a_high=25595.25,
+        a_low=25566.30,
+        a_close=25587.13,
+        b_open=25576.71,
+        b_high=25591.30,
+        b_low=25569.55,
+        b_close=25580.23,
+    )
+
+    result = _evaluate(pair, dwma_a=25582.40)
+
+    assert result.result is EvaluationResult.NO_SIGNAL
+    assert result.comparisons.long_a_open_below_dwma
+    assert result.comparisons.long_a_close_above_dwma
+    assert not result.comparisons.long_b_close_above_a_high
+
+
+def test_confirmation_open_is_not_a_dwma_filter():
+    long_result = _evaluate(_long_pair(b_open=100.0))
+    short_result = _evaluate(_short_pair(b_open=102.0))
+
+    assert long_result.direction is Direction.LONG
+    assert short_result.direction is Direction.SHORT
 
 
 def test_latest_pair_uses_dwma_a_and_ignores_dwma_b():
@@ -319,6 +347,21 @@ def test_latest_pair_uses_dwma_a_and_ignores_dwma_b():
     assert first.direction is Direction.LONG
     assert second.direction is Direction.LONG
     assert first.dwma_a == second.dwma_a == 101.0
+
+
+def test_latest_pair_requires_confirmation_dwma_to_be_available():
+    prepared = _prepared_latest_pair(dwma_values=(101.0, None))
+    result = evaluate_latest_pair(
+        prepared,
+        auth_baseline_at=datetime.combine(TRADING_DATE, time(13, 30), tzinfo=IST),
+        evaluated_at=datetime.combine(TRADING_DATE, time(14, 15), tzinfo=IST),
+        trading_cutoff_at=CUTOFF,
+        session_window=SESSION_WINDOW,
+        strategy_version=STRATEGY_VERSION,
+    )
+
+    assert result.result is EvaluationResult.DATA_INVALID
+    assert result.rejection_reason is EntryRejectionReason.DWMA_WARMUP
 
 
 def test_latest_pair_never_searches_back_after_a_missing_interval():

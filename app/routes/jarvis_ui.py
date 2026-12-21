@@ -220,7 +220,7 @@ JARVIS_HOME_SCRIPT = """
       }
       const age=Math.max(0,Date.now()-timestamp.getTime());
       const minutes=Math.floor(age/60000);
-      updatedNode.textContent='Last scanner status: '+timestamp.toLocaleString();
+      updatedNode.textContent='Last scanner status: '+new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'}).format(timestamp)+' IST';
       freshnessNode.textContent=age>1800000?'CACHED · STALE ('+minutes+' min)':'CACHED · '+minutes+' min old';
     } catch(_) {
       statusNode.textContent='UNKNOWN';

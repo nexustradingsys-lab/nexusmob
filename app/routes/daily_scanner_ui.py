@@ -55,6 +55,13 @@ DAILY_SCANNER_HTML = """
   const escapeHtml=value=>safe(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
   const showError=message=>{const node=byId('daily-scanner-error');node.textContent=message;node.hidden=!message;};
   const formatDate=value=>{if(!value)return'—';const date=new Date(value);return Number.isNaN(date.getTime())?safe(value):new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'short'}).format(date)+' IST';};
+  const detailValue=(key,value)=>{
+    if(key!=='Confirmation candle timestamp' || !value) return safe(value);
+    const text=String(value);
+    const zoned=/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?$/.test(text)
+      ? text+'+05:30' : text;
+    return formatDate(zoned);
+  };
   const number=value=>value===null||value===undefined||value===''||!Number.isFinite(Number(value))?'—':Number(value).toFixed(2);
   function comparable(row,key) {
     const value=row[key];
@@ -148,7 +155,7 @@ DAILY_SCANNER_HTML = """
     byId('daily-scanner-candidates').querySelectorAll('[data-daily-candidate]').forEach(button=>button.addEventListener('click',()=>{
       const row=rows[Number(button.dataset.dailyCandidate)];
       byId('daily-scanner-details').hidden=false;
-      byId('daily-scanner-detail-content').innerHTML=`<dl>${Object.entries(row.__raw).filter(([key])=>key!=='__kind').map(([key,value])=>`<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(safe(value))}</dd>`).join('')}</dl>`;
+      byId('daily-scanner-detail-content').innerHTML=`<dl>${Object.entries(row.__raw).filter(([key])=>key!=='__kind').map(([key,value])=>`<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(detailValue(key,value))}</dd>`).join('')}</dl>`;
     }));
   }
   async function refreshLatest(){

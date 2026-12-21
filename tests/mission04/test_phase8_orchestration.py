@@ -980,6 +980,38 @@ def test_worker_rejects_missing_latest_completed_candle(repo, monkeypatch):
     assert repo.get_trade_by_date(date(2026, 12, 16)) is None
 
 
+def test_worker_blocks_new_entries_in_old_strategy_session(repo):
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=IST).astimezone(UTC)
+    repo._clock = _Clock(now)
+    repo.create_session(
+        replace(
+            make_session(trading_date=now.astimezone(IST).date()),
+            created_at=now - timedelta(hours=1),
+            updated_at=now - timedelta(hours=1),
+        )
+    )
+    worker = Mission04Worker(
+        repo,
+        clock=_Clock(now),
+        calendar=_calendar_open(),
+        authentication=FakeAuthenticationReadiness(
+            AuthenticationStatus(True, now - timedelta(minutes=10), "auth-1")
+        ),
+        spot_provider=_SpotProvider(),
+        futures_provider=_FuturesProvider(),
+        instrument_metadata=_MasterProvider(),
+        execution_policy=_policy(),
+        master_freshness=MasterFreshnessPolicy(max_age=timedelta(hours=1)),
+    )
+
+    session = worker.run_cycle()
+
+    assert session.lifecycle_state is Mission04LifecycleState.ERROR
+    assert "strategy version" in session.reason
+    assert "new entries are blocked" in session.reason
+    assert repo.get_trade_by_date(now.astimezone(IST).date()) is None
+
+
 def test_full_synthetic_lifecycle_from_powerup_to_day_lock(repo, capsys):
     clock = _Clock(datetime(2026, 12, 16, 9, 5, tzinfo=IST).astimezone(UTC))
     repo._clock = clock
@@ -1109,6 +1141,7 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check(fetch_cross
 
     class _Repository:
         exit_command = None
+        events = []
 
         def get_trade(self, trade_id):
             return trade
@@ -1117,11 +1150,21 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check(fetch_cross
             return session
 
         def latest_trade_snapshot(self, *args, **kwargs):
-            pytest.fail("Square-off must not be blocked by a prior-CMP monitoring gap.")
+            return None
+
+        def persist_system_event(self, event):
+            self.events.append(event)
+            return True
 
         def record_paper_exit(self, command, *, lease):
             self.exit_command = command
             return True
+
+        def trade_has_unverified_monitoring_gap(self, trade_id):
+            return any(
+                event.event_type == "FUTURES_MONITORING_GAP_UNVERIFIED"
+                for event in self.events
+            )
 
     class _CurrentQuote:
         def fetch_futures_quote(self, instrument):
@@ -1164,6 +1207,7 @@ def test_post_close_recovery_squares_off_before_monitoring_gap_check(fetch_cross
     )
     assert result.status is MonitorStatus.EXITED
     assert repository.exit_command.reason.value == "SQUARE_OFF"
+    assert repository.exit_command.payload["monitoring_gap_unverified"] is True
 
 
 def test_open_trade_auth_expiry_recovers_and_squares_off_after_restart(repo):
@@ -1182,12 +1226,16 @@ def test_open_trade_auth_expiry_recovers_and_squares_off_after_restart(repo):
                 source="synthetic",
             )
 
+    class _UnavailableSpotQuote(_EmptyCompletedSpot):
+        def fetch_latest_spot_quote(self, instrument):
+            raise MarketDataUnavailableError("Synthetic spot quote unavailable.")
+
     worker = Mission04Worker(
         repo,
         clock=clock,
         calendar=_calendar_open(),
         authentication=auth,
-        spot_provider=_EmptyCompletedSpot(),
+        spot_provider=_UnavailableSpotQuote(),
         futures_provider=_PositionQuotes(),
         instrument_metadata=_ReadyMaster(),
         execution_policy=_policy(),

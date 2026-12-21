@@ -1,14 +1,20 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from app.mission04.database import Mission04Database
 from app.mission04.models import (
+    Direction,
     EvaluationResult,
     ScanEvaluation,
     SessionState,
@@ -21,6 +27,16 @@ from app.routes.mission04_ui import (
     MISSION04_UI_HTML,
     MISSION04_UI_SCRIPT,
     router,
+)
+from tests.mission04.conftest import (
+    arm_session,
+    make_entry_event,
+    make_entry_snapshot,
+    make_evaluation,
+    make_exit_command,
+    make_signal,
+    make_system_event,
+    make_trade,
 )
 
 
@@ -47,7 +63,7 @@ def test_status_endpoint_renders_redacted_unavailable_state(tmp_path):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["engine_status"] == "NOT STARTED"
+    assert payload["engine_status"] == "NO ACTIVE WORKER LEASE"
     assert payload["paper_mode"] == "PAPER TRADING ONLY"
     assert payload["kite"] == {
         "configured": True,
@@ -146,6 +162,8 @@ def test_status_endpoint_without_repository_returns_unavailable():
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["engine_status"] == "UNAVAILABLE"
+    assert payload["safety"]["worker_started"] is None
     assert payload["kite"]["authenticated"] is False
     assert payload["position"]["entry_price"] is None
     assert payload["today_signal_count"] is None
@@ -211,6 +229,7 @@ def test_status_distinguishes_scanned_zero_and_separates_evaluation_timestamps(
             created_at=now,
         )
     )
+    repository.acquire_worker_lease("ui-test-worker", lease_duration=timedelta(minutes=5))
     reminder_completed_at = now + timedelta(seconds=1)
     reminder_task = SimpleNamespace(
         status=SimpleNamespace(value="SUCCEEDED"),
@@ -227,9 +246,340 @@ def test_status_distinguishes_scanned_zero_and_separates_evaluation_timestamps(
         payload = client.get("/api/mission04/status").json()
 
     assert payload["scan_evaluation_status"] == "AVAILABLE"
+    assert payload["engine_status"] == "ACTIVE WORKER LEASE · LAST SESSION: ARMED"
+    assert payload["safety"]["worker_started"] is True
     assert payload["today_signal_count"] == 0
     assert payload["last_trading_evaluation"] == now.isoformat()
     assert payload["last_successful_reminder_evaluation"] == reminder_completed_at.isoformat()
+
+
+def test_status_tracks_only_unreleased_unexpired_worker_lease(tmp_path):
+    now = datetime.now(timezone.utc)
+    clock = [now]
+    repository = Mission04Repository(
+        Mission04Database(tmp_path / "mission04-ui-lease.sqlite3"),
+        clock=lambda: clock[0],
+    )
+    repository.acquire_worker_lease(
+        "reminder", lease_name="mission04-reminder-scheduler",
+        lease_duration=timedelta(minutes=10),
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.mission04_repository = repository
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/mission04/status").json()["engine_status"] == (
+            "NO ACTIVE WORKER LEASE"
+        )
+        repository.acquire_worker_lease("worker", lease_duration=timedelta(minutes=5))
+        payload = client.get("/api/mission04/status").json()
+        assert payload["engine_status"] == "ACTIVE WORKER LEASE"
+        assert payload["safety"]["worker_started"] is True
+
+        clock[0] = now - timedelta(seconds=1)
+        payload = client.get("/api/mission04/status").json()
+        assert payload["engine_status"] == "UNAVAILABLE"
+        assert payload["safety"]["worker_started"] is None
+
+        clock[0] = now + timedelta(minutes=5)
+        payload = client.get("/api/mission04/status").json()
+        assert payload["engine_status"] == "NO ACTIVE WORKER LEASE"
+        assert payload["safety"]["worker_started"] is False
+
+        lease = repository.acquire_worker_lease("new-worker", lease_duration=timedelta(minutes=5))
+        assert repository.release_worker_lease(lease)
+        payload = client.get("/api/mission04/status").json()
+        assert payload["engine_status"] == "NO ACTIVE WORKER LEASE"
+        assert payload["safety"]["worker_started"] is False
+
+
+def test_worker_lease_read_failure_is_unavailable_not_stopped(tmp_path, monkeypatch):
+    repository = Mission04Repository(
+        Mission04Database(tmp_path / "mission04-ui-lease-error.sqlite3")
+    )
+    monkeypatch.setattr(
+        repository, "worker_lease_is_active", Mock(side_effect=sqlite3.OperationalError)
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.mission04_repository = repository
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        payload = client.get("/api/mission04/status").json()
+
+    assert payload["engine_status"] == "UNAVAILABLE"
+    assert payload["safety"]["worker_started"] is None
+
+
+def test_status_reports_today_trade_gap_even_after_exit(tmp_path, monkeypatch):
+    repository = Mission04Repository(
+        Mission04Database(tmp_path / "mission04-ui-gap.sqlite3")
+    )
+    monkeypatch.setattr(
+        repository, "get_trade_by_date", Mock(return_value=SimpleNamespace(trade_id="trade-1"))
+    )
+    has_gap = Mock(return_value=True)
+    monkeypatch.setattr(repository, "trade_has_unverified_monitoring_gap", has_gap)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.mission04_repository = repository
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        payload = client.get("/api/mission04/status").json()
+
+    assert payload["position"]["state"] is None
+    assert payload["monitoring_gap_unverified"] is True
+    has_gap.assert_called_once_with("trade-1")
+
+
+@pytest.mark.parametrize("direction", [Direction.LONG, Direction.SHORT])
+def test_activity_groups_ist_dates_and_paginates_persisted_trade_details(repo, direction):
+    arm_session(repo)
+    repo.persist_evaluation(make_evaluation(result=EvaluationResult(direction.value)))
+    repo.persist_signal(make_signal(direction=direction))
+    lease = repo.acquire_worker_lease("activity-test", lease_duration=timedelta(hours=2))
+    trade = make_trade(direction=direction)
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade),
+        entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    repo.record_paper_exit(make_exit_command(trade), lease=lease)
+    repo.persist_system_event(replace(
+        make_system_event(event_id="gap", idempotency_key="gap"),
+        session_id=trade.session_id,
+        event_type="FUTURES_MONITORING_GAP_UNVERIFIED",
+        payload={"trade_id": trade.trade_id, "monitoring_gap_unverified": True},
+    ))
+    for event_id, occurred_at, session_id in (
+        ("old", datetime(2026, 12, 19, 7, tzinfo=timezone.utc), None),
+        ("before-midnight", datetime(2026, 12, 20, 18, 29, 59, 999999, tzinfo=timezone.utc), None),
+        ("after-midnight", datetime(2026, 12, 20, 18, 30, tzinfo=timezone.utc), trade.session_id),
+    ):
+        repo.persist_system_event(replace(
+            make_system_event(event_id=event_id, idempotency_key=event_id),
+            occurred_at=occurred_at,
+            session_id=session_id,
+        ))
+    app = FastAPI()
+    app.include_router(router)
+    app.state.mission04_repository = repo
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        first = client.get("/api/mission04/activity/days?limit=2").json()
+        second = client.get(
+            f"/api/mission04/activity/days?limit=2&offset={first['next_offset']}"
+        ).json()
+        assert first == {
+            "days": ["2026-12-21", "2026-12-20"], "has_more": True, "next_offset": 2,
+        }
+        assert second == {"days": ["2026-12-19"], "has_more": False, "next_offset": 3}
+
+        day = client.get("/api/mission04/activity/2026-12-20?limit=1").json()
+        summary = day["trades"][0]
+        assert summary["direction"] == direction.value
+        assert summary["trading_date"] == "2026-12-20"
+        assert summary["contract"] == trade.contract.tradingsymbol
+        assert summary["quantity"] == trade.quantity
+        assert summary["entry_price"] == trade.entry_price
+        assert summary["entry_at"] == trade.entry_at.isoformat()
+        assert summary["target_basis"] == "SPOT"
+        assert summary["spot_entry_price"] == trade.spot_entry_price
+        assert summary["target_price"] == trade.target_price
+        assert summary["exit_price"] == trade.target_price
+        assert summary["exit_reason"] == "TARGET"
+        assert summary["gross_pnl"] == 6500
+        assert summary["monitoring_gap_unverified"] is True
+        events = day["events"]
+        while day["has_more"]:
+            day = client.get(
+                f"/api/mission04/activity/2026-12-20?limit=1&offset={day['next_offset']}"
+            ).json()
+            events += day["events"]
+        assert len(events) == 5
+        assert events[0]["timestamp"] == "2026-12-20T18:29:59.999999Z"
+        assert {event["type"] for event in events} >= {
+            "PAPER_ENTRY", "PAPER_EXIT", "EXIT_CONDITION_OBSERVED",
+            "FUTURES_MONITORING_GAP_UNVERIFIED",
+        }
+        next_day = client.get("/api/mission04/activity/2026-12-21").json()
+        assert next_day["events"][0]["timestamp"] == "2026-12-20T18:30:00.000000Z"
+        assert next_day["trades"][0]["trading_date"] == "2026-12-20"
+        no_trade = client.get("/api/mission04/activity/2026-12-19").json()
+        assert no_trade["trades"] == []
+        assert len(no_trade["events"]) == 1
+        assert client.get("/api/mission04/activity/days?limit=100").status_code == 422
+
+
+def test_activity_endpoints_fail_explicitly_and_require_private_client(tmp_path, monkeypatch):
+    app = FastAPI()
+    app.include_router(router)
+    app.state.mission04_repository = None
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        assert client.get("/api/mission04/activity/days").status_code == 503
+        assert client.get("/api/mission04/activity/2026-12-20").status_code == 503
+        repository = Mission04Repository(Mission04Database(tmp_path / "activity-error.sqlite3"))
+        app.state.mission04_repository = repository
+        monkeypatch.setattr(repository, "activity_dates", Mock(side_effect=sqlite3.OperationalError))
+        assert client.get("/api/mission04/activity/days").status_code == 503
+        assert client.get("/api/mission04/activity/9999-12-31").status_code == 422
+    with TestClient(app, client=("8.8.8.8", 50000)) as client:
+        assert client.get("/api/mission04/activity/days").status_code == 403
+        assert client.get("/api/mission04/activity/2026-12-20").status_code == 403
+
+
+def test_activity_open_trade_does_not_invent_an_exit_or_pnl(entry_context, repo):
+    _, _, lease, trade = entry_context
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade),
+        entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.state.mission04_repository = repo
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        summary = client.get("/api/mission04/activity/2026-12-20").json()["trades"][0]
+
+    assert summary["state"] == "OPEN"
+    assert summary["exit_price"] is None
+    assert summary["exit_at"] is None
+    assert summary["exit_reason"] is None
+    assert summary["gross_pnl"] is None
+    assert summary["monitoring_gap_unverified"] is False
+
+
+def test_mission04_page_renders_timestamps_in_ist():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the Mission 04 UI.")
+
+    program = r"""
+process.env.TZ='America/New_York';
+class Element {
+  constructor(tag) {
+    this.tag=tag; this.children=[]; this.dataset={}; this.listeners={};
+    this.className=''; this._text=''; this._html=''; this.hidden=false; this.open=false;
+  }
+  set textContent(value) { this._text=String(value); this.children=[]; }
+  get textContent() { return this._text+this.children.map(child=>child.textContent).join(''); }
+  set innerHTML(value) { this._html=String(value); this.children=[]; if(this.tag==='li') unsafeEventHtml=true; }
+  get innerHTML() { return this._html; }
+  appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...children) { this._text=''; this.children=children; }
+  addEventListener(name,callback) { this.listeners[name]=callback; }
+  fire(name) { if(this.listeners[name]) this.listeners[name](); }
+  querySelector(selector) {
+    for(const child of this.children) {
+      if(selector[0]==='.' ? child.className.split(' ').includes(selector.slice(1)) : child.tag===selector) return child;
+      const nested=child.querySelector(selector);
+      if(nested) return nested;
+    }
+    return null;
+  }
+}
+const nodes=new Map();
+const listeners={};
+let unsafeEventHtml=false;
+global.document={getElementById(id){
+  if(!nodes.has(id)) nodes.set(id,new Element('div'));
+  return nodes.get(id);
+},createElement(tag){return new Element(tag);}};
+global.window={addEventListener(name,callback){listeners[name]=callback;}};
+let data={
+  monitoring_gap_unverified:true,
+  last_trading_evaluation:'2026-12-21T04:45:00.402871+00:00',
+  last_successful_reminder_evaluation:'2026-12-21T03:40:06.041101+00:00',
+  recent_signals:[{timestamp:'2026-12-21T09:55:03+05:30',direction:'LONG'}]
+};
+let dayRequests=0;
+global.fetch=async url=>{
+  let response;
+  if(url.includes('/status')) response=data;
+  else if(url.includes('/days?offset=0')) response={days:['2026-12-21','2026-12-20'],has_more:true,next_offset:2};
+  else if(url.includes('/days?offset=2')) response={days:['2026-12-19'],has_more:false,next_offset:3};
+  else if(url.includes('/2026-12-21?offset=0')) {
+    dayRequests++;
+    response={
+      trades:[{trading_date:'2026-12-21',direction:'LONG',state:'CLOSED_TARGET',
+        contract:'NIFTYFUT',quantity:65,entry_price:25000,entry_at:'2026-12-21T04:45:00Z',
+        spot_entry_price:24900,target_price:25000,target_basis:'SPOT',
+        exit_price:25100,exit_at:'2026-12-21T05:30:00Z',exit_reason:'TARGET',
+        gross_pnl:6500,monitoring_gap_unverified:true}],
+      events:[{timestamp:'2026-12-20T20:00:00Z',type:'PAPER_ENTRY',direction:'LONG'}],
+      has_more:true,next_offset:1
+    };
+  } else if(url.includes('/2026-12-21?offset=1')) {
+    response={trades:[],events:[{timestamp:'2026-12-21T09:45:00',type:'<img onerror=alert(1)>'}],has_more:false,next_offset:2};
+  } else if(url.includes('/2026-12-20?offset=0')) {
+    response={trades:[],events:[],has_more:false,next_offset:0};
+  } else throw new Error('Unexpected URL: '+url);
+  return {ok:true,json:async()=>response};
+};
+__MISSION04_SCRIPT__
+(async()=>{
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  await listeners['nexus:mission04-open']();
+  const container=nodes.get('mission04-recent-events');
+  const tile=container.children[0];
+  const collapsed=!tile.open;
+  tile.open=true; tile.fire('toggle'); await settle();
+  const expanded=tile.textContent;
+  tile.open=false; tile.fire('toggle');
+  tile.open=true; tile.fire('toggle'); await settle();
+  tile.querySelector('button').fire('click'); await settle();
+  const eventText=tile.textContent;
+  container.children[1].open=true; container.children[1].fire('toggle'); await settle();
+  const emptyDay=container.children[1].textContent;
+  nodes.get('mission04-older-days').fire('click'); await settle();
+  const first={
+    evaluation:nodes.get('mission04-last-trading-evaluation').textContent,
+    reminder:nodes.get('mission04-last-reminder-evaluation').textContent,
+    signals:nodes.get('mission04-recent-signals').innerHTML,
+    gap:nodes.get('mission04-monitoring-gap').textContent,
+    collapsed,expanded,eventText,emptyDay,dayRequests,unsafeEventHtml,
+    dates:container.children.length,olderHidden:nodes.get('mission04-older-days').hidden
+  };
+  data={
+    monitoring_gap_unverified:false,
+    last_trading_evaluation:'not-a-date',
+    last_successful_reminder_evaluation:null,
+    recent_signals:[{timestamp:'2026-99-99T09:45:00Z',direction:'SHORT'}]
+  };
+  await listeners['nexus:mission04-open']();
+  const invalid={
+    evaluation:nodes.get('mission04-last-trading-evaluation').textContent,
+    reminder:nodes.get('mission04-last-reminder-evaluation').textContent,
+    signals:nodes.get('mission04-recent-signals').innerHTML,
+    gap:nodes.get('mission04-monitoring-gap').textContent
+  };
+  console.log(JSON.stringify({first,invalid}));
+})().catch(error=>{console.error(error);process.exit(1);});
+""".replace("__MISSION04_SCRIPT__", MISSION04_UI_SCRIPT)
+    result = subprocess.run(
+        [node, "-e", program], check=True, capture_output=True, text=True
+    )
+    rendered = json.loads(result.stdout)
+    assert rendered["first"]["evaluation"] == "21 Dec 2026, 10:15:00 am IST"
+    assert rendered["first"]["reminder"] == "21 Dec 2026, 9:10:06 am IST"
+    assert rendered["first"]["collapsed"] is True
+    assert "21 Dec 2026, 1:30:00 am IST" in rendered["first"]["expanded"]
+    assert "NIFTYFUT" in rendered["first"]["expanded"]
+    assert "Target (SPOT)" in rendered["first"]["expanded"]
+    assert "6,500.00" in rendered["first"]["expanded"]
+    assert "UNVERIFIED MONITORING GAP" in rendered["first"]["expanded"]
+    assert "UNAVAILABLE <img onerror=alert(1)>" in rendered["first"]["eventText"]
+    assert rendered["first"]["unsafeEventHtml"] is False
+    assert "No paper trade associated with this day." in rendered["first"]["emptyDay"]
+    assert rendered["first"]["dayRequests"] == 1
+    assert rendered["first"]["dates"] == 3
+    assert rendered["first"]["olderHidden"] is True
+    assert "21 Dec 2026, 9:55:03 am IST" in rendered["first"]["signals"]
+    assert "UNVERIFIED GAP" in rendered["first"]["gap"]
+    assert rendered["invalid"]["gap"] == "NO GAP RECORDED"
+    assert rendered["invalid"]["evaluation"] == "UNAVAILABLE"
+    assert rendered["invalid"]["reminder"] == "UNAVAILABLE"
+    assert "UNAVAILABLE" in rendered["invalid"]["signals"]
 
 
 def test_mission04_ui_is_read_only_and_has_no_trading_controls():

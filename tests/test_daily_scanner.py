@@ -606,9 +606,29 @@ def test_daily_confirmation_report_includes_all_confirmed_pairs_and_details(tmp_
     assert latest.loc[0, "Symbol"] == "AAA"
     assert latest.loc[0, "Breakout candle date"] == "2026-11-26"
     assert latest.loc[0, "Confirmation candle date"] == "2026-11-27"
+    assert latest.loc[0, "Confirmation candle timestamp"] == "2026-11-27T00:00:00+05:30"
     assert latest.loc[0, "Confirmation HA Close"] == 103.0
     assert latest.loc[0, "Previous breakout candle HA close"] == 101.0
     assert archived.loc[0, "Confirmation result"]
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected"),
+    [
+        ("2026-11-27T00:00:00", "2026-11-27T00:00:00+05:30"),
+        ("2026-11-26T18:30:00Z", "2026-11-27T00:00:00+05:30"),
+        ("2026-11-27T00:00:00+05:30", "2026-11-27T00:00:00+05:30"),
+    ],
+)
+def test_daily_report_formats_confirmation_timestamp_in_ist(tmp_path, timestamp, expected):
+    from app.daily_scanner.adapter import _write_confirmed_signal_report
+
+    source = {"Symbol": "AAA", "Confirmation candle timestamp": timestamp}
+    _write_confirmed_signal_report(tmp_path, [source], {})
+
+    report = pd.read_csv(tmp_path / "scan_results_confirmed.csv")
+    assert report.loc[0, "Confirmation candle timestamp"] == expected
+    assert source["Confirmation candle timestamp"] == timestamp
 
 
 def test_daily_service_executes_separately_and_archives_expected_fields(tmp_path):

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
 import math
 import sqlite3
 from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_URL, uuid5
+from zoneinfo import ZoneInfo
 
 from app.mission04.database import Mission04Database, Mission04DatabaseError
 from app.mission04.models import (
@@ -42,6 +43,7 @@ from app.mission04.models import (
     WorkerLease,
     require_aware,
     json_load_object,
+    parse_utc,
     safe_json_dumps,
     utc_iso,
 )
@@ -1131,6 +1133,44 @@ class Mission04Repository:
             ).fetchone()
         return _market_snapshot_from_row(row) if row is not None else None
 
+    def trade_has_unverified_monitoring_gap(self, trade_id: str) -> bool:
+        with self.database.connection(read_only=True) as connection:
+            recovery_rows = connection.execute(
+                """
+                SELECT payload_json FROM trade_events
+                WHERE trade_id = ? AND event_type = 'RECOVERY_REQUIRED'
+                """,
+                (trade_id,),
+            ).fetchall()
+            rows = connection.execute(
+                """
+                SELECT events.event_type, events.payload_json
+                FROM system_events AS events
+                JOIN paper_trades AS trades ON trades.session_id = events.session_id
+                WHERE trades.trade_id = ?
+                    AND events.event_type IN (
+                        'RECOVERY_REQUIRED', 'RECOVERY_VERIFIED',
+                        'FUTURES_MONITORING_GAP_UNVERIFIED'
+                    )
+                """,
+                (trade_id,),
+            ).fetchall()
+        if any(
+            json_load_object(row["payload_json"]).get("reason") == "FUTURES_MONITORING_GAP"
+            for row in recovery_rows
+        ):
+            return True
+        for row in rows:
+            payload = json_load_object(row["payload_json"])
+            if payload.get("trade_id") != trade_id:
+                continue
+            if (
+                row["event_type"] == "RECOVERY_REQUIRED"
+                and payload.get("reason") == "FUTURES_MONITORING_GAP"
+            ) or payload.get("monitoring_gap_unverified") is True:
+                return True
+        return False
+
     def scheduler_task(
         self,
         trading_date: date,
@@ -1172,6 +1212,72 @@ class Mission04Repository:
                 (trade_id,),
             ).fetchall()
         return tuple(_trade_event_from_row(row) for row in rows)
+
+    def activity_dates(self, *, limit: int, offset: int) -> tuple[date, ...]:
+        _validate_page(limit, offset)
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT activity_date FROM (
+                    SELECT date(substr(occurred_at, 1, 19), '+05:30') AS activity_date
+                    FROM trade_events
+                    UNION
+                    SELECT date(substr(occurred_at, 1, 19), '+05:30') AS activity_date
+                    FROM system_events
+                    UNION
+                    SELECT trading_date AS activity_date FROM paper_trades
+                )
+                ORDER BY activity_date DESC LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+        return tuple(date.fromisoformat(row["activity_date"]) for row in rows)
+
+    def activity_for_day(
+        self, activity_date: date, *, limit: int, offset: int
+    ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
+        _validate_page(limit, offset)
+        start = datetime.combine(activity_date, time.min, tzinfo=ZoneInfo("Asia/Kolkata"))
+        start_utc, end_utc = utc_iso(start), utc_iso(start + timedelta(days=1))
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM (
+                    SELECT e.occurred_at AS timestamp, e.event_type AS type,
+                           t.direction AS direction, NULL AS severity,
+                           e.event_id AS event_id, 'trade' AS source
+                    FROM trade_events AS e
+                    JOIN paper_trades AS t ON t.trade_id = e.trade_id
+                    WHERE e.occurred_at >= ? AND e.occurred_at < ?
+                    UNION ALL
+                    SELECT occurred_at, event_type, NULL, severity, event_id, 'system'
+                    FROM system_events
+                    WHERE occurred_at >= ? AND occurred_at < ?
+                )
+                ORDER BY timestamp DESC, event_id DESC, source DESC
+                LIMIT ? OFFSET ?
+                """,
+                (start_utc, end_utc, start_utc, end_utc, limit, offset),
+            ).fetchall()
+            trade_rows = connection.execute(
+                """
+                SELECT trade_id FROM paper_trades WHERE trading_date = ?
+                UNION
+                SELECT trade_id FROM trade_events
+                WHERE occurred_at >= ? AND occurred_at < ?
+                UNION
+                SELECT t.trade_id FROM system_events AS e
+                JOIN paper_trades AS t ON t.session_id = e.session_id
+                WHERE e.occurred_at >= ? AND e.occurred_at < ?
+                ORDER BY trade_id
+                """,
+                (activity_date.isoformat(), start_utc, end_utc, start_utc, end_utc),
+            ).fetchall()
+        events = tuple(
+            {key: row[key] for key in ("timestamp", "type", "direction", "severity")}
+            for row in rows
+        )
+        return events, tuple(row["trade_id"] for row in trade_rows)
 
     def spot_candles_between(
         self,
@@ -1420,6 +1526,23 @@ class Mission04Repository:
 
     def status(self, trading_date: date) -> DashboardReadModel:
         return self.dashboard(trading_date)
+
+    def worker_lease_is_active(self) -> bool:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT heartbeat_at, expires_at, released_at FROM worker_leases "
+                "WHERE lease_name = ?",
+                ("mission04",),
+            ).fetchone()
+        if row is None or row["released_at"] is not None:
+            return False
+        now = self._clock()
+        require_aware(now, "clock")
+        heartbeat_at = parse_utc(row["heartbeat_at"])
+        expires_at = parse_utc(row["expires_at"])
+        if heartbeat_at > now or expires_at <= heartbeat_at:
+            raise RepositoryError("Worker lease timestamps are invalid.")
+        return expires_at > now
 
     def acquire_worker_lease(
         self,

@@ -33,6 +33,7 @@ from app.mission04.models import (
     PaperTrade,
     SessionState,
     SystemEvent,
+    TradeEventType,
     TradeState,
     WorkerLease,
     require_aware,
@@ -333,6 +334,38 @@ def monitor_open_trade(
             lease=lease,
             reason="FUTURES_CONTRACT_CHANGED",
         )
+    previous_quote = repository.latest_trade_snapshot(
+        trade.trade_id,
+        role=MarketRole.FUTURES,
+    )
+    monitoring_gap = (
+        previous_quote is None
+        or previous_quote.source_at is None
+        or quote.source_timestamp.astimezone(timezone.utc)
+        - previous_quote.source_at.astimezone(timezone.utc)
+        > policy.quote_max_age + policy.quote_clock_skew
+    )
+    if monitoring_gap and not repository.trade_has_unverified_monitoring_gap(trade.trade_id):
+        persist_execution_event(
+            repository,
+            session_id=trade.session_id,
+            event_type="FUTURES_MONITORING_GAP_UNVERIFIED",
+            idempotency_key=f"mission04:unverified-futures-gap:{trade.trade_id}",
+            occurred_at=decision_at,
+            severity=EventSeverity.WARNING,
+            payload={
+                "trade_id": trade.trade_id,
+                "monitoring_gap_unverified": True,
+                "historical_target_status": "UNVERIFIED",
+                "previous_futures_quote_source_at": (
+                    utc_iso(previous_quote.source_at)
+                    if previous_quote is not None and previous_quote.source_at is not None
+                    else None
+                ),
+                "futures_quote_source_at": utc_iso(quote.source_timestamp),
+                "paper_only": True,
+            },
+        )
     if local_decision.timetz().replace(tzinfo=None) >= time(15, 0):
         if trade.state is TradeState.RECOVERY_REQUIRED:
             verification = SystemEvent(
@@ -370,24 +403,17 @@ def monitor_open_trade(
             decision_at=decision_at,
             lease=lease,
         )
-    previous_quote = repository.latest_trade_snapshot(
-        trade.trade_id,
-        role=MarketRole.FUTURES,
-    )
-    if (
-        previous_quote is None
-        or previous_quote.source_at is None
-        or quote.source_timestamp.astimezone(timezone.utc)
-        - previous_quote.source_at.astimezone(timezone.utc)
-        > policy.quote_max_age + policy.quote_clock_skew
-    ):
-        return _require_recovery(
+    if monitoring_gap and trade.state is TradeState.OPEN:
+        _require_recovery(
             repository,
             trade,
             decision_at=decision_at,
             lease=lease,
             reason="FUTURES_MONITORING_GAP",
         )
+        trade = repository.get_trade(trade_id)
+        if trade is None or trade.state is not TradeState.RECOVERY_REQUIRED:
+            raise RepositoryError("Monitoring gap did not place the position in recovery.")
     try:
         validate_spot_instrument(spot_instrument)
         if not isinstance(spot_candles, CandleSelectionResult):
@@ -491,15 +517,16 @@ def monitor_open_trade(
                 reason=coverage_reason,
             )
 
-    _record_market_observations(
-        repository,
-        trade,
-        quote,
-        spot_quote,
-        completed,
-    )
-
     if trade.state is TradeState.RECOVERY_REQUIRED:
+        recovery_events = [
+            event for event in repository.trade_events(trade.trade_id)
+            if event.event_type is TradeEventType.RECOVERY_REQUIRED
+        ]
+        if not recovery_events:
+            raise RepositoryError("Recovery trade has no recovery event.")
+        monitoring_gap = monitoring_gap or (
+            recovery_events[-1].payload.get("reason") == "FUTURES_MONITORING_GAP"
+        ) or repository.trade_has_unverified_monitoring_gap(trade.trade_id)
         verification = SystemEvent(
             event_id=_stable_id(
                 "recovery-verified", trade.trade_id, utc_iso(decision_at)
@@ -509,13 +536,20 @@ def monitor_open_trade(
                 f"mission04:recovery-verified:{trade.trade_id}:{utc_iso(decision_at)}"
             ),
             event_type="RECOVERY_VERIFIED",
-            severity=EventSeverity.INFO,
+            severity=EventSeverity.WARNING if monitoring_gap else EventSeverity.INFO,
             occurred_at=decision_at,
             payload={
                 "trade_id": trade.trade_id,
                 "futures_token": trade.contract.instrument_token,
                 "futures_quote_source_at": utc_iso(quote.source_timestamp),
                 "spot_candles_verified": expected_count,
+                "monitoring_gap_unverified": monitoring_gap,
+                "historical_target_status": "UNVERIFIED" if monitoring_gap else "NOT_CHECKED",
+                "previous_futures_quote_source_at": (
+                    utc_iso(previous_quote.source_at)
+                    if previous_quote is not None and previous_quote.source_at is not None
+                    else None
+                ),
                 "paper_only": True,
             },
         )
@@ -527,6 +561,14 @@ def monitor_open_trade(
         trade = repository.get_trade(trade_id)
         if trade is None or trade.state is not TradeState.OPEN:
             raise RepositoryError("Recovery verification did not restore the open trade.")
+
+    _record_market_observations(
+        repository,
+        trade,
+        quote,
+        spot_quote,
+        completed,
+    )
 
     conditions: list[tuple[ExitReason, datetime, dict[str, object]]] = []
     target = Decimal(str(trade.target_price))
@@ -639,6 +681,9 @@ def monitor_open_trade(
         ),
         payload={
             "fill_label": "PAPER_CMP",
+            "monitoring_gap_unverified": repository.trade_has_unverified_monitoring_gap(
+                trade.trade_id
+            ),
             "decision_at": utc_iso(decision_at),
             "quote_source_timestamp": utc_iso(quote.source_timestamp),
             "quote_received_at": utc_iso(quote.received_at),
@@ -714,6 +759,9 @@ def _square_off_at_fresh_cmp(
         ),
         payload={
             "fill_label": "PAPER_CMP",
+            "monitoring_gap_unverified": repository.trade_has_unverified_monitoring_gap(
+                trade.trade_id
+            ),
             "gross_pnl": str(gross),
             "quantity": trade.quantity,
             "transaction_costs": None,

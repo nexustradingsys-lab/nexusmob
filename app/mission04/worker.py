@@ -14,7 +14,11 @@ from app.mission04.candle_engine import (
     normalize_batch,
     select_completed_candles,
 )
-from app.mission04.entry_engine import evaluate_latest_pair, persist_strategy_evaluation
+from app.mission04.entry_engine import (
+    STRATEGY_VERSION,
+    evaluate_latest_pair,
+    persist_strategy_evaluation,
+)
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
     RegistryResolutionError,
@@ -54,7 +58,6 @@ from app.mission04.repository import StaleWorkerLeaseError
 
 
 _IST = ZoneInfo("Asia/Kolkata")
-STRATEGY_VERSION = "dwma10-v1"
 
 
 @dataclass(frozen=True)
@@ -711,6 +714,16 @@ class Mission04Worker:
         local_time = now.astimezone(_IST).timetz().replace(tzinfo=None)
         if local_time < time(9, 45) or local_time >= time(14, 30):
             return session
+        if session.strategy_version != STRATEGY_VERSION:
+            return self._update_lifecycle(
+                session,
+                Mission04LifecycleState.ERROR,
+                now,
+                reason=(
+                    f"Session strategy version {session.strategy_version} does not match "
+                    f"worker version {STRATEGY_VERSION}; new entries are blocked."
+                ),
+            )
         master = self.instrument_metadata.fetch_contract_metadata(now)
         registry = resolve_instrument_registry(
             master.records,

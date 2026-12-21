@@ -350,6 +350,19 @@ def _write_confirmed_signal_report(
     summary: dict[str, Any],
 ) -> None:
     frame = pd.DataFrame(results).reindex(columns=CONFIRMED_SIGNAL_COLUMNS)
+    def report_timestamp(value: Any) -> str:
+        if pd.isna(value) or value == "":
+            return ""
+        stamp = pd.Timestamp(value)
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize(IST)
+        else:
+            stamp = stamp.tz_convert(IST)
+        return stamp.isoformat()
+
+    frame["Confirmation candle timestamp"] = frame["Confirmation candle timestamp"].map(
+        report_timestamp
+    )
     destinations = [
         output_dir / "latest" / "scan_results_confirmed.csv",
         output_dir / "scan_results_confirmed.csv",

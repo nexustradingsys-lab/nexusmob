@@ -31,6 +31,12 @@ Normal Compose startup therefore leaves it stopped.
   `MISSION04_PREVIOUS_CALENDAR_PATH` to the verified prior-year artifact in the
   read-only mount for both the app and worker. Missing or unverified historical
   calendars or candles block signals.
+- Strategy version `dwma10-v2` confirms a long when the second completed HA
+  candle closes above the first candle's high, or a short when it closes below
+  the first candle's low, after the corresponding first-candle DWMA crossover.
+  If a worker starts during an older-version session, it blocks new entries for
+  that session; existing paper positions remain subject to normal monitoring.
+  Deploy strategy changes between sessions to avoid interrupting entry scans.
 - Provide `MISSION04_CONTRACT_METADATA_PATH` with the reviewed
   `deploy/contracts/mission04-operator-contracts.json` in the existing
   read-only mount. The operator must verify the expiry, lot size, and tick
@@ -72,6 +78,12 @@ Normal Compose startup therefore leaves it stopped.
   until the 09:45 scan start, then align to 15-minute boundaries through the
   14:30 entry cutoff. Open and recovery-required positions are checked every
   30 seconds; lease heartbeats continue during waits.
+- After a futures monitoring gap, record and alert the recovery event. Resume
+  only after a fresh validated futures quote, a fresh spot quote, and complete
+  verified stop-loss candle coverage are available. Evaluate confirmed stops
+  and the current spot target against the original entry; fill at the current
+  futures quote. The gap remains flagged on the dashboard and in exit records:
+  a target during the missing quote history cannot be ruled out or backfilled.
 
 ## Validated command shape
 
@@ -118,6 +130,15 @@ The durable SQLite lease is exclusive, renews while the worker waits, and
 retains a monotonically increasing fencing token after release. A restart
 resumes only from verified persisted state; it must not fabricate fills, exits,
 or missing market data.
+
+The dashboard reports whether the worker lease is active and, when available,
+the last recorded state for today's session. An active lease is not proof of an
+ongoing scan and can remain active until expiry after an unexpected worker stop.
+Activity is grouped by the IST date on which each event occurred. Expand a
+date to see associated paper trades and events; older dates and events can be
+loaded in pages. Closed-trade P&L is the gross futures-price difference times
+quantity, before costs. The displayed target identifies its stored spot or
+futures basis, and any unverified monitoring gap remains flagged.
 
 See [the runtime configuration matrix](mission04-runtime-configuration-matrix.md)
 for exact setting validation and approval status.

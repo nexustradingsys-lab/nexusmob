@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import logging
+import sqlite3
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.auth.private_client import private_auth_client
 from app.mission04.calendar import CalendarResult, CalendarStatus, TradingCalendar
+from app.mission04.database import Mission04DatabaseError
 from app.mission04.models import MarketRole, Direction
+from app.mission04.repository import RepositoryError
 
 
 router = APIRouter(prefix="/api/mission04", tags=["mission04 dashboard"])
@@ -24,6 +28,88 @@ _CALENDAR_2026_OPERATOR_CONFIRMATION = {
     "classification": "OPERATOR_CONFIRMED",
     "reason": "Operator explicitly confirmed December 21, 2026 as a market-open day.",
 }
+
+
+def _activity_repository(request: Request):
+    repository = getattr(request.app.state, "mission04_repository", None)
+    if repository is None:
+        raise HTTPException(status_code=503, detail="Mission 04 activity is unavailable.")
+    return repository
+
+
+@router.get("/activity/days", dependencies=[Depends(private_auth_client)])
+def mission04_activity_days(
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=10, ge=1, le=99),
+):
+    repository = _activity_repository(request)
+    try:
+        days = repository.activity_dates(limit=limit + 1, offset=offset)
+    except (Mission04DatabaseError, RepositoryError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        logger.warning("mission04_activity_days_unavailable category=%s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Mission 04 activity is unavailable.") from exc
+    return {
+        "days": [day.isoformat() for day in days[:limit]],
+        "has_more": len(days) > limit,
+        "next_offset": offset + min(len(days), limit),
+    }
+
+
+@router.get("/activity/{activity_date}", dependencies=[Depends(private_auth_client)])
+def mission04_activity_day(
+    activity_date: date,
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=99),
+):
+    repository = _activity_repository(request)
+    try:
+        events, trade_ids = repository.activity_for_day(
+            activity_date, limit=limit + 1, offset=offset
+        )
+        trades = []
+        for trade_id in trade_ids:
+            trade = repository.get_trade(trade_id)
+            if trade is None:
+                raise RepositoryError("Activity references a missing trade.")
+            gross_pnl = None
+            if trade.exit_price is not None:
+                points = Decimal(str(trade.exit_price)) - Decimal(str(trade.entry_price))
+                if trade.direction is Direction.SHORT:
+                    points = -points
+                gross_pnl = float(points * trade.quantity)
+            trades.append({
+                "trading_date": trade.trading_date.isoformat(),
+                "direction": trade.direction.value,
+                "state": trade.state.value,
+                "contract": trade.contract.tradingsymbol,
+                "quantity": trade.quantity,
+                "entry_price": trade.entry_price,
+                "entry_at": trade.entry_at.isoformat(),
+                "spot_entry_price": trade.spot_entry_price,
+                "target_price": trade.target_price,
+                "target_basis": trade.target_basis,
+                "exit_price": trade.exit_price,
+                "exit_at": trade.exit_at.isoformat() if trade.exit_at is not None else None,
+                "exit_reason": trade.exit_reason.value if trade.exit_reason is not None else None,
+                "gross_pnl": gross_pnl,
+                "monitoring_gap_unverified": repository.trade_has_unverified_monitoring_gap(
+                    trade.trade_id
+                ),
+            })
+    except OverflowError as exc:
+        raise HTTPException(status_code=422, detail="Activity date is out of range.") from exc
+    except (Mission04DatabaseError, RepositoryError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        logger.warning("mission04_activity_day_unavailable category=%s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Mission 04 activity is unavailable.") from exc
+    return {
+        "date": activity_date.isoformat(),
+        "trades": trades,
+        "events": events[:limit],
+        "has_more": len(events) > limit,
+        "next_offset": offset + min(len(events), limit),
+    }
 
 
 def _calendar_result(
@@ -72,11 +158,25 @@ def mission04_status(request: Request):
     scan_evaluation_status = "UNAVAILABLE"
     stop_loss = None
     pnl = None
+    worker_lease_active = None
+    monitoring_gap_unverified = None
 
     if repository is not None:
         try:
+            worker_lease_active = repository.worker_lease_is_active()
+        except (Mission04DatabaseError, RepositoryError, sqlite3.Error, OSError, ValueError) as exc:
+            logger.warning(
+                "mission04_worker_lease_status_unavailable category=%s",
+                type(exc).__name__,
+            )
+        try:
             dashboard = repository.dashboard(today)
             active_trade = dashboard.active_trade
+            today_trade = repository.get_trade_by_date(today)
+            if today_trade is not None:
+                monitoring_gap_unverified = repository.trade_has_unverified_monitoring_gap(
+                    today_trade.trade_id
+                )
             recent_signals = repository.recent_signals(limit=20)
             (
                 last_trading_evaluation,
@@ -136,6 +236,7 @@ def mission04_status(request: Request):
             scan_evaluation_status = "UNAVAILABLE"
             stop_loss = None
             pnl = None
+            monitoring_gap_unverified = None
 
     recent_events.sort(key=lambda item: item["timestamp"], reverse=True)
 
@@ -166,8 +267,17 @@ def mission04_status(request: Request):
     else:
         year_2027_status = "PROVISIONAL - REFERENCE YEAR"
 
+    if worker_lease_active is None:
+        engine_status = "UNAVAILABLE"
+    elif worker_lease_active:
+        engine_status = "ACTIVE WORKER LEASE"
+    else:
+        engine_status = "NO ACTIVE WORKER LEASE"
+    if dashboard is not None and dashboard.session is not None:
+        engine_status += f" · LAST SESSION: {dashboard.session.state.value.replace('_', ' ')}"
+
     return {
-        "engine_status": "NOT STARTED",
+        "engine_status": engine_status,
         "paper_mode": "PAPER TRADING ONLY",
         "kite": {
             "configured": bool(kite_status.get("configured")),
@@ -241,6 +351,7 @@ def mission04_status(request: Request):
         },
         "today_signal_count": today_signal_count,
         "scan_evaluation_status": scan_evaluation_status,
+        "monitoring_gap_unverified": monitoring_gap_unverified,
         "recent_signals": [
             {
                 "timestamp": signal.opportunity_at.isoformat(),
@@ -255,7 +366,7 @@ def mission04_status(request: Request):
             "paper_only": True,
             "live_orders": False,
             "provisional_calendar": True,
-            "worker_started": False,
+            "worker_started": worker_lease_active,
         },
     }
 
@@ -292,12 +403,14 @@ MISSION04_UI_HTML = """
         <article class="mission04-card"><span>Target</span><strong id="mission04-target">UNAVAILABLE</strong></article>
         <article class="mission04-card"><span>Current P&amp;L</span><strong id="mission04-pnl">UNAVAILABLE</strong></article>
         <article class="mission04-card"><span>Today&apos;s signal count</span><strong id="mission04-signal-count">UNAVAILABLE</strong></article>
+        <article class="mission04-card"><span>Quote history</span><strong id="mission04-monitoring-gap">UNAVAILABLE</strong></article>
       </div>
     </section>
     <section class="panel" aria-labelledby="mission04-activity-title">
       <h2 id="mission04-activity-title">Activity</h2>
       <h3>Recent paper-trading events</h3>
-      <div id="mission04-recent-events" class="mission04-list"><p class="scanner-muted">UNAVAILABLE</p></div>
+      <div id="mission04-recent-events" class="mission04-list" aria-live="polite"><p class="scanner-muted">UNAVAILABLE</p></div>
+      <button id="mission04-older-days" type="button" hidden>Load older dates</button>
       <h3>Recent signals</h3>
       <div id="mission04-recent-signals" class="mission04-list"><p class="scanner-muted">UNAVAILABLE</p></div>
       <p class="mission04-muted">Last reminder status: <strong id="mission04-reminder-status">UNAVAILABLE</strong></p>
@@ -308,7 +421,7 @@ MISSION04_UI_HTML = """
         <li>PAPER TRADING ONLY</li>
         <li>No live broker orders</li>
         <li>Provisional 2027 calendar</li>
-        <li>Engine not started unless explicitly started through an approved control</li>
+        <li>Worker lease status may remain active until expiry after an unexpected stop</li>
       </ul>
     </section>
   </div>
@@ -323,6 +436,18 @@ MISSION04_STYLES = """
 .mission04-card strong{display:block;margin-top:8px;font-size:.88rem}
 .mission04-list{min-height:48px}
 .mission04-list p{margin:6px 0}
+.mission04-activity-day{margin:10px 0;border:1px solid var(--line);border-radius:10px;background:rgba(7,21,33,.88)}
+.mission04-activity-day summary{padding:14px;cursor:pointer;font-weight:600}
+.mission04-activity-day summary:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}
+.mission04-activity-content{padding:0 14px 14px}
+.mission04-activity-content h4{margin:12px 0 8px}
+.mission04-trade-details{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:0}
+.mission04-trade-details div{min-width:0}
+.mission04-trade-details dt{color:var(--muted);font-size:.75rem}
+.mission04-trade-details dd{margin:4px 0 0;overflow-wrap:anywhere}
+.mission04-activity-events{padding-left:22px}
+.mission04-activity-events li{margin:7px 0;overflow-wrap:anywhere}
+.mission04-activity-warning{color:#ffd4a3}
 .mission04-muted{color:var(--muted)}
 .mission04-safety{border-color:#62e5ff55}
 @media(max-width:720px){.mission04-grid{grid-template-columns:1fr}.mission04-card{min-height:72px}}
@@ -332,13 +457,145 @@ MISSION04_STYLES = """
 MISSION04_UI_SCRIPT = """
 (() => {
   const byId = id => document.getElementById(id);
+  const formatIst = value => {
+    if(typeof value !== 'string' || !/(?:Z|[+-][0-9]{2}:[0-9]{2})$/i.test(value)) return 'UNAVAILABLE';
+    const date = new Date(value);
+    if(Number.isNaN(date.getTime())) return 'UNAVAILABLE';
+    return new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'}).format(date)+' IST';
+  };
+  const element = (tag,text,className) => {
+    const node=document.createElement(tag);
+    if(text !== undefined) node.textContent=text;
+    if(className) node.className=className;
+    return node;
+  };
+  const displayValue = value => value == null ? 'UNAVAILABLE' : String(value);
+  const formatActivityDate = value => new Intl.DateTimeFormat('en-IN',{
+    timeZone:'Asia/Kolkata',dateStyle:'full'
+  }).format(new Date(value+'T00:00:00+05:30'))+' IST';
+  let activityOffset=0;
+  let activityLoading=false;
+
+  function renderActivityTrade(content,trade) {
+    content.appendChild(element('h4','Paper trade · '+displayValue(trade.trading_date)));
+    const fields=[
+      ['Direction',trade.direction],['State',trade.state],
+      ['Futures contract',trade.contract],['Quantity (one lot)',trade.quantity],
+      ['Entry futures price',trade.entry_price],['Entry time',formatIst(trade.entry_at)],
+      ['Spot entry reference',trade.spot_entry_price],
+      ['Target ('+displayValue(trade.target_basis)+')',trade.target_price],
+      ['Exit futures price',trade.exit_price],['Exit time',formatIst(trade.exit_at)],
+      ['Exit reason',trade.exit_reason],
+      ['Gross paper P&L (before costs)',trade.gross_pnl == null ? null
+        : new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}).format(trade.gross_pnl)]
+    ];
+    const list=element('dl',undefined,'mission04-trade-details');
+    fields.forEach(([label,value])=>{
+      const item=element('div');
+      item.appendChild(element('dt',label));
+      item.appendChild(element('dd',displayValue(value)));
+      list.appendChild(item);
+    });
+    content.appendChild(list);
+    if(trade.monitoring_gap_unverified) {
+      content.appendChild(element('p','UNVERIFIED MONITORING GAP · A past target may have been missed.','mission04-activity-warning'));
+    }
+  }
+
+  async function loadActivityDay(details,day,offset=0) {
+    if(details.dataset.loading === 'true') return;
+    details.dataset.loading='true';
+    const content=details.querySelector('.mission04-activity-content');
+    const tail=details.querySelector('.mission04-activity-tail');
+    tail.replaceChildren(element('p','Loading activity…','mission04-muted'));
+    try {
+      const response=await fetch('/api/mission04/activity/'+encodeURIComponent(day)+'?offset='+offset,{cache:'no-store'});
+      if(!response.ok) throw new Error('Activity is unavailable.');
+      const data=await response.json();
+      if(offset === 0) {
+        content.replaceChildren();
+        if(data.trades.length) data.trades.forEach(trade=>renderActivityTrade(content,trade));
+        else content.appendChild(element('p','No paper trade associated with this day.','mission04-muted'));
+        content.appendChild(element('h4','Events'));
+        content.appendChild(element('ol',undefined,'mission04-activity-events'));
+        content.appendChild(tail);
+        details.dataset.loaded='true';
+      }
+      const list=content.querySelector('.mission04-activity-events');
+      data.events.forEach(event=>{
+        list.appendChild(element('li',[
+          formatIst(event.timestamp),event.type || 'UNAVAILABLE',
+          event.direction ? '· '+event.direction : '',
+          event.severity ? '· '+event.severity : ''
+        ].filter(Boolean).join(' ')));
+      });
+      tail.replaceChildren();
+      if(offset === 0 && !data.events.length) tail.appendChild(element('p','No events recorded for this day.','mission04-muted'));
+      if(data.has_more) {
+        const more=element('button','Load older events');
+        more.type='button';
+        more.addEventListener('click',()=>loadActivityDay(details,day,data.next_offset));
+        tail.appendChild(more);
+      }
+    } catch(error) {
+      tail.replaceChildren(element('p','Activity could not be loaded.','mission04-activity-warning'));
+      const retry=element('button','Retry');
+      retry.type='button';
+      retry.addEventListener('click',()=>loadActivityDay(details,day,offset));
+      tail.appendChild(retry);
+    } finally {
+      details.dataset.loading='false';
+    }
+  }
+
+  function activityDayTile(day) {
+    const details=element('details',undefined,'mission04-activity-day');
+    details.appendChild(element('summary',formatActivityDate(day)));
+    const content=element('div',undefined,'mission04-activity-content');
+    content.appendChild(element('div',undefined,'mission04-activity-tail'));
+    details.appendChild(content);
+    details.addEventListener('toggle',()=>{
+      if(details.open && details.dataset.loaded !== 'true') loadActivityDay(details,day);
+    });
+    return details;
+  }
+
+  async function loadActivityDays(reset=false) {
+    if(activityLoading) return;
+    activityLoading=true;
+    const container=byId('mission04-recent-events');
+    const more=byId('mission04-older-days');
+    if(reset) {
+      activityOffset=0;
+      container.replaceChildren(element('p','Loading activity…','mission04-muted'));
+    }
+    more.hidden=true;
+    try {
+      const response=await fetch('/api/mission04/activity/days?offset='+activityOffset,{cache:'no-store'});
+      if(!response.ok) throw new Error('Activity dates are unavailable.');
+      const data=await response.json();
+      if(activityOffset === 0) container.replaceChildren();
+      data.days.forEach(day=>container.appendChild(activityDayTile(day)));
+      if(activityOffset === 0 && !data.days.length) container.appendChild(element('p','No activity recorded yet.','mission04-muted'));
+      activityOffset=data.next_offset;
+      more.textContent='Load older dates';
+      more.hidden=!data.has_more;
+    } catch(error) {
+      if(activityOffset === 0) container.replaceChildren(element('p','Activity dates could not be loaded.','mission04-activity-warning'));
+      more.textContent='Retry loading dates';
+      more.hidden=false;
+    } finally {
+      activityLoading=false;
+    }
+  }
+  byId('mission04-older-days').addEventListener('click',()=>loadActivityDays());
   async function refreshMission04Status() {
     const fields = [
       'mission04-engine-status','mission04-paper-mode','mission04-kite-status',
       'mission04-calendar-2026','mission04-calendar-2027','mission04-trading-eligibility',
       'mission04-last-trading-evaluation','mission04-last-reminder-evaluation','mission04-position',
       'mission04-entry-price','mission04-stop-loss','mission04-target',
-      'mission04-pnl','mission04-signal-count','mission04-reminder-status'
+      'mission04-pnl','mission04-signal-count','mission04-monitoring-gap','mission04-reminder-status'
     ];
     try {
       const response = await fetch('/api/mission04/status',{cache:'no-store'});
@@ -369,37 +626,34 @@ MISSION04_UI_SCRIPT = """
               +eligibility.verification_reason
             : '')
         : 'UNAVAILABLE';
-      byId('mission04-last-trading-evaluation').textContent=data.last_trading_evaluation || 'UNAVAILABLE';
-      byId('mission04-last-reminder-evaluation').textContent=data.last_successful_reminder_evaluation || 'UNAVAILABLE';
+      byId('mission04-last-trading-evaluation').textContent=formatIst(data.last_trading_evaluation);
+      byId('mission04-last-reminder-evaluation').textContent=formatIst(data.last_successful_reminder_evaluation);
       const position=data.position || {};
       byId('mission04-position').textContent=position.state ? (position.direction+' · '+position.state) : 'NO OPEN PAPER POSITION';
       byId('mission04-entry-price').textContent=position.entry_price != null ? String(position.entry_price) : 'UNAVAILABLE';
       byId('mission04-stop-loss').textContent=position.stop_loss != null ? String(position.stop_loss) : 'UNAVAILABLE';
       byId('mission04-target').textContent=position.target != null ? String(position.target) : 'UNAVAILABLE';
       byId('mission04-pnl').textContent=position.pnl != null ? String(position.pnl) : 'UNAVAILABLE';
+      byId('mission04-monitoring-gap').textContent=data.monitoring_gap_unverified === true
+        ? 'UNVERIFIED GAP · A PAST TARGET MAY HAVE BEEN MISSED'
+        : data.monitoring_gap_unverified === false ? 'NO GAP RECORDED' : 'UNAVAILABLE';
       byId('mission04-signal-count').textContent=data.scan_evaluation_status === 'NO_SCAN'
         ? 'NO SCAN YET'
         : data.today_signal_count != null ? String(data.today_signal_count) : 'UNAVAILABLE';
       byId('mission04-reminder-status').textContent=data.reminder_status || 'UNAVAILABLE';
-      const events=Array.isArray(data.recent_events)?data.recent_events:[];
-      byId('mission04-recent-events').innerHTML=events.length ? events.map(event=>'<p>'+[
-        event.timestamp || 'UNAVAILABLE',
-        event.type || 'UNAVAILABLE',
-        event.direction ? '· '+event.direction : '',
-        event.severity ? '· '+event.severity : ''
-      ].join(' ').replace(/  +/g,' ')+'</p>').join('') : '<p class=\"scanner-muted\">UNAVAILABLE</p>';
       const signals=Array.isArray(data.recent_signals)?data.recent_signals:[];
       byId('mission04-recent-signals').innerHTML=signals.length ? signals.map(signal=>'<p>'+[
-        signal.timestamp || 'UNAVAILABLE',
+        formatIst(signal.timestamp),
         signal.direction || 'UNAVAILABLE',
         signal.strategy_version ? '· '+signal.strategy_version : ''
       ].join(' ').replace(/  +/g,' ')+'</p>').join('') : '<p class=\"scanner-muted\">UNAVAILABLE</p>';
     } catch(error) {
       fields.forEach(id=>{ const el=byId(id); if(el) el.textContent='UNAVAILABLE'; });
-      byId('mission04-recent-events').innerHTML='<p class="scanner-muted">UNAVAILABLE</p>';
       byId('mission04-recent-signals').innerHTML='<p class="scanner-muted">UNAVAILABLE</p>';
     }
   }
-  window.addEventListener('nexus:mission04-open',refreshMission04Status);
+  window.addEventListener('nexus:mission04-open',()=>Promise.all([
+    refreshMission04Status(),loadActivityDays(true)
+  ]));
 })();
 """

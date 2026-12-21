@@ -17,7 +17,11 @@ from app.mission04.candle_engine import (
 )
 from app.auth.zerodha import KiteAuthenticationError
 from app.mission04.dwma_strategy import DWMA_LENGTH, StrategyDataError
-from app.mission04.entry_engine import StrategyEvaluation, evaluate_latest_pair
+from app.mission04.entry_engine import (
+    STRATEGY_VERSION,
+    StrategyEvaluation,
+    evaluate_latest_pair,
+)
 from app.mission04.instrument_registry import (
     MasterFreshnessPolicy,
     RegistryResolutionError,
@@ -299,7 +303,7 @@ def run_market_data_diagnostic(
                         window.trading_date, time(14, 30), _IST
                     ),
                     session_window=window,
-                    strategy_version="dwma10-v1",
+                    strategy_version=STRATEGY_VERSION,
                 )
     except (
         KiteAuthenticationError,
