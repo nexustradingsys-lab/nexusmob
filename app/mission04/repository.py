@@ -145,6 +145,8 @@ _EXIT_STATE = {
 
 
 class Mission04Repository:
+    worker_lease_name = "mission04"
+
     def __init__(
         self,
         database: Mission04Database,
@@ -650,7 +652,7 @@ class Mission04Repository:
         )
         failure: BaseException | None = None
         with self.database.transaction() as connection:
-            row = _evaluation_identity_row(connection, values)
+            row = self._evaluation_identity(connection, values)
             original_event_at = _persistence_original_time(
                 connection,
                 PersistenceEntityType.EVALUATION,
@@ -705,7 +707,7 @@ class Mission04Repository:
                         values,
                     )
                 except sqlite3.IntegrityError as exc:
-                    row = _evaluation_identity_row(connection, values)
+                    row = self._evaluation_identity(connection, values)
                     if row is not None and _evaluation_row_matches(row, values):
                         _insert_persistence_attempt(
                             connection,
@@ -838,12 +840,7 @@ class Mission04Repository:
                 ).fetchone()
                 if evaluation is None:
                     raise RepositoryError("Signal requires a persisted scan evaluation.")
-                if (
-                    evaluation["session_id"] != signal.session_id
-                    or evaluation["strategy_version"] != signal.strategy_version
-                    or evaluation["candle_b_close_at"] != utc_iso(signal.opportunity_at)
-                    or evaluation["result"] != signal.direction.value
-                ):
+                if not self._evaluation_matches_signal(evaluation, signal):
                     raise RepositoryError("Signal does not match its scan evaluation.")
             except RepositoryError as exc:
                 classification = (
@@ -950,6 +947,19 @@ class Mission04Repository:
         if failure is not None:
             raise failure
         raise RepositoryError("Signal persistence ended without a result.")
+
+    def _evaluation_identity(
+        self, connection: sqlite3.Connection, values: tuple[Any, ...]
+    ) -> sqlite3.Row | None:
+        return _evaluation_identity_row(connection, values)
+
+    def _evaluation_matches_signal(self, evaluation: sqlite3.Row, signal: Signal) -> bool:
+        return (
+            evaluation["session_id"] == signal.session_id
+            and evaluation["strategy_version"] == signal.strategy_version
+            and evaluation["candle_b_close_at"] == utc_iso(signal.opportunity_at)
+            and evaluation["result"] == signal.direction.value
+        )
 
     def _record_external_failure_audit(
         self,
@@ -1234,7 +1244,7 @@ class Mission04Repository:
         return tuple(date.fromisoformat(row["activity_date"]) for row in rows)
 
     def activity_for_day(
-        self, activity_date: date, *, limit: int, offset: int
+        self, activity_date: date, *, limit: int, offset: int, include_payload: bool = False
     ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
         _validate_page(limit, offset)
         start = datetime.combine(activity_date, time.min, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -1245,12 +1255,12 @@ class Mission04Repository:
                 SELECT * FROM (
                     SELECT e.occurred_at AS timestamp, e.event_type AS type,
                            t.direction AS direction, NULL AS severity,
-                           e.event_id AS event_id, 'trade' AS source
+                           e.event_id AS event_id, 'trade' AS source, e.payload_json AS payload_json
                     FROM trade_events AS e
                     JOIN paper_trades AS t ON t.trade_id = e.trade_id
                     WHERE e.occurred_at >= ? AND e.occurred_at < ?
                     UNION ALL
-                    SELECT occurred_at, event_type, NULL, severity, event_id, 'system'
+                    SELECT occurred_at, event_type, NULL, severity, event_id, 'system', payload_json
                     FROM system_events
                     WHERE occurred_at >= ? AND occurred_at < ?
                 )
@@ -1274,7 +1284,10 @@ class Mission04Repository:
                 (activity_date.isoformat(), start_utc, end_utc, start_utc, end_utc),
             ).fetchall()
         events = tuple(
-            {key: row[key] for key in ("timestamp", "type", "direction", "severity")}
+            {
+                **{key: row[key] for key in ("timestamp", "type", "direction", "severity")},
+                **({"payload": json_load_object(row["payload_json"])} if include_payload else {}),
+            }
             for row in rows
         )
         return events, tuple(row["trade_id"] for row in trade_rows)
@@ -1532,7 +1545,7 @@ class Mission04Repository:
             row = connection.execute(
                 "SELECT heartbeat_at, expires_at, released_at FROM worker_leases "
                 "WHERE lease_name = ?",
-                ("mission04",),
+                (self.worker_lease_name,),
             ).fetchone()
         if row is None or row["released_at"] is not None:
             return False
@@ -2222,8 +2235,8 @@ def _evaluation_row_matches(row: sqlite3.Row, values: tuple[Any, ...]) -> bool:
     )) == values[:-1]
 
 
-def _signal_from_row(row: sqlite3.Row) -> Signal:
-    return Signal(
+def _signal_from_row(row: sqlite3.Row, signal_type: type[Signal] = Signal) -> Signal:
+    return signal_type(
         signal_id=row["signal_id"],
         evaluation_id=row["evaluation_id"],
         session_id=row["session_id"],

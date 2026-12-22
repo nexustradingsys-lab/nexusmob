@@ -45,7 +45,7 @@ def test_worker_builder_starts_only_durable_lease_without_market_or_reminder_cal
             auth_instances.append(self)
 
     class FakeReadOnlyAdapter:
-        def __init__(self, auth_session, *, clock, policy, contract_metadata_path):
+        def __init__(self, auth_session, *, clock, policy, contract_metadata_path, quote_limiter):
             self.auth_session = auth_session
             self.clock = clock
             self.policy = policy

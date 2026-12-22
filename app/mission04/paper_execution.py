@@ -80,6 +80,7 @@ class PaperEntryBlockReason(str, Enum):
     SIGNAL_NOT_PERSISTED = "SIGNAL_NOT_PERSISTED"
     SIGNAL_MISMATCH = "SIGNAL_MISMATCH"
     SIGNAL_NOT_ELIGIBLE = "SIGNAL_NOT_ELIGIBLE"
+    SIGNAL_EXPIRED = "SIGNAL_EXPIRED"
     OUTSIDE_ENTRY_WINDOW = "OUTSIDE_ENTRY_WINDOW"
     TRADE_DAY_LOCKED = "TRADE_DAY_LOCKED"
     CONTRACT_INVALID = "CONTRACT_INVALID"
@@ -209,8 +210,11 @@ def execute_paper_entry(
     lease: WorkerLease,
     policy: PaperExecutionPolicy,
     clock: Callable[[], datetime] | None = None,
+    signal_expires_at: datetime | None = None,
 ) -> PaperEntryResult:
     require_aware(decision_at, "decision_at")
+    if signal_expires_at is not None:
+        require_aware(signal_expires_at, "signal_expires_at")
     if not isinstance(session_window, TradingSessionWindow):
         raise TypeError("A verified TradingSessionWindow is required.")
     if not isinstance(policy, PaperExecutionPolicy):
@@ -299,6 +303,14 @@ def execute_paper_entry(
 
     local_decision = decision_at.astimezone(_IST)
     local_cutoff = datetime.combine(stored_session.trading_date, time(14, 30), _IST)
+    if signal_expires_at is not None and decision_at >= signal_expires_at:
+        return _blocked(
+            repository,
+            session_id=stored_session.session_id,
+            signal_id=signal.signal_id,
+            decision_at=decision_at,
+            reason=PaperEntryBlockReason.SIGNAL_EXPIRED,
+        )
     if (
         local_decision.date() != stored_session.trading_date
         or local_decision.time().replace(tzinfo=None) < time(9, 45)
@@ -408,6 +420,14 @@ def execute_paper_entry(
         )
 
     local_decision = decision_at.astimezone(_IST)
+    if signal_expires_at is not None and decision_at >= signal_expires_at:
+        return _blocked(
+            repository,
+            session_id=stored_session.session_id,
+            signal_id=signal.signal_id,
+            decision_at=decision_at,
+            reason=PaperEntryBlockReason.SIGNAL_EXPIRED,
+        )
     if (
         local_decision.date() != stored_session.trading_date
         or local_decision >= session_window.close_at.astimezone(_IST)

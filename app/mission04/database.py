@@ -24,7 +24,7 @@ class DatabaseIntegrityError(Mission04DatabaseError):
     pass
 
 
-_MIGRATION_1 = """
+_MIGRATION_1_PREFIX_START = """
 CREATE TABLE trading_sessions (
     session_id TEXT PRIMARY KEY,
     trading_date TEXT NOT NULL UNIQUE,
@@ -75,7 +75,9 @@ CREATE TABLE scan_evaluations (
     result TEXT NOT NULL CHECK (result IN ('NO_SIGNAL', 'LONG', 'SHORT', 'DATA_INVALID')),
     evaluation_json TEXT NOT NULL,
     created_at TEXT NOT NULL CHECK (substr(created_at, -1) = 'Z'),
-    UNIQUE (session_id, candle_b_close_at, strategy_version)
+"""
+
+_MIGRATION_1_PREFIX_END = """
 );
 
 CREATE TABLE signals (
@@ -95,8 +97,15 @@ CREATE TABLE signals (
         - CAST(strftime('%s', candle_a_open_at) AS INTEGER) = 900
     ),
     CHECK (
-        CAST(strftime('%s', opportunity_at) AS INTEGER)
-        - CAST(strftime('%s', candle_b_open_at) AS INTEGER) = 900
+"""
+
+_MIGRATION_1_PREFIX = (
+    _MIGRATION_1_PREFIX_START
+    + "    UNIQUE (session_id, candle_b_close_at, strategy_version)"
+    + _MIGRATION_1_PREFIX_END
+)
+
+_MIGRATION_1_SUFFIX = """
     )
 );
 
@@ -197,6 +206,13 @@ CREATE INDEX idx_snapshots_trade_role_time ON market_snapshots(trade_id, role, s
 CREATE INDEX idx_trade_events_trade_sequence ON trade_events(trade_id, sequence);
 CREATE INDEX idx_system_events_time_type ON system_events(occurred_at, event_type);
 """
+
+_MIGRATION_1 = (
+    _MIGRATION_1_PREFIX
+    + "        CAST(strftime('%s', opportunity_at) AS INTEGER)\n"
+    + "        - CAST(strftime('%s', candle_b_open_at) AS INTEGER) = 900"
+    + _MIGRATION_1_SUFFIX
+)
 
 _MIGRATION_2 = """
 CREATE TABLE persistence_attempts (

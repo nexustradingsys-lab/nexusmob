@@ -276,9 +276,12 @@ class Signal:
             )
         if self.candle_b_open_at - self.candle_a_open_at != timedelta(minutes=15):
             raise ValueError("Signal candles must be consecutive 15-minute bars.")
+        self._validate_opportunity()
+        safe_json_dumps(self.values)
+
+    def _validate_opportunity(self) -> None:
         if self.opportunity_at - self.candle_b_open_at != timedelta(minutes=15):
             raise ValueError("Signal opportunity must be candle B's 15-minute close.")
-        safe_json_dumps(self.values)
 
 
 @dataclass(frozen=True)

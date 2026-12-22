@@ -78,6 +78,14 @@ JARVIS_HOME_HTML = """
       </svg>
       <span><span class="mission-index">MISSION 04</span><h2 class="mission-title">NIFTY 50 DWMA ROVER</h2><p class="mission-copy">Paper-trading engine for NIFTY 50 DWMA crossover opportunities.</p></span>
     </button>
+    <button class="mission-card" type="button" data-open-screen="mission05-rover">
+      <svg class="mission-art" viewBox="0 0 100 100" role="img" aria-label="Original black panther mask">
+        <path d="M17 37 10 13l25 12 15-6 15 6 25-12-7 24 3 19-9 24-27 13-27-13-9-24Z" fill="#101620" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>
+        <path d="m22 43 19 6-7 8-12-5m56-9-19 6 7 8 12-5M50 25v29m-12 9 12 6 12-6M35 76l15 9 15-9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="m40 58 10 6 10-6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg>
+      <span><span class="mission-index">MISSION 05</span><h2 class="mission-title">NIFTY 50 INTRABAR PANTHER</h2><p class="mission-copy">Independent paper entries on live NIFTY spot breakouts.</p></span>
+    </button>
   </section>
   <section id="market-telemetry" class="home-telemetry" aria-labelledby="telemetry-title" hidden>
     <div class="section-kicker" id="telemetry-title">MARKET INTELLIGENCE · SERVER-CACHED</div>
@@ -99,7 +107,8 @@ JARVIS_HOME_SCRIPT = """
   const scannerScreen = document.getElementById('scanner-screen');
   const dailyScreen = document.getElementById('daily-screen');
   const mission04Screen = document.getElementById('mission04-rover-screen');
-  const screens = {'stage-operations':stageScreen,'intraday-scanner':scannerScreen,'daily-scanner':dailyScreen,'mission04-rover':mission04Screen};
+  const mission05Screen = document.getElementById('mission05-rover-screen');
+  const screens = {'stage-operations':stageScreen,'intraday-scanner':scannerScreen,'daily-scanner':dailyScreen,'mission04-rover':mission04Screen,'mission05-rover':mission05Screen};
   let authenticated = false;
   let authRefreshing = false;
   let telemetryRefreshing = false;
@@ -120,6 +129,7 @@ JARVIS_HOME_SCRIPT = """
     if(name === 'daily-scanner') window.dispatchEvent(new Event('nexus:daily-open'));
     else window.dispatchEvent(new Event('nexus:daily-close'));
     if(name === 'mission04-rover') window.dispatchEvent(new Event('nexus:mission04-open'));
+    if(name === 'mission05-rover') window.dispatchEvent(new Event('nexus:mission05-open'));
   }
   function viewFromLocation() {
     const name = window.location.hash.slice(1);

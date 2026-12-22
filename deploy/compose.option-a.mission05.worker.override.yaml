@@ -1,0 +1,46 @@
+services:
+  mission05-paper-worker:
+    image: "${MISSION04_IMAGE:?Set the reviewed paper-worker image}"
+    container_name: nexus-mobile-mission05-paper-worker
+    command: ["python", "-m", "app.mission05", "worker"]
+    working_dir: /opt/nexus-mobile
+    restart: unless-stopped
+    stop_grace_period: 5m
+    init: true
+    user: "10001:10001"
+    environment:
+      MISSION05_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission05/mission05.sqlite3
+      MISSION_KITE_QUOTE_LIMITER_PATH: /var/lib/nexus-mobile/analysis/runs/kite-quote-rate-limit.sqlite3
+      MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
+      MISSION04_PREVIOUS_CALENDAR_PATH: "${MISSION04_PREVIOUS_CALENDAR_PATH:-}"
+      MISSION04_CONTRACT_METADATA_PATH: /opt/nexus-mobile/data/mission04/mission04-operator-contracts.json
+      MISSION04_QUOTE_MAX_AGE_SECONDS: "${MISSION04_QUOTE_MAX_AGE_SECONDS:?Set the approved quote age limit}"
+      MISSION04_QUOTE_CLOCK_SKEW_SECONDS: "${MISSION04_QUOTE_CLOCK_SKEW_SECONDS:?Set the approved quote clock-skew limit}"
+      MISSION04_REGULAR_SESSION_SOURCE_REFERENCE: "${MISSION04_REGULAR_SESSION_SOURCE_REFERENCE:?Set the verified regular-session source}"
+      MOBILE_AUTH_SESSION_PATH: /var/lib/nexus-mobile/auth/zerodha_session.json
+    secrets:
+      - kite_api_key
+      - kite_api_secret
+    volumes:
+      - type: volume
+        source: kite-auth
+        target: /var/lib/nexus-mobile/auth
+        read_only: true
+      - type: volume
+        source: analysis-runs
+        target: /var/lib/nexus-mobile/analysis/runs
+      - type: bind
+        source: /opt/nexus-mobile/calendars
+        target: /opt/nexus-mobile/data/mission04
+        read_only: true
+    networks:
+      - nexus-mobile_default
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      disable: true

@@ -1,9 +1,9 @@
-# Mission 04 paper-worker operations
+# Mission 04 and 05 paper-worker operations
 
-The worker is an independent CLI process. It does not start FastAPI or the
-reminder scheduler, and it has no broker order interface. Its Compose service
-is opt-in through the `mission04-worker` profile and uses `restart: "no"`.
-Normal Compose startup therefore leaves it stopped.
+The workers are separate CLI processes with independent ledgers and leases.
+Neither starts FastAPI or has a broker order interface. The Compose services
+use `restart: unless-stopped`, so previously created services start in standby
+when Docker starts, except when an operator has manually stopped them.
 
 ## Runtime requirements
 
@@ -11,6 +11,12 @@ Normal Compose startup therefore leaves it stopped.
   SQLite database at
   `/var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3` on the
   existing persistent `analysis-runs` volume.
+- Set `MISSION05_DATABASE_PATH` to a separate SQLite file. The Compose service
+  uses `/var/lib/nexus-mobile/analysis/runs/mission05/mission05.sqlite3`.
+  Mission 05 refuses an existing database without its own ledger identity.
+- Both Compose workers use the same `MISSION_KITE_QUOTE_LIMITER_PATH` on the
+  shared volume. Their REST quote requests are serialized and spaced; other
+  applications using the same Kite account do not participate in this limit.
 - Mount the operator-approved calendar artifact read-only. There is no
   automatic calendar-age expiry; the operator is responsible for reviewing and
   updating it when needed. Do not use an unapproved candidate.
@@ -39,6 +45,15 @@ Normal Compose startup therefore leaves it stopped.
   If a worker starts during an older-version session, it blocks new entries for
   that session; existing paper positions remain subject to normal monitoring.
   Deploy strategy changes between sessions to avoid interrupting entry scans.
+- Mission 05 uses `mission05-dwma10-v1`. After a completed HA setup candle
+  strictly crosses DWMA(10), a fresh NIFTY spot tick during the immediately
+  following candle triggers LONG only above the setup HA high, or SHORT only
+  below its HA low. The first fresh tick may already be beyond the level.
+  The worker records live feed gaps and never reconstructs missed ticks.
+  A stale tick or an opportunity that expires while quotes are fetched cannot
+  create a late entry. Its independent one-lot futures paper trade, spot-based
+  100-point target, regular-candle stop and 15:00 square-off use the same
+  monitoring and recovery safeguards as Mission 04.
 - Provide `MISSION04_CONTRACT_METADATA_PATH` with the reviewed
   `deploy/contracts/mission04-operator-contracts.json` in the existing
   read-only mount. The operator must verify the expiry, lot size, and tick
@@ -76,6 +91,8 @@ Normal Compose startup therefore leaves it stopped.
   application reminder scheduler sends their sanitized operator alert under a
   separate durable lease; delivery failures are logged and recorded without
   exposing secret values. The worker itself never sends Telegram messages.
+  Mission 05 recovery alerts are delivered separately from its own ledger;
+  only the shared Mission 04 scheduler sends the login reminder.
 - With no open trade, worker cycles wake at 09:10 IST, check every 15 minutes
   until the 09:45 scan start, then align to 15-minute boundaries through the
   14:30 entry cutoff. Open and recovery-required positions are checked every
@@ -95,9 +112,9 @@ The process command inside the container is:
 python -m app.mission04 worker
 ```
 
-After the active Compose file and overlays, image digest, required environment,
+After the active Compose files and overlays, image digest, required environment,
 Kite metadata, calendar, database backup, and rollback plan have all been
-reviewed and approved, the explicit profile command is:
+reviewed and approved, start both workers:
 
 ```sh
 docker compose \
@@ -105,14 +122,14 @@ docker compose \
   -f /opt/nexus-mobile/compose.option-a.yaml \
   -f /opt/nexus-mobile/compose.option-a.mission04.override.yaml \
   -f /opt/nexus-mobile/compose.option-a.mission04.worker.override.yaml \
-  --profile mission04-worker \
-  up -d mission04-paper-worker
+  -f /opt/nexus-mobile/compose.option-a.mission05.worker.override.yaml \
+  up -d mission04-paper-worker mission05-paper-worker
 ```
 
 Use the approved deployment's image overlays as well, and review the effective
 Compose configuration before starting or recreating the worker.
 
-Stop the service with the same Compose files and profile:
+Stop both services with the same Compose files:
 
 ```sh
 docker compose \
@@ -120,11 +137,11 @@ docker compose \
   -f /opt/nexus-mobile/compose.option-a.yaml \
   -f /opt/nexus-mobile/compose.option-a.mission04.override.yaml \
   -f /opt/nexus-mobile/compose.option-a.mission04.worker.override.yaml \
-  --profile mission04-worker \
-  stop mission04-paper-worker
+  -f /opt/nexus-mobile/compose.option-a.mission05.worker.override.yaml \
+  stop mission04-paper-worker mission05-paper-worker
 ```
 
-The service allows up to five minutes for SIGTERM handling, cycle completion,
+Each service allows up to five minutes for SIGTERM handling, cycle completion,
 and durable lease release. Do not remove the persistent volume as part of a
 stop or rollback.
 

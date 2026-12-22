@@ -1,6 +1,7 @@
 import logging
 import time
 import os
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -25,6 +26,10 @@ from app.mission04.reminder_scheduler import Mission04ReminderScheduler
 from app.mission04.telegram import build_reminder_delivery
 from app.mission04.repository import Mission04Repository
 from app.routes.mission04_ui import router as mission04_ui_router
+from app.mission05.database import Mission05Database, Mission05DatabaseError
+from app.mission05.recovery_scheduler import Mission05RecoveryScheduler
+from app.mission05.repository import Mission05Repository
+from app.routes.mission05_ui import router as mission05_ui_router
 from app.routes.mobile import router
 
 configure_logging()
@@ -40,6 +45,8 @@ async def lifespan(app: FastAPI):
     app.state.sop_context_provider = SopContextProvider()
     app.state.mission04_reminder_scheduler = None
     app.state.mission04_repository = None
+    app.state.mission05_recovery_scheduler = None
+    app.state.mission05_repository = None
     app.state.kite_provider = None
     auth_session = KiteAuthSession(settings)
     app.state.kite_auth = auth_session
@@ -98,6 +105,27 @@ async def lifespan(app: FastAPI):
             "Mission 04 reminder scheduler unavailable category=%s",
             type(exc).__name__,
         )
+    mission05_database_path = Path(
+        os.getenv(
+            "MISSION05_DATABASE_PATH",
+            str(settings.analysis_runs_path / "mission05" / "mission05.sqlite3"),
+        )
+    )
+    try:
+        mission05_database = Mission05Database(mission05_database_path)
+        app.state.mission05_repository = Mission05Repository(mission05_database)
+        mission05_scheduler = Mission05RecoveryScheduler(
+            mission05_database,
+            auth_status=lambda _reference_at: False,
+            delivery=build_reminder_delivery(
+                bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip() or settings.telegram_bot_token,
+                chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip() or settings.telegram_chat_id,
+            ),
+        )
+        app.state.mission05_recovery_scheduler = mission05_scheduler
+        mission05_scheduler.start()
+    except (Mission05DatabaseError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        logger.warning("Mission 05 recovery scheduler unavailable category=%s", type(exc).__name__)
     if not settings.openai_api_key_configured:
         logger.warning(
             "OpenAI API key is unavailable; Stage 0 reasoning is disabled"
@@ -106,6 +134,10 @@ async def lifespan(app: FastAPI):
     reminder_scheduler = getattr(app.state, "mission04_reminder_scheduler", None)
     if reminder_scheduler is not None:
         await reminder_scheduler.stop()
+    mission05_scheduler = getattr(app.state, "mission05_recovery_scheduler", None)
+    if mission05_scheduler is not None:
+        await mission05_scheduler.stop()
+    app.state.mission05_repository = None
     app.state.mission04_repository = None
     app.state.kite_provider = None
     app.state.run_manager = None
@@ -127,6 +159,7 @@ app.include_router(intraday_scanner_router)
 app.include_router(daily_scanner_router)
 app.include_router(mission04_diagnostic_router)
 app.include_router(mission04_ui_router)
+app.include_router(mission05_ui_router)
 
 
 @app.middleware("http")

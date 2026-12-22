@@ -18,6 +18,7 @@ from app.mission04.kite_market_data import KiteReadOnlyMarketDataAdapter
 from app.mission04.market_data_diagnostic import market_data_check_not_requested
 from app.mission04.reminder import ConsoleReminderDelivery, Mission04Reminder
 from app.mission04.repository import LeaseUnavailableError, Mission04Repository
+from app.mission04.request_limiter import SharedQuoteLimiter
 from app.mission04.runtime_configuration import (
     Mission04ConfigurationError,
     load_runtime_configuration,
@@ -180,6 +181,7 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         clock=lambda: datetime.now(timezone.utc),
         policy=runtime.policy,
         contract_metadata_path=runtime.contract_metadata_path,
+        quote_limiter=_shared_quote_limiter(),
     )
     return Mission04Worker(
         repository,
@@ -194,6 +196,11 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         master_freshness=runtime.freshness_policy,
         owner_id=owner_id,
     )
+
+
+def _shared_quote_limiter() -> SharedQuoteLimiter | None:
+    path = os.getenv("MISSION_KITE_QUOTE_LIMITER_PATH", "").strip()
+    return SharedQuoteLimiter(path) if path else None
 
 
 if __name__ == "__main__":

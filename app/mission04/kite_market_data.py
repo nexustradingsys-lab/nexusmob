@@ -46,6 +46,7 @@ from app.mission04.paper_execution import (
     PaperExecutionPolicy,
     require_fresh_futures_quote,
 )
+from app.mission04.request_limiter import SharedQuoteLimiter
 
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -144,6 +145,7 @@ class KiteReadOnlyMarketDataAdapter:
         policy: KiteMarketDataPolicy | None = None,
         deadline_at: float | None = None,
         contract_metadata_path: Path,
+        quote_limiter: SharedQuoteLimiter | None = None,
     ) -> None:
         if policy is None:
             raise ValueError("Trading market-data operations require an explicit policy.")
@@ -154,6 +156,7 @@ class KiteReadOnlyMarketDataAdapter:
         self._policy = policy
         self._deadline_at = deadline_at
         self._contract_metadata_path = contract_metadata_path
+        self._quote_limiter = quote_limiter
         self._client: _KiteReadOnlyClientView | None = None
         self._authenticated = False
         self._session_epoch: str | None = None
@@ -583,8 +586,16 @@ class KiteReadOnlyMarketDataAdapter:
             raise KiteAuthenticationError(
                 "Kite market-data access requires a profile-verified session."
             )
+        def operation():
+            self._ensure_before_deadline()
+            return getattr(client, method)(*args)
+
         try:
-            result = getattr(client, method)(*args)
+            result = (
+                self._quote_limiter.call(operation)
+                if method == "quote" and self._quote_limiter is not None
+                else operation()
+            )
         except TokenException:
             self._client = None
             self._metadata = None

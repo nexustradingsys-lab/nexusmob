@@ -29,6 +29,10 @@ _LOGGER = logging.getLogger(__name__)
 class Mission04ReminderScheduler:
     """Deliver operator notifications without creating or starting the worker."""
 
+    mission_label = "Mission 04"
+    recovery_lease_name = "mission04-recovery-alerts"
+    login_reminder_enabled = True
+
     def __init__(
         self,
         database: Mission04Database,
@@ -80,6 +84,8 @@ class Mission04ReminderScheduler:
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return False
         alert_sent = self._dispatch_recovery_alerts(now)
+        if not self.login_reminder_enabled:
+            return alert_sent
         local = now.astimezone(_IST)
         trading_date = local.date()
         local_time = local.timetz().replace(tzinfo=None)
@@ -133,9 +139,9 @@ class Mission04ReminderScheduler:
     def _dispatch_recovery_alerts(self, attempted_at: datetime) -> bool:
         try:
             lease = self.repository.acquire_worker_lease(
-                "mission04-recovery-alerts",
+                self.recovery_lease_name,
                 lease_duration=timedelta(minutes=5),
-                lease_name="mission04-recovery-alerts",
+                lease_name=self.recovery_lease_name,
             )
         except LeaseUnavailableError:
             return False
@@ -154,7 +160,7 @@ class Mission04ReminderScheduler:
                     reason_text = "recovery verification failed"
                 content = OperatorAlertContent(
                     message=(
-                        "Mission 04 RECOVERY_REQUIRED (PAPER ONLY)\n"
+                        f"{self.mission_label} RECOVERY_REQUIRED (PAPER ONLY)\n"
                         f"Trade ID: {trade_text}\nReason: {reason_text[:240]}"
                     )
                 )

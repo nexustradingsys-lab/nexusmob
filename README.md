@@ -60,6 +60,15 @@ new rules use strategy version `dwma10-v3`. A worker restarted into an existing
 older-version session blocks new entries for that session, but continues to
 monitor any existing paper position.
 
+Mission 05 is an independent paper-only worker and ledger. It uses the same
+completed setup candle and DWMA crossover, but enters on the first fresh,
+post-authentication NIFTY spot tick strictly beyond that candle's HA high
+(LONG) or low (SHORT), without waiting for the following candle to close.
+Its target, normal-candle stop, square-off, and one-trade limit remain
+independent and follow Mission 04. Missed ticks are never reconstructed.
+Both worker services start in standby after a host restart unless manually
+stopped. See [worker operations](docs/mission04-worker-operations.md).
+
 ## Local Development
 
 Requires Python 3.12 or 3.13.

@@ -126,6 +126,9 @@ class WorkerRunError(RuntimeError):
 
 
 class Mission04Worker:
+    session_strategy_version = STRATEGY_VERSION
+    worker_lease_name = "mission04"
+
     def __init__(
         self,
         repository: Mission04Repository,
@@ -173,6 +176,7 @@ class Mission04Worker:
         self._lease = self.repository.acquire_worker_lease(
             self.owner_id,
             lease_duration=self.lease_duration,
+            lease_name=self.worker_lease_name,
         )
         return self._lease
 
@@ -327,7 +331,7 @@ class Mission04Worker:
             auth_epoch=None,
             auth_baseline_at=None,
             last_entry_candle_close_at=None,
-            strategy_version=STRATEGY_VERSION,
+            strategy_version=self.session_strategy_version,
             started_at=now,
             finished_at=None,
             reason=None,

@@ -123,7 +123,7 @@ def test_mission04_production_override_requires_an_explicit_release_image():
     } in service["volumes"]
 
 
-def test_mission04_worker_compose_service_is_explicitly_opt_in_and_paper_only():
+def test_mission04_worker_compose_service_starts_on_boot_and_is_paper_only():
     compose = yaml.safe_load(
         (
             ROOT
@@ -133,8 +133,8 @@ def test_mission04_worker_compose_service_is_explicitly_opt_in_and_paper_only():
     )
     service = compose["services"]["mission04-paper-worker"]
 
-    assert service["profiles"] == ["mission04-worker"]
-    assert service["restart"] == "no"
+    assert "profiles" not in service
+    assert service["restart"] == "unless-stopped"
     assert service["stop_grace_period"] == "5m"
     assert service["command"] == ["python", "-m", "app.mission04", "worker"]
     assert service["read_only"] is True
@@ -160,3 +160,19 @@ def test_mission04_worker_compose_service_is_explicitly_opt_in_and_paper_only():
             "read_only": True,
         },
     ]
+
+
+def test_mission05_worker_has_separate_ledger_and_shared_rate_limit():
+    def worker(mission):
+        path = ROOT / "deploy" / f"compose.option-a.mission{mission}.worker.override.yaml"
+        return yaml.safe_load(path.read_text(encoding="utf-8"))["services"][f"mission{mission}-paper-worker"]
+
+    mission04 = worker("04")
+    mission05 = worker("05")
+    assert mission05["restart"] == "unless-stopped"
+    assert "profiles" not in mission05
+    assert mission05["command"] == ["python", "-m", "app.mission05", "worker"]
+    assert mission05["environment"]["MISSION05_DATABASE_PATH"] != mission04["environment"]["MISSION04_DATABASE_PATH"]
+    assert mission05["environment"]["MISSION_KITE_QUOTE_LIMITER_PATH"] == mission04["environment"]["MISSION_KITE_QUOTE_LIMITER_PATH"]
+    assert mission05["read_only"] is True
+    assert mission05["volumes"] == mission04["volumes"]

@@ -1,18 +1,16 @@
-# Explicit opt-in only. This profile is excluded from normal production startup.
 services:
   mission04-paper-worker:
     image: "${MISSION04_IMAGE:?Set the reviewed Mission 04 image}"
     container_name: nexus-mobile-mission04-paper-worker
-    profiles:
-      - mission04-worker
     command: ["python", "-m", "app.mission04", "worker"]
     working_dir: /opt/nexus-mobile
-    restart: "no"
+    restart: unless-stopped
     stop_grace_period: 5m
     init: true
     user: "10001:10001"
     environment:
       MISSION04_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission04/mission04.sqlite3
+      MISSION_KITE_QUOTE_LIMITER_PATH: /var/lib/nexus-mobile/analysis/runs/kite-quote-rate-limit.sqlite3
       MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
       MISSION04_PREVIOUS_CALENDAR_PATH: "${MISSION04_PREVIOUS_CALENDAR_PATH:-}"
       MISSION04_CONTRACT_METADATA_PATH: /opt/nexus-mobile/data/mission04/mission04-operator-contracts.json

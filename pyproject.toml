@@ -11,6 +11,7 @@ dependencies = [
   "fastapi==0.115.12",
   "uvicorn[standard]==0.34.0",
   "kiteconnect==5.2.1",
+  "websockets==17.2",
   "numpy==2.2.6",
   "pandas==2.2.3",
   "requests==2.34.2",

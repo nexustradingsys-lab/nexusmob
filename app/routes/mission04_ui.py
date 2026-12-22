@@ -43,12 +43,15 @@ def mission04_activity_days(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=10, ge=1, le=99),
 ):
-    repository = _activity_repository(request)
+    return activity_days(_activity_repository(request), offset=offset, limit=limit)
+
+
+def activity_days(repository, *, offset: int, limit: int, mission: str = "04"):
     try:
         days = repository.activity_dates(limit=limit + 1, offset=offset)
     except (Mission04DatabaseError, RepositoryError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
-        logger.warning("mission04_activity_days_unavailable category=%s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Mission 04 activity is unavailable.") from exc
+        logger.warning("mission%s_activity_days_unavailable category=%s", mission, type(exc).__name__)
+        raise HTTPException(status_code=503, detail=f"Mission {mission} activity is unavailable.") from exc
     return {
         "days": [day.isoformat() for day in days[:limit]],
         "has_more": len(days) > limit,
@@ -63,11 +66,19 @@ def mission04_activity_day(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=99),
 ):
-    repository = _activity_repository(request)
+    return activity_day(_activity_repository(request), activity_date, offset=offset, limit=limit)
+
+
+def activity_day(repository, activity_date: date, *, offset: int, limit: int, mission: str = "04"):
     try:
-        events, trade_ids = repository.activity_for_day(
-            activity_date, limit=limit + 1, offset=offset
-        )
+        if mission == "05":
+            events, trade_ids = repository.activity_for_day(
+                activity_date, limit=limit + 1, offset=offset, include_payload=True
+            )
+        else:
+            events, trade_ids = repository.activity_for_day(
+                activity_date, limit=limit + 1, offset=offset
+            )
         trades = []
         for trade_id in trade_ids:
             trade = repository.get_trade(trade_id)
@@ -101,8 +112,8 @@ def mission04_activity_day(
     except OverflowError as exc:
         raise HTTPException(status_code=422, detail="Activity date is out of range.") from exc
     except (Mission04DatabaseError, RepositoryError, sqlite3.Error, OSError, ValueError, TypeError) as exc:
-        logger.warning("mission04_activity_day_unavailable category=%s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Mission 04 activity is unavailable.") from exc
+        logger.warning("mission%s_activity_day_unavailable category=%s", mission, type(exc).__name__)
+        raise HTTPException(status_code=503, detail=f"Mission {mission} activity is unavailable.") from exc
     return {
         "date": activity_date.isoformat(),
         "trades": trades,
@@ -131,9 +142,12 @@ def _calendar_result(
     dependencies=[Depends(private_auth_client)],
 )
 def mission04_status(request: Request):
+    return mission_status(request, getattr(request.app.state, "mission04_repository", None))
+
+
+def mission_status(request: Request, repository, *, reminder_repository=None):
     now = datetime.now(timezone.utc).astimezone(IST)
     today = now.date()
-    repository = getattr(request.app.state, "mission04_repository", None)
     kite_auth = getattr(request.app.state, "kite_auth", None)
 
     kite_status = (
@@ -215,7 +229,8 @@ def mission04_status(request: Request):
                         "severity": system_event.severity.value,
                     }
                 )
-            reminder = repository.scheduler_task(today, "POWER_UP_REMINDER")
+            reminder_source = reminder_repository or repository
+            reminder = reminder_source.scheduler_task(today, "POWER_UP_REMINDER")
             if reminder is not None:
                 reminder_status = reminder.status.value
                 if reminder_status == "SUCCEEDED":
