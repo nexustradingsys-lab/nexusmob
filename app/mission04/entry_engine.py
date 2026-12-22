@@ -23,7 +23,7 @@ from app.mission04.dwma_strategy import HeikinAshiCandle, PreparedStrategyInput
 
 
 ENTRY_CUTOFF_IST = time(14, 30)
-STRATEGY_VERSION = "dwma10-v2"
+STRATEGY_VERSION = "dwma10-v3"
 _IST = ZoneInfo("Asia/Kolkata")
 _CANDLE_DURATION = timedelta(minutes=15)
 
@@ -51,19 +51,19 @@ class EntryRejectionReason(str, Enum):
 class EntryComparisonResults:
     long_a_open_below_dwma: bool
     long_a_close_above_dwma: bool
-    long_b_close_above_a_high: bool
+    long_b_high_above_a_high: bool
     short_a_open_above_dwma: bool
     short_a_close_below_dwma: bool
-    short_b_close_below_a_low: bool
+    short_b_low_below_a_low: bool
 
     def as_dict(self) -> dict[str, bool]:
         return {
             "long_a_open_below_dwma": self.long_a_open_below_dwma,
             "long_a_close_above_dwma": self.long_a_close_above_dwma,
-            "long_b_close_above_a_high": self.long_b_close_above_a_high,
+            "long_b_high_above_a_high": self.long_b_high_above_a_high,
             "short_a_open_above_dwma": self.short_a_open_above_dwma,
             "short_a_close_below_dwma": self.short_a_close_below_dwma,
-            "short_b_close_below_a_low": self.short_b_close_below_a_low,
+            "short_b_low_below_a_low": self.short_b_low_below_a_low,
         }
 
 
@@ -326,10 +326,10 @@ def evaluate_entry_pair(
     comparisons = EntryComparisonResults(
         long_a_open_below_dwma=candle_a.open < dwma_value,
         long_a_close_above_dwma=candle_a.close > dwma_value,
-        long_b_close_above_a_high=candle_b.close > candle_a.high,
+        long_b_high_above_a_high=candle_b.high > candle_a.high,
         short_a_open_above_dwma=candle_a.open > dwma_value,
         short_a_close_below_dwma=candle_a.close < dwma_value,
-        short_b_close_below_a_low=candle_b.close < candle_a.low,
+        short_b_low_below_a_low=candle_b.low < candle_a.low,
     )
     eligibility = evaluate_pair_eligibility(
         auth_baseline_at=auth_baseline_at,
@@ -362,7 +362,7 @@ def evaluate_entry_pair(
     if (
         comparisons.long_a_open_below_dwma
         and comparisons.long_a_close_above_dwma
-        and comparisons.long_b_close_above_a_high
+        and comparisons.long_b_high_above_a_high
     ):
         return _evaluation(
             session_window.trading_date,
@@ -379,7 +379,7 @@ def evaluate_entry_pair(
     if (
         comparisons.short_a_open_above_dwma
         and comparisons.short_a_close_below_dwma
-        and comparisons.short_b_close_below_a_low
+        and comparisons.short_b_low_below_a_low
     ):
         return _evaluation(
             session_window.trading_date,

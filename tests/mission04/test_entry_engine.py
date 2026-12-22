@@ -229,10 +229,10 @@ def test_long_uses_all_three_strict_conditions_and_returns_audit_values():
     assert result.comparisons.as_dict() == {
         "long_a_open_below_dwma": True,
         "long_a_close_above_dwma": True,
-        "long_b_close_above_a_high": True,
+        "long_b_high_above_a_high": True,
         "short_a_open_above_dwma": False,
         "short_a_close_below_dwma": False,
-        "short_b_close_below_a_low": False,
+        "short_b_low_below_a_low": True,
     }
 
 
@@ -241,10 +241,10 @@ def test_long_uses_all_three_strict_conditions_and_returns_audit_values():
     [
         (_long_pair(a_open=101.0), "long_a_open_below_dwma"),
         (_long_pair(a_close=101.0), "long_a_close_above_dwma"),
-        (_long_pair(b_close=104.0), "long_b_close_above_a_high"),
+        (_long_pair(b_high=104.0, b_close=103.0), "long_b_high_above_a_high"),
         (
-            _long_pair(b_open=100.0, b_high=106.0, b_close=103.0),
-            "long_b_close_above_a_high",
+            _long_pair(b_high=103.0, b_close=102.0),
+            "long_b_high_above_a_high",
         ),
     ],
 )
@@ -266,6 +266,14 @@ def test_long_does_not_use_b_low_as_a_filter():
     assert result.candle_b.low > result.candle_a.close
 
 
+def test_long_accepts_wick_break_even_when_confirmation_body_is_below_dwma():
+    result = _evaluate(_long_pair(b_open=100.0, b_high=106.0, b_close=99.5))
+
+    assert result.direction is Direction.LONG
+    assert result.candle_b.close < result.dwma_a
+    assert result.candle_b.close < result.candle_a.high
+
+
 def test_short_uses_all_three_strict_conditions():
     pair = _short_pair()
     result = _evaluate(pair)
@@ -274,7 +282,7 @@ def test_short_uses_all_three_strict_conditions():
     assert result.direction is Direction.SHORT
     assert result.comparisons.short_a_open_above_dwma is True
     assert result.comparisons.short_a_close_below_dwma is True
-    assert result.comparisons.short_b_close_below_a_low is True
+    assert result.comparisons.short_b_low_below_a_low is True
 
 
 @pytest.mark.parametrize(
@@ -282,8 +290,8 @@ def test_short_uses_all_three_strict_conditions():
     [
         (_short_pair(a_open=101.0), "short_a_open_above_dwma"),
         (_short_pair(a_close=101.0), "short_a_close_below_dwma"),
-        (_short_pair(b_close=98.0), "short_b_close_below_a_low"),
-        (_short_pair(b_low=96.0, b_close=99.0), "short_b_close_below_a_low"),
+        (_short_pair(b_low=98.0, b_close=99.0), "short_b_low_below_a_low"),
+        (_short_pair(b_low=99.0, b_close=100.0), "short_b_low_below_a_low"),
     ],
 )
 def test_short_rejects_each_failed_or_equal_strict_condition(pair, failed_comparison):
@@ -300,6 +308,14 @@ def test_short_does_not_use_b_high_as_a_filter():
 
     assert result.direction is Direction.SHORT
     assert result.candle_b.high > result.candle_a.close
+
+
+def test_short_accepts_wick_break_even_when_confirmation_body_is_above_dwma():
+    result = _evaluate(_short_pair(b_open=102.0, b_low=96.0, b_close=102.5))
+
+    assert result.direction is Direction.SHORT
+    assert result.candle_b.close > result.dwma_a
+    assert result.candle_b.close > result.candle_a.low
 
 
 def test_december_21_chart_pair_does_not_confirm_long():
@@ -319,7 +335,26 @@ def test_december_21_chart_pair_does_not_confirm_long():
     assert result.result is EvaluationResult.NO_SIGNAL
     assert result.comparisons.long_a_open_below_dwma
     assert result.comparisons.long_a_close_above_dwma
-    assert not result.comparisons.long_b_close_above_a_high
+    assert not result.comparisons.long_b_high_above_a_high
+
+
+def test_december_22_recorded_pair_confirms_long_after_candle_close():
+    pair = _long_pair(
+        a_open=25310.638334341562,
+        a_high=25391.3,
+        a_low=25310.638334341562,
+        a_close=25356.9375,
+        b_open=25333.787917170783,
+        b_high=25392.35,
+        b_low=25333.787917170783,
+        b_close=25376.7625,
+    )
+
+    result = _evaluate(pair, dwma_a=25340.144603305784)
+
+    assert result.result is EvaluationResult.LONG
+    assert result.comparisons.long_b_high_above_a_high
+    assert result.candle_b.close < result.candle_a.high
 
 
 def test_confirmation_open_is_not_a_dwma_filter():
@@ -693,6 +728,7 @@ def test_successful_evaluation_and_signal_persistence_are_idempotent(tmp_path):
     assert evaluation_row["created_at"] == utc_iso(evaluation.evaluated_at)
     assert signal_row["direction"] == "LONG"
     assert evaluation_row["evaluation_json"].find("dwma_a") >= 0
+    assert '"long_b_high_above_a_high":true' in evaluation_row["evaluation_json"]
 
 
 def test_valid_no_setup_evaluation_persists_reason_without_creating_signal(tmp_path):

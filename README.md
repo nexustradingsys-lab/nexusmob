@@ -51,11 +51,12 @@ pair from the current session can qualify an entry; missing history fails
 closed. Cross-year history additionally requires a verified previous-year
 calendar, as described in the worker guide.
 
-Mission 04 uses the same strict entry rules as the intraday scanner: a setup HA
-body crosses DWMA(10), followed by a completed HA candle closing above the
-setup high for LONG, or below the setup low for SHORT. Both candles need valid
-DWMA values; there is no separate confirmation-body-versus-DWMA filter. The
-new rules use strategy version `dwma10-v2`. A worker restarted into an existing
+Mission 04 uses a strict HA body crossover of DWMA(10), followed by a completed
+HA candle whose high is above the setup high for LONG, or whose low is below
+the setup low for SHORT. Wicks count; equality does not. Unlike Mission 2, the
+confirmation candle need not close beyond the setup high or low. Both candles
+need valid DWMA values; there is no confirmation-body-versus-DWMA filter. The
+new rules use strategy version `dwma10-v3`. A worker restarted into an existing
 older-version session blocks new entries for that session, but continues to
 monitor any existing paper position.
 

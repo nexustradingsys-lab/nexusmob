@@ -31,9 +31,11 @@ Normal Compose startup therefore leaves it stopped.
   `MISSION04_PREVIOUS_CALENDAR_PATH` to the verified prior-year artifact in the
   read-only mount for both the app and worker. Missing or unverified historical
   calendars or candles block signals.
-- Strategy version `dwma10-v2` confirms a long when the second completed HA
-  candle closes above the first candle's high, or a short when it closes below
-  the first candle's low, after the corresponding first-candle DWMA crossover.
+- Strategy version `dwma10-v3` confirms a long when the second completed HA
+  candle's high is strictly above the first candle's high, or a short when its
+  low is strictly below the first candle's low, after the corresponding
+  first-candle DWMA crossover. Wicks count; the confirmation close need not
+  cross the first candle's high or low.
   If a worker starts during an older-version session, it blocks new entries for
   that session; existing paper positions remain subject to normal monitoring.
   Deploy strategy changes between sessions to avoid interrupting entry scans.

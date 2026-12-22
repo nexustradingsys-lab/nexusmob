@@ -980,12 +980,14 @@ def test_worker_rejects_missing_latest_completed_candle(repo, monkeypatch):
     assert repo.get_trade_by_date(date(2026, 12, 16)) is None
 
 
-def test_worker_blocks_new_entries_in_old_strategy_session(repo):
+@pytest.mark.parametrize("old_version", ["dwma10-v1", "dwma10-v2"])
+def test_worker_blocks_new_entries_in_old_strategy_session(repo, old_version):
     now = datetime(2026, 12, 16, 10, 0, tzinfo=IST).astimezone(UTC)
     repo._clock = _Clock(now)
     repo.create_session(
         replace(
             make_session(trading_date=now.astimezone(IST).date()),
+            strategy_version=old_version,
             created_at=now - timedelta(hours=1),
             updated_at=now - timedelta(hours=1),
         )
