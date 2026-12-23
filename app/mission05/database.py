@@ -19,6 +19,8 @@ class Mission05DatabaseError(Mission04DatabaseError):
 
 
 class Mission05Database(Mission04Database):
+    supported_schema_version = 7
+
     def __init__(self, path: str | Path, *, busy_timeout_ms: int = 5_000) -> None:
         resolved = Path(path).expanduser().resolve()
         if resolved.is_file() and resolved.stat().st_size:

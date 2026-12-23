@@ -37,14 +37,24 @@ when Docker starts, except when an operator has manually stopped them.
   `MISSION04_PREVIOUS_CALENDAR_PATH` to the verified prior-year artifact in the
   read-only mount for both the app and worker. Missing or unverified historical
   calendars or candles block signals.
-- Strategy version `dwma10-v3` confirms a long when the second completed HA
-  candle's high is strictly above the first candle's high, or a short when its
-  low is strictly below the first candle's low, after the corresponding
-  first-candle DWMA crossover. Wicks count; the confirmation close need not
-  cross the first candle's high or low.
-  If a worker starts during an older-version session, it blocks new entries for
-  that session; existing paper positions remain subject to normal monitoring.
-  Deploy strategy changes between sessions to avoid interrupting entry scans.
+- Mission 04 strategy `mission04-intrabar-v1` enters on a fresh spot tick
+  strictly beyond the high or low of a completed HA/DWMA crossover candle.
+  An opposite qualifying intrabar breakout stops the trade. A first-trade stop
+  observed by 12:45 IST atomically opens the opposite trade at the same futures
+  quote; no more than two trades are permitted. New positions use two contract
+  lots. Lot 1 exits at +50 spot points; lot 2 exits at +100 or, after lot 1
+  exits, on a later tick at or below +50. A stop closes all remaining lots and
+  can reverse into two lots even if the first lot previously exited. At 15:00,
+  square-off takes precedence over stop and target. Two-lot targets and the
+  trailing floor use fresh spot stream ticks, not a possibly older REST quote;
+  fills use a fresh futures quote and are not guaranteed at the threshold.
+  Deploy between sessions; existing one-lot positions retain their original
+  target.
+- The Mission 04 activity view shows each lot's entry and exit spot references,
+  futures prices, target and realized P&L. At square-off it records a fresh
+  cached spot tick when available, without delaying the futures exit to fetch
+  one. Missing or stale references are shown as unavailable; they are not
+  reconstructed.
 - Mission 05 uses `mission05-dwma10-v1`. After a completed HA setup candle
   strictly crosses DWMA(10), a fresh NIFTY spot tick during the immediately
   following candle triggers LONG only above the setup HA high, or SHORT only
@@ -52,8 +62,8 @@ when Docker starts, except when an operator has manually stopped them.
   The worker records live feed gaps and never reconstructs missed ticks.
   A stale tick or an opportunity that expires while quotes are fetched cannot
   create a late entry. Its independent one-lot futures paper trade, spot-based
-  100-point target, regular-candle stop and 15:00 square-off use the same
-  monitoring and recovery safeguards as Mission 04.
+  100-point target, regular-candle stop, one-trade limit and 15:00 square-off
+  remain independent of Mission 04.
 - Provide `MISSION04_CONTRACT_METADATA_PATH` with the reviewed
   `deploy/contracts/mission04-operator-contracts.json` in the existing
   read-only mount. The operator must verify the expiry, lot size, and tick
@@ -94,15 +104,18 @@ when Docker starts, except when an operator has manually stopped them.
   Mission 05 recovery alerts are delivered separately from its own ledger;
   only the shared Mission 04 scheduler sends the login reminder.
 - With no open trade, worker cycles wake at 09:10 IST, check every 15 minutes
-  until the 09:45 scan start, then align to 15-minute boundaries through the
-  14:30 entry cutoff. Open and recovery-required positions are checked every
-  30 seconds; lease heartbeats continue during waits.
+  until the 09:45 scan start, then watch the spot stream through the 14:30
+  entry cutoff. Open positions continue watching the stream until square-off;
+  futures monitoring also runs every 30 seconds.
 - After a futures monitoring gap, record and alert the recovery event. Resume
   only after a fresh validated futures quote, a fresh spot quote, and complete
-  verified stop-loss candle coverage are available. Evaluate confirmed stops
-  and the current spot target against the original entry; fill at the current
-  futures quote. The gap remains flagged on the dashboard and in exit records:
+  verified candle coverage are available. Evaluate the current spot target
+  against the original entry; fill at the current futures quote. The gap
+  remains flagged on the dashboard and in exit records:
   a target during the missing quote history cannot be ruled out or backfilled.
+- An unverified Mission 04 spot-stream or setup gap while a position is open
+  locks it in `RECOVERY_REQUIRED` and alerts the operator; it does not replay
+  missed ticks. At 15:00 the worker attempts square-off using a fresh quote.
 
 ## Validated command shape
 

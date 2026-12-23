@@ -65,6 +65,7 @@ def current_setup(
     *,
     session_window: TradingSessionWindow,
     evaluated_at: datetime,
+    cutoff: time = _ENTRY_CUTOFF,
 ) -> IntrabarSetup | None:
     """Identify a completed crossover whose following candle is still forming."""
     require_aware(evaluated_at, "evaluated_at")
@@ -92,7 +93,7 @@ def current_setup(
         raise EntryDataError("The setup is outside the verified session.")
     if not candle.candle_close_at <= now < candle.candle_close_at + _BAR:
         raise EntryDataError("The setup is not the latest completed candle.")
-    if not _ENTRY_START <= now.time() < _ENTRY_CUTOFF:
+    if not _ENTRY_START <= now.time() < cutoff:
         raise EntryDataError("Evaluation is outside the entry window.")
     if value is None:
         raise EntryDataError("The setup DWMA has not warmed up.")
@@ -111,6 +112,7 @@ def evaluate_spot_tick(
     evaluated_at: datetime,
     max_age: timedelta,
     clock_skew: timedelta,
+    cutoff: time = _ENTRY_CUTOFF,
 ) -> bool:
     """Use a fresh post-authentication spot tick, never a reconstructed breach."""
     if not isinstance(setup, IntrabarSetup):
@@ -125,7 +127,7 @@ def evaluate_spot_tick(
         raise EntryDataError("Authentication baseline is not valid for this session.")
     if (
         not setup.confirmation_open_at <= now < setup.confirmation_close_at
-        or not _ENTRY_START <= now.time() < _ENTRY_CUTOFF
+        or not _ENTRY_START <= now.time() < cutoff
     ):
         raise EntryDataError("The confirmation candle is no longer eligible.")
     require_fresh_quote(quote, reference_at=now, max_age=max_age, clock_skew=clock_skew)

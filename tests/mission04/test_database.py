@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from datetime import timedelta
 
 import pytest
 
@@ -20,7 +21,10 @@ from app.mission04.repository import (
     DuplicateTradingDateError,
 )
 
-from tests.mission04.conftest import BASE, TRADING_DATE, make_session
+from tests.mission04.conftest import (
+    BASE, TRADING_DATE, arm_session, make_entry_event, make_entry_snapshot,
+    make_evaluation, make_session, make_signal, make_trade,
+)
 
 
 def test_schema_creation_migration_and_reopen_is_idempotent(tmp_path):
@@ -54,6 +58,67 @@ def test_schema_creation_migration_and_reopen_is_idempotent(tmp_path):
     }.issubset(tables)
 
 
+def test_v7_migration_preserves_populated_trade_and_references(tmp_path):
+    class LegacyDatabase(Mission04Database):
+        supported_schema_version = 8
+
+        @staticmethod
+        def _apply_migration_8(connection):
+            connection.execute(
+                "INSERT INTO schema_version VALUES (8, '2026-12-20T00:00:00Z')"
+            )
+
+    from app.mission04.repository import Mission04Repository
+
+    path = tmp_path / "populated.sqlite3"
+    legacy = LegacyDatabase(path)
+    repo = Mission04Repository(legacy, clock=lambda: BASE)
+    arm_session(repo)
+    repo.persist_evaluation(make_evaluation())
+    repo.persist_signal(make_signal())
+    trade = make_trade()
+    lease = repo.acquire_worker_lease("test-owner", lease_duration=timedelta(hours=1))
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade),
+        entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    with legacy.transaction() as connection:
+        connection.execute("DELETE FROM schema_version WHERE version = 8")
+
+    migrated = Mission04Database(path)
+    migrated.integrity_check()
+    with migrated.connection(read_only=True) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM trade_events").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0] == 1
+
+
+def test_v8_migration_preserves_existing_trade_and_audit(tmp_path):
+    class Version8Database(Mission04Database):
+        supported_schema_version = 8
+
+    from app.mission04.repository import Mission04Repository
+
+    path = tmp_path / "version8.sqlite3"
+    legacy = Version8Database(path)
+    repo = Mission04Repository(legacy, clock=lambda: BASE)
+    arm_session(repo)
+    repo.persist_evaluation(make_evaluation())
+    repo.persist_signal(make_signal())
+    trade = make_trade()
+    lease = repo.acquire_worker_lease("test-owner", lease_duration=timedelta(hours=1))
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade),
+        entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    migrated = Mission04Database(path)
+    migrated.integrity_check()
+    migrated_repo = Mission04Repository(migrated, clock=lambda: BASE)
+    assert migrated_repo.get_trade(trade.trade_id) == trade
+    assert len(migrated_repo.trade_events(trade.trade_id)) == 1
+    assert migrated_repo.lot_exits(trade.trade_id) == ()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes are required")
 def test_database_and_sqlite_sidecars_use_private_permissions(tmp_path):
     database = Mission04Database(tmp_path / "mission04" / "mission04.sqlite3")
@@ -75,32 +140,8 @@ def test_schema_v4_migration_adds_durable_worker_lease_release_marker(tmp_path):
     connection.execute(
         "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
     )
-    connection.execute(
-        "INSERT INTO schema_version(version, applied_at) VALUES (4, '2026-12-16T00:00:00Z')"
-    )
-    connection.execute(
-        """
-        CREATE TABLE system_events (
-            event_id TEXT PRIMARY KEY,
-            notification_state TEXT NOT NULL
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE worker_leases (
-            lease_name TEXT PRIMARY KEY,
-            owner_id TEXT NOT NULL,
-            fencing_token INTEGER NOT NULL,
-            acquired_at TEXT NOT NULL,
-            heartbeat_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL,
-            CHECK (julianday(expires_at) > julianday(heartbeat_at))
-        )
-        """
-    )
-    connection.execute("CREATE TABLE paper_trades (trade_id TEXT)")
-    connection.execute("CREATE TABLE market_candles (candle_id TEXT)")
+    for version in range(1, 5):
+        getattr(Mission04Database, f"_apply_migration_{version}")(connection)
     connection.execute(
         """
         INSERT INTO worker_leases
@@ -130,22 +171,13 @@ def test_schema_v5_migration_adds_retry_state_for_failed_recovery_alerts(tmp_pat
     connection.execute(
         "CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
     )
+    for version in range(1, 6):
+        getattr(Mission04Database, f"_apply_migration_{version}")(connection)
     connection.execute(
-        "INSERT INTO schema_version(version, applied_at) VALUES (5, '2026-12-16T00:00:00Z')"
-    )
-    connection.execute(
-        """
-        CREATE TABLE system_events (
-            event_id TEXT PRIMARY KEY,
-            event_type TEXT NOT NULL,
-            notification_state TEXT NOT NULL
-        )
-        """
-    )
-    connection.execute("CREATE TABLE paper_trades (trade_id TEXT)")
-    connection.execute("CREATE TABLE market_candles (candle_id TEXT)")
-    connection.execute(
-        "INSERT INTO system_events VALUES ('failed-recovery', 'RECOVERY_REQUIRED', 'FAILED')"
+        "INSERT INTO system_events "
+        "(event_id, idempotency_key, event_type, severity, occurred_at, payload_json, notification_state) "
+        "VALUES ('failed-recovery', 'failed-recovery', 'RECOVERY_REQUIRED', 'ERROR', "
+        "'2026-12-16T00:00:00Z', '{}', 'FAILED')"
     )
     connection.commit()
     connection.close()
@@ -267,7 +299,7 @@ def test_foreign_keys_and_database_constraints_are_enabled(db, repo):
             )
 
 
-def test_trade_schema_exposes_database_unique_date_and_lot_size_constraints(db):
+def test_trade_schema_allows_reversal_but_keeps_open_trade_and_lot_constraints(db):
     with db.connection(read_only=True) as connection:
         indexes = connection.execute("PRAGMA index_list(paper_trades)").fetchall()
         unique_columns = []
@@ -279,12 +311,12 @@ def test_trade_schema_exposes_database_unique_date_and_lot_size_constraints(db):
                 unique_columns.append(tuple(item["name"] for item in columns))
         assert ("trading_date",) in unique_columns
         assert ("signal_id",) in unique_columns
-        assert ("session_id",) in unique_columns
+        assert ("session_id",) not in unique_columns
 
         table_sql = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'paper_trades'"
         ).fetchone()["sql"]
-        assert "quantity = lot_size" in table_sql
+        assert "quantity IN (lot_size, 2 * lot_size)" in table_sql
         assert "lot_size INTEGER NOT NULL CHECK (lot_size > 0)" in table_sql
 
 

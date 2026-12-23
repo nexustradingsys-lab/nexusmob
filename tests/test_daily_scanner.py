@@ -525,18 +525,19 @@ def test_daily_signal_uses_full_historical_dwma_context_without_streak_gate(monk
 
 
 @pytest.mark.parametrize(
-    ("confirmation_close", "setup_open", "expected"),
+    ("confirmation_close", "setup_open", "daily_expected", "intraday_expected"),
     [
-        (103.0, 99.0, True),
-        (102.0, 99.0, False),
-        (103.0, 100.0, False),
+        (103.0, 99.0, True, True),
+        (102.0, 99.0, False, True),
+        (103.0, 100.0, False, False),
     ],
 )
-def test_daily_qualification_matches_intraday_for_equivalent_ha_patterns(
+def test_daily_close_and_intraday_wick_qualification_are_independent(
     monkeypatch,
     confirmation_close,
     setup_open,
-    expected,
+    daily_expected,
+    intraday_expected,
 ):
     import importlib
 
@@ -564,8 +565,8 @@ def test_daily_qualification_matches_intraday_for_equivalent_ha_patterns(
         "2026-11-27",
     )
 
-    assert daily_qualifies is expected
-    assert bool(intraday_signals) is expected
+    assert daily_qualifies is daily_expected
+    assert bool(intraday_signals) is intraday_expected
 
 
 def test_daily_confirmation_report_includes_all_confirmed_pairs_and_details(tmp_path):

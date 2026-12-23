@@ -11,7 +11,7 @@ COPY pyproject.toml ./
 COPY requirements.lock ./
 COPY app ./app
 COPY data/mission04/nse_equity_derivatives_calendar_2026.json data/mission04/nse_trading_calendar_2027.json ./data/mission04/
-COPY --from=kite_scanner kite_scanner/ ./kite_scanner/
+COPY kite_scanner ./kite_scanner
 COPY docs/sop/v6.0 ./docs/sop/v6.0
 RUN --mount=type=cache,id=nexus-pip,target=/root/.cache/pip \
     pip install --retries 5 --timeout 120 -r requirements.lock \

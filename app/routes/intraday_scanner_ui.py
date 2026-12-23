@@ -175,13 +175,16 @@ INTRADAY_SCANNER_HTML = """
     const isLong=row.direction==='LONG';
     const setupLevelLabel=isShort?'Setup HA Low':isLong?'Setup HA High':'Breakout reference';
     const setupLevel=isShort?row.setup_ha_low:isLong?row.setup_ha_high:null;
+    const usesWick=row.confirmation_basis==='HA_WICK';
+    const confirmationLabel=usesWick?(isShort?'Low':'High'):'Close';
+    const confirmationValue=usesWick?(isShort?row.confirmation_ha_low:row.confirmation_ha_high):row.confirmation_ha_close;
     const breakoutPoints=row.breakout_points ?? (isShort?row.confirmation_minus_setup_low_points:isLong?row.confirmation_minus_setup_high_points:null);
     const breakoutPct=row.breakout_pct ?? (isShort?row.confirmation_minus_setup_low_pct:isLong?row.confirmation_minus_setup_high_pct:null);
     byId('scanner-candle-details').innerHTML=`<div class="scanner-candle-grid">
       ${candleBlock('SETUP CANDLE','setup',row)}
       ${candleBlock('CONFIRMATION CANDLE','confirmation',row)}
     </div><div class="scanner-breakout"><strong>${escapeHtml(row.direction||'DIRECTION UNAVAILABLE')} BREAKOUT</strong><br>
-      ${escapeHtml(setupLevelLabel)}: ${escapeHtml(setupLevel)} · Confirmation HA Close: ${escapeHtml(number(row.confirmation_ha_close))}<br>
+      ${escapeHtml(setupLevelLabel)}: ${escapeHtml(setupLevel)} · Confirmation HA ${confirmationLabel}: ${escapeHtml(number(confirmationValue))}<br>
       Difference: ${escapeHtml(number(breakoutPoints))} points (${escapeHtml(number(breakoutPct))}%)
     </div>`;
   }

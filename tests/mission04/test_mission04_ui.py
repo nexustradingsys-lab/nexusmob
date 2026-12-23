@@ -16,6 +16,7 @@ from app.mission04.database import Mission04Database
 from app.mission04.models import (
     Direction,
     EvaluationResult,
+    MarketRole,
     ScanEvaluation,
     SessionState,
     TradingSession,
@@ -35,6 +36,7 @@ from tests.mission04.conftest import (
     make_evaluation,
     make_exit_command,
     make_signal,
+    make_session,
     make_system_event,
     make_trade,
 )
@@ -113,6 +115,30 @@ def test_status_endpoint_renders_redacted_unavailable_state(tmp_path):
         "kite_api_secret",
     ):
         assert secret_marker not in serialized
+
+
+def test_status_shows_intrabar_stop_rule_for_mission04_position(tmp_path, monkeypatch):
+    app = FastAPI()
+    app.include_router(router)
+    app.state.kite_auth = _KiteStatus()
+    repository = Mission04Repository(Mission04Database(tmp_path / "mission04-ui.sqlite3"))
+    monkeypatch.setattr(
+        repository, "dashboard",
+        lambda day: SimpleNamespace(
+            session=replace(
+                make_session(state=SessionState.POSITION_OPEN),
+                strategy_version="mission04-intrabar-v1",
+            ),
+            active_trade=make_trade(),
+        ),
+    )
+    app.state.mission04_repository = repository
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        response = client.get("/api/mission04/status")
+
+    assert response.status_code == 200
+    assert response.json()["position"]["stop_loss"] == "Opposite HA/DWMA breakout"
 
 
 def test_dashboard_calendar_helper_reports_requested_open_and_closed_dates():
@@ -334,7 +360,8 @@ def test_status_reports_today_trade_gap_even_after_exit(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("direction", [Direction.LONG, Direction.SHORT])
-def test_activity_groups_ist_dates_and_paginates_persisted_trade_details(repo, direction):
+@pytest.mark.parametrize("recorded_spot", [None, 25249.2])
+def test_activity_groups_ist_dates_and_paginates_persisted_trade_details(repo, direction, recorded_spot):
     arm_session(repo)
     repo.persist_evaluation(make_evaluation(result=EvaluationResult(direction.value)))
     repo.persist_signal(make_signal(direction=direction))
@@ -344,7 +371,10 @@ def test_activity_groups_ist_dates_and_paginates_persisted_trade_details(repo, d
         trade, entry_event=make_entry_event(trade),
         entry_snapshot=make_entry_snapshot(trade), lease=lease,
     )
-    repo.record_paper_exit(make_exit_command(trade), lease=lease)
+    command = make_exit_command(trade)
+    if recorded_spot is not None:
+        command = replace(command, payload={"spot_cmp": recorded_spot})
+    repo.record_paper_exit(command, lease=lease)
     repo.persist_system_event(replace(
         make_system_event(event_id="gap", idempotency_key="gap"),
         session_id=trade.session_id,
@@ -389,6 +419,11 @@ def test_activity_groups_ist_dates_and_paginates_persisted_trade_details(repo, d
         assert summary["exit_price"] == trade.target_price
         assert summary["exit_reason"] == "TARGET"
         assert summary["gross_pnl"] == 6500
+        assert len(summary["lots"]) == 1
+        assert summary["lots"][0]["entry_spot_price"] == trade.spot_entry_price
+        assert summary["lots"][0]["entry_futures_price"] == trade.entry_price
+        assert summary["lots"][0]["exit_spot_price"] == recorded_spot
+        assert summary["lots"][0]["exit_futures_price"] == trade.target_price
         assert summary["monitoring_gap_unverified"] is True
         events = day["events"]
         while day["has_more"]:
@@ -409,6 +444,40 @@ def test_activity_groups_ist_dates_and_paginates_persisted_trade_details(repo, d
         assert no_trade["trades"] == []
         assert len(no_trade["events"]) == 1
         assert client.get("/api/mission04/activity/days?limit=100").status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("offset", "explicitly_missing", "expected"),
+    [(timedelta(milliseconds=-100), False, 25231.5),
+     (timedelta(seconds=-2), False, None),
+     (timedelta(milliseconds=100), False, None),
+     (timedelta(milliseconds=-100), True, None)],
+)
+def test_legacy_exit_spot_reference_uses_only_recorded_nearby_snapshot(
+    repo, offset, explicitly_missing, expected,
+):
+    arm_session(repo)
+    repo.persist_evaluation(make_evaluation(result=EvaluationResult.LONG))
+    repo.persist_signal(make_signal(direction=Direction.LONG))
+    lease = repo.acquire_worker_lease("activity-test", lease_duration=timedelta(hours=2))
+    trade = make_trade(direction=Direction.LONG)
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade),
+        entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    command = make_exit_command(trade)
+    sampled = command.exit_at + offset
+    repo.persist_market_snapshot(replace(
+        make_entry_snapshot(trade), snapshot_id="legacy-exit-spot",
+        idempotency_key="legacy-exit-spot", role=MarketRole.SPOT,
+        instrument_token=256265, last_price=25231.5,
+        sampled_at=sampled, source_at=sampled,
+    ))
+    if explicitly_missing:
+        command = replace(command, payload={"spot_cmp": None, "spot_quote_status": "UNAVAILABLE"})
+    repo.record_paper_exit(command, lease=lease)
+    result = mission04_ui.activity_day(repo, trade.trading_date, offset=0, limit=50)
+    assert result["trades"][0]["lots"][0]["exit_spot_price"] == expected
 
 
 def test_activity_endpoints_fail_explicitly_and_require_private_client(tmp_path, monkeypatch):
@@ -505,7 +574,26 @@ global.fetch=async url=>{
         contract:'NIFTYFUT',quantity:65,entry_price:25000,entry_at:'2026-12-21T04:45:00Z',
         spot_entry_price:24900,target_price:25000,target_basis:'SPOT',
         exit_price:25100,exit_at:'2026-12-21T05:30:00Z',exit_reason:'TARGET',
-        gross_pnl:6500,monitoring_gap_unverified:true}],
+        gross_pnl:6500,monitoring_gap_unverified:true},
+        {trading_date:'2026-12-21',direction:'SHORT',state:'POSITION_OPEN',
+         contract:'NIFTYFUT',quantity:130,target_basis:'SPOT',gross_pnl:3250,
+         lots:[
+           {lot_number:1,quantity:65,state:'CLOSED',entry_at:'2026-12-21T04:45:00Z',
+            entry_spot_price:25400,entry_futures_price:25550,target_price:25350,
+            exit_at:'2026-12-21T05:30:00Z',exit_spot_price:25349,
+            exit_futures_price:25500,exit_reason:'TARGET_50',gross_pnl:3250},
+           {lot_number:2,quantity:65,state:'OPEN',entry_at:'2026-12-21T04:45:00Z',
+            entry_spot_price:25400,entry_futures_price:25550,target_price:25300,
+            stop_loss:'Opposite HA/DWMA breakout',trailing_floor:25350,
+            exit_at:null,exit_spot_price:null,exit_futures_price:null,exit_reason:null,gross_pnl:null}
+         ]},
+        {trading_date:'2026-12-21',direction:'LONG',state:'CLOSED_SQUARE_OFF',
+         contract:'NIFTYFUT',quantity:65,target_basis:'SPOT',gross_pnl:0,
+         lots:[{lot_number:1,quantity:65,state:'CLOSED',entry_at:'2026-12-21T04:45:00Z',
+                entry_spot_price:25400,entry_futures_price:25550,target_price:25500,
+                exit_at:'2026-12-21T09:30:00Z',exit_spot_price:null,
+                exit_futures_price:25550,exit_reason:'SQUARE_OFF',gross_pnl:0}]}
+      ],
       events:[{timestamp:'2026-12-20T20:00:00Z',type:'PAPER_ENTRY',direction:'LONG'}],
       has_more:true,next_offset:1
     };
@@ -557,7 +645,7 @@ __MISSION04_SCRIPT__
 })().catch(error=>{console.error(error);process.exit(1);});
 """.replace("__MISSION04_SCRIPT__", MISSION04_UI_SCRIPT)
     result = subprocess.run(
-        [node, "-e", program], check=True, capture_output=True, text=True
+        [node, "-e", program], check=True, capture_output=True, text=True, encoding="utf-8"
     )
     rendered = json.loads(result.stdout)
     assert rendered["first"]["evaluation"] == "21 Dec 2026, 10:15:00 am IST"
@@ -567,6 +655,16 @@ __MISSION04_SCRIPT__
     assert "NIFTYFUT" in rendered["first"]["expanded"]
     assert "Target (SPOT)" in rendered["first"]["expanded"]
     assert "6,500.00" in rendered["first"]["expanded"]
+    assert "Lot 1 · CLOSED" in rendered["first"]["expanded"]
+    assert "Lot 2 · OPEN" in rendered["first"]["expanded"]
+    assert "Entry spot reference25400" in rendered["first"]["expanded"]
+    assert "Entry futures price25550" in rendered["first"]["expanded"]
+    assert "Exit spot reference25349" in rendered["first"]["expanded"]
+    assert "Exit futures price25500" in rendered["first"]["expanded"]
+    assert "Exit spot referenceUNAVAILABLE" in rendered["first"]["expanded"]
+    assert "Exit spot referenceNOT EXITED" in rendered["first"]["expanded"]
+    assert "Stop-lossOpposite HA/DWMA breakout" in rendered["first"]["expanded"]
+    assert "Trailing floor (SPOT)25350" in rendered["first"]["expanded"]
     assert "UNVERIFIED MONITORING GAP" in rendered["first"]["expanded"]
     assert "UNAVAILABLE <img onerror=alert(1)>" in rendered["first"]["eventText"]
     assert rendered["first"]["unsafeEventHtml"] is False

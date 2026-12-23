@@ -10,7 +10,7 @@ import sys
 from threading import Event
 from uuid import uuid4
 
-from app.auth.zerodha import KiteAuthSession
+from app.auth.zerodha import KiteAuthSession, KiteAuthenticationError
 from app.config import settings
 from app.mission04.calendar import TradingCalendar
 from app.mission04.database import Mission04Database
@@ -25,6 +25,8 @@ from app.mission04.runtime_configuration import (
 )
 from app.mission04.telegram import build_reminder_delivery
 from app.mission04.worker import Mission04Worker, WorkerRunError
+from app.mission04.intrabar_repository import Mission04IntrabarRepository
+from app.mission04.intrabar_worker import Mission04IntrabarWorker
 
 
 def main() -> int:
@@ -174,7 +176,7 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
 
     runtime = load_runtime_configuration(settings)
     database = Mission04Database(database_value)
-    repository = Mission04Repository(database)
+    repository = Mission04IntrabarRepository(database)
     auth_session = KiteAuthSession(settings)
     adapter = KiteReadOnlyMarketDataAdapter(
         auth_session,
@@ -183,7 +185,13 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         contract_metadata_path=runtime.contract_metadata_path,
         quote_limiter=_shared_quote_limiter(),
     )
-    return Mission04Worker(
+    def credentials() -> tuple[str, str]:
+        client = auth_session.create_kite_client(verify_profile=False)
+        if not client.api_key or not client.access_token:
+            raise KiteAuthenticationError("Verified streaming credentials are unavailable.")
+        return client.api_key, client.access_token
+
+    return Mission04IntrabarWorker(
         repository,
         clock=lambda: datetime.now(timezone.utc),
         calendar=runtime.calendar,
@@ -195,6 +203,7 @@ def _build_worker(args: argparse.Namespace) -> Mission04Worker:
         execution_policy=runtime.policy.execution,
         master_freshness=runtime.freshness_policy,
         owner_id=owner_id,
+        credentials=credentials,
     )
 
 

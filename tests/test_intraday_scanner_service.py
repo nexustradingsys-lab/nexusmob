@@ -46,11 +46,12 @@ SETUP_CONFIRMATION = {
     "confirmation_ha_low": 99.9,
     "confirmation_ha_close": 103.4,
     "confirmation_dwma": 100.7,
-    "confirmation_minus_setup_high_points": 1.2,
-    "confirmation_minus_setup_high_pct": 1.18,
+    "confirmation_minus_setup_high_points": 1.9,
+    "confirmation_minus_setup_high_pct": 1.86,
     "direction": "LONG",
-    "breakout_points": 1.2,
-    "breakout_pct": 1.18,
+    "breakout_points": 1.9,
+    "breakout_pct": 1.86,
+    "confirmation_basis": "HA_WICK",
     "confirmation_minus_setup_low_points": None,
     "confirmation_minus_setup_low_pct": None,
 }
@@ -237,6 +238,8 @@ def test_background_run_persists_archive_and_exact_candle_pair(tmp_path):
     assert record["short_signal_candles"] == 0
     assert record["candidates"][0]["direction"] == "LONG"
     assert record["candle_pairs"][0]["direction"] == "LONG"
+    assert record["candidates"][0]["confirmation_basis"] == "HA_WICK"
+    assert record["candle_pairs"][0]["confirmation_basis"] == "HA_WICK"
     assert record["candle_pairs"][0]["setup_candle_time"] == SETUP_CONFIRMATION["setup_candle_time"]
     assert record["candle_pairs"][0]["setup_ha_open"] == SETUP_CONFIRMATION["setup_ha_open"]
     assert record["candle_pairs"][0]["setup_dwma"] == SETUP_CONFIRMATION["setup_dwma"]

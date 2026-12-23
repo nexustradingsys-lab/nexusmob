@@ -463,6 +463,9 @@ def execute_paper_entry(
         )
 
     trade_id = _stable_id("trade", stored_session.session_id, signal.signal_id)
+    quantity = contract_snapshot.lot_size * (
+        2 if signal.strategy_version == "mission04-intrabar-v1" else 1
+    )
     trade = PaperTrade(
         trade_id=trade_id,
         session_id=stored_session.session_id,
@@ -471,7 +474,7 @@ def execute_paper_entry(
         direction=signal.direction,
         state=TradeState.OPEN,
         contract=contract_snapshot,
-        quantity=contract_snapshot.lot_size,
+        quantity=quantity,
         entry_price=float(quote.last_price),
         entry_at=decision_at,
         target_price=float(target_price),
@@ -505,7 +508,7 @@ def execute_paper_entry(
                 else None
             ),
             "futures_tick_size": str(quote.tick_size),
-            "quantity": contract_snapshot.lot_size,
+            "quantity": quantity,
             "decision_at": utc_iso(decision_at),
             "quote_source_timestamp": utc_iso(quote.source_timestamp),
             "quote_received_at": utc_iso(quote.received_at),

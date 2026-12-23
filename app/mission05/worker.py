@@ -68,6 +68,8 @@ class SpotStreamFactory(Protocol):
 class Mission05Worker(Mission04Worker):
     session_strategy_version = STRATEGY_VERSION
     worker_lease_name = "mission05"
+    repository_type = Mission05Repository
+    stream_cutoff = time(14, 30)
 
     def __init__(
         self,
@@ -87,7 +89,7 @@ class Mission05Worker(Mission04Worker):
         owner_id: str = "mission05-worker",
         lease_duration: timedelta = timedelta(minutes=5),
     ) -> None:
-        if not isinstance(repository, Mission05Repository):
+        if not isinstance(repository, self.repository_type):
             raise TypeError("Mission 05 requires its own repository.")
         super().__init__(
             repository, clock=clock, calendar=calendar, previous_calendar=previous_calendar,
@@ -105,6 +107,7 @@ class Mission05Worker(Mission04Worker):
             max_age=self.execution_policy.quote_max_age,
             clock_skew=self.execution_policy.quote_clock_skew,
             wake=self._wake.set,
+            cutoff=self.stream_cutoff,
         )
         self._stream: SpotStream | None = None
         self._stream_credentials: tuple[str, str] | None = None
@@ -309,14 +312,14 @@ class Mission05Worker(Mission04Worker):
         }
         evaluation = ScanEvaluation(
             evaluation_id=evaluation_id, session_id=session.session_id,
-            candle_b_close_at=setup.confirmation_close_at, strategy_version=STRATEGY_VERSION,
+            candle_b_close_at=setup.confirmation_close_at, strategy_version=self.session_strategy_version,
             result=EvaluationResult(setup.direction.value), evaluation_data=values, created_at=now,
         )
         signal = IntrabarSignal(
             signal_id=signal_id, evaluation_id=evaluation_id, session_id=session.session_id,
             direction=setup.direction, candle_a_open_at=setup.candle.candle_open_at,
             candle_b_open_at=setup.confirmation_open_at, opportunity_at=quote.received_at,
-            strategy_version=STRATEGY_VERSION, values=values, created_at=now,
+            strategy_version=self.session_strategy_version, values=values, created_at=now,
         )
         self.repository.persist_evaluation(evaluation)
         self.repository.persist_signal(signal)
@@ -424,6 +427,6 @@ class Mission05Worker(Mission04Worker):
         require_aware(now, "now")
         persist_execution_event(
             self.repository, session_id=session.session_id, event_type=event_type,
-            idempotency_key=f"mission05:{event_type}:{uuid4().hex}",
+            idempotency_key=f"{self.worker_lease_name}:{event_type}:{uuid4().hex}",
             occurred_at=now, payload=payload, severity=severity,
         )

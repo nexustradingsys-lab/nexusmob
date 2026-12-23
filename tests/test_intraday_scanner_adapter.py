@@ -55,7 +55,7 @@ def test_canonical_scanner_package_loads_in_clean_python_process():
     project_root = Path(__file__).resolve().parents[1]
     scanner_root = Path(
         os.getenv("KITE_SCANNER_SOURCE_PATH")
-        or project_root.parent / "kite-scanner"
+        or project_root
     ).resolve()
     script = """
 import json

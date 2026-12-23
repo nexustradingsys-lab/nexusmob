@@ -9,7 +9,7 @@ from typing import Generator
 
 
 DEFAULT_DATABASE_PATH = Path("/var/lib/nexus-mobile/mission04/mission04.sqlite3")
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 9
 
 
 class Mission04DatabaseError(RuntimeError):
@@ -315,6 +315,8 @@ ALTER TABLE market_candles ADD COLUMN api_timestamp TEXT;
 
 
 class Mission04Database:
+    supported_schema_version = CURRENT_SCHEMA_VERSION
+
     def __init__(
         self,
         path: str | Path = DEFAULT_DATABASE_PATH,
@@ -442,6 +444,7 @@ class Mission04Database:
                         f"SQLite did not enable WAL mode (reported {mode!r})."
                     )
                 connection.execute("PRAGMA synchronous = FULL")
+                connection.execute("PRAGMA foreign_keys = OFF")
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     connection.execute(
@@ -453,10 +456,10 @@ class Mission04Database:
                         "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1"
                     ).fetchone()
                     version = int(row["version"]) if row else 0
-                    if version > CURRENT_SCHEMA_VERSION:
+                    if version > self.supported_schema_version:
                         raise UnsupportedSchemaVersionError(
                             f"Database schema {version} is newer than supported "
-                            f"schema {CURRENT_SCHEMA_VERSION}."
+                            f"schema {self.supported_schema_version}."
                         )
                     if version == 0:
                         self._apply_migration_1(connection)
@@ -478,6 +481,16 @@ class Mission04Database:
                         version = 6
                     if version == 6:
                         self._apply_migration_7(connection)
+                        version = 7
+                    if version == 7 and self.supported_schema_version >= 8:
+                        self._apply_migration_8(connection)
+                        version = 8
+                    if version == 8 and self.supported_schema_version >= 9:
+                        self._apply_migration_9(connection)
+                    if connection.execute("PRAGMA foreign_key_check").fetchone():
+                        raise DatabaseIntegrityError(
+                            "Database migration produced foreign-key violations."
+                        )
                     connection.commit()
                 except BaseException:
                     connection.rollback()
@@ -574,6 +587,122 @@ class Mission04Database:
         connection.execute(
             "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
             (7, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_8(connection: sqlite3.Connection) -> None:
+        for table in ("signals", "paper_trades"):
+            schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table,),
+            ).fetchone()["sql"]
+            indexes = [
+                row["sql"]
+                for row in connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' "
+                    "AND tbl_name = ? AND sql IS NOT NULL",
+                    (table,),
+                )
+            ]
+            if table == "signals":
+                old = "- CAST(strftime('%s', candle_b_open_at) AS INTEGER) = 900"
+                new = (
+                    "- CAST(strftime('%s', candle_b_open_at) AS INTEGER) = 900"
+                    " OR (strategy_version = 'mission04-intrabar-v1' AND "
+                    "CAST(strftime('%s', opportunity_at) AS INTEGER) - "
+                    "CAST(strftime('%s', candle_b_open_at) AS INTEGER) >= 0 AND "
+                    "CAST(strftime('%s', opportunity_at) AS INTEGER) - "
+                    "CAST(strftime('%s', candle_b_open_at) AS INTEGER) < 900)"
+                )
+                if old not in schema:
+                    raise Mission04DatabaseError("Unexpected Mission 04 signal schema.")
+                schema = schema.replace(old, new, 1)
+            else:
+                for column in ("session_id", "trading_date"):
+                    old = f"{column} TEXT NOT NULL UNIQUE"
+                    if old not in schema:
+                        raise Mission04DatabaseError("Unexpected Mission 04 trade schema.")
+                    schema = schema.replace(old, f"{column} TEXT NOT NULL", 1)
+            schema = schema.replace(f"CREATE TABLE {table} (", f"CREATE TABLE {table}_new (", 1)
+            connection.execute(schema)
+            connection.execute(f"INSERT INTO {table}_new SELECT * FROM {table}")
+            connection.execute(f"DROP TABLE {table}")
+            connection.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+            for statement in indexes:
+                connection.execute(statement)
+        connection.execute(
+            "CREATE UNIQUE INDEX uq_mission04_open_trade ON paper_trades(trading_date) "
+            "WHERE status IN ('OPEN', 'RECOVERY_REQUIRED')"
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER mission04_trade_limit
+            BEFORE INSERT ON paper_trades
+            WHEN (SELECT COUNT(*) FROM paper_trades
+                  WHERE trading_date = NEW.trading_date) >= 2
+            BEGIN
+                SELECT RAISE(ABORT, 'Mission 04 permits at most two trades per day');
+            END
+            """
+        )
+        violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise DatabaseIntegrityError("Mission 04 migration broke foreign-key references.")
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (8, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_9(connection: sqlite3.Connection) -> None:
+        schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'paper_trades'"
+        ).fetchone()["sql"]
+        old = "quantity > 0 AND quantity = lot_size"
+        if old not in schema:
+            raise Mission04DatabaseError("Unexpected Mission 04 trade quantity schema.")
+        objects = [
+            row["sql"] for row in connection.execute(
+                "SELECT sql FROM sqlite_master WHERE tbl_name = 'paper_trades' "
+                "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+            )
+        ]
+        schema = schema.replace(old, "quantity IN (lot_size, 2 * lot_size)", 1)
+        if 'CREATE TABLE "paper_trades" (' in schema:
+            schema = schema.replace(
+                'CREATE TABLE "paper_trades" (', "CREATE TABLE paper_trades_new (", 1
+            )
+        elif "CREATE TABLE paper_trades (" in schema:
+            schema = schema.replace(
+                "CREATE TABLE paper_trades (", "CREATE TABLE paper_trades_new (", 1
+            )
+        else:
+            raise Mission04DatabaseError("Unexpected Mission 04 trade table definition.")
+        connection.execute(schema)
+        connection.execute("INSERT INTO paper_trades_new SELECT * FROM paper_trades")
+        connection.execute("DROP TABLE paper_trades")
+        connection.execute("ALTER TABLE paper_trades_new RENAME TO paper_trades")
+        for statement in objects:
+            connection.execute(statement)
+        connection.execute(
+            """
+            CREATE TABLE mission04_lot_exits (
+                trade_id TEXT NOT NULL REFERENCES paper_trades(trade_id),
+                lot_number INTEGER NOT NULL CHECK (lot_number IN (1, 2)),
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                exit_price REAL NOT NULL CHECK (exit_price > 0),
+                exit_at TEXT NOT NULL CHECK (substr(exit_at, -1) = 'Z'),
+                reason TEXT NOT NULL CHECK (reason IN (
+                    'TARGET_50', 'TARGET_100', 'TRAILING_50', 'STOP_LOSS', 'SQUARE_OFF'
+                )),
+                spot_price REAL CHECK (spot_price IS NULL OR spot_price > 0),
+                PRIMARY KEY (trade_id, lot_number)
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (9, _migration_timestamp()),
         )
 
 

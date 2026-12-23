@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 import json
 import sqlite3
 from typing import Any
@@ -32,20 +32,6 @@ class Mission05Repository(Mission04Repository):
         return connection.execute(
             "SELECT * FROM scan_evaluations WHERE evaluation_id = ?", values[:1]
         ).fetchone()
-
-    def latest_setup_for_date(self, trading_date: date) -> datetime | None:
-        with self.database.connection(read_only=True) as connection:
-            row = connection.execute(
-                """
-                SELECT MAX(e.occurred_at) AS latest FROM system_events AS e
-                JOIN trading_sessions AS s ON s.session_id = e.session_id
-                WHERE s.trading_date = ? AND e.event_type = 'INTRABAR_SETUP'
-                """,
-                (trading_date.isoformat(),),
-            ).fetchone()
-        if row["latest"] is None:
-            return None
-        return datetime.fromisoformat(row["latest"].replace("Z", "+00:00"))
 
     def _evaluation_matches_signal(self, evaluation: sqlite3.Row, signal: Signal) -> bool:
         return (

@@ -14,10 +14,11 @@ def test_container_packages_canonical_scanner_and_persistent_storage():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
 
-    assert build["additional_contexts"]["kite_scanner"] == (
-        "${KITE_SCANNER_BUILD_CONTEXT:-../kite-scanner}"
-    )
-    assert "COPY --from=kite_scanner kite_scanner/ ./kite_scanner/" in dockerfile
+    assert build["context"] == "."
+    assert "additional_contexts" not in build
+    assert "COPY kite_scanner ./kite_scanner" in dockerfile
+    assert (ROOT / "kite_scanner" / "intraday_scanner.py").is_file()
+    assert (ROOT / "kite_scanner" / "intraday_archive.py").is_file()
     assert "kite_scanner*" in project["tool"]["setuptools"]["packages"]["find"]["include"]
     assert "stocks.json" in project["tool"]["setuptools"]["package-data"]["kite_scanner"]
     assert "USER 10001:10001" in dockerfile

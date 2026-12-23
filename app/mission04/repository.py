@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha256
 import json
 import math
@@ -100,6 +102,23 @@ class PersistenceAttemptError(RepositoryError):
         super().__init__(message)
         self.diagnostic = diagnostic
         self.cause = cause
+
+
+@dataclass(frozen=True)
+class ReversalEntry:
+    trade: PaperTrade
+    event: TradeEvent
+    snapshot: MarketSnapshot
+
+
+@dataclass(frozen=True)
+class LotExit:
+    lot_number: int
+    quantity: int
+    exit_price: float
+    exit_at: datetime
+    reason: str
+    spot_price: float | None
 
 
 _SESSION_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
@@ -1106,13 +1125,34 @@ class Mission04Repository:
             return None, None
         return _parse_optional(row["latest_evaluation_at"]), int(row["signal_count"])
 
+    def latest_setup_for_date(self, trading_date: date) -> datetime | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                """
+                SELECT MAX(e.occurred_at) AS latest FROM system_events AS e
+                JOIN trading_sessions AS s ON s.session_id = e.session_id
+                WHERE s.trading_date = ? AND e.event_type = 'INTRABAR_SETUP'
+                """,
+                (trading_date.isoformat(),),
+            ).fetchone()
+        return _parse_optional(row["latest"])
+
     def get_trade_by_date(self, trading_date: date) -> PaperTrade | None:
         with self.database.connection(read_only=True) as connection:
             row = connection.execute(
-                "SELECT * FROM paper_trades WHERE trading_date = ?",
+                "SELECT * FROM paper_trades WHERE trading_date = ? "
+                "ORDER BY entry_at DESC, created_at DESC, trade_id DESC LIMIT 1",
                 (trading_date.isoformat(),),
             ).fetchone()
         return _trade_from_row(row) if row is not None else None
+
+    def trade_count_for_date(self, trading_date: date) -> int:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM paper_trades WHERE trading_date = ?",
+                (trading_date.isoformat(),),
+            ).fetchone()
+        return int(row[0])
 
     def unresolved_trades(self) -> tuple[PaperTrade, ...]:
         with self.database.connection(read_only=True) as connection:
@@ -1779,6 +1819,7 @@ class Mission04Repository:
         command: PaperExitCommand,
         *,
         lease: WorkerLease,
+        reversal: ReversalEntry | None = None,
     ) -> bool:
         highest_priority = min(
             (observation.reason for observation in command.observed_conditions),
@@ -1808,6 +1849,30 @@ class Mission04Repository:
                     and prior["occurred_at"] == utc_iso(command.exit_at)
                     and prior["payload_json"] == expected_payload
                 ):
+                    if reversal is not None:
+                        trade_row = connection.execute(
+                            "SELECT * FROM paper_trades WHERE trade_id = ?",
+                            (reversal.trade.trade_id,),
+                        ).fetchone()
+                        event_row = connection.execute(
+                            "SELECT * FROM trade_events WHERE event_id = ?",
+                            (reversal.event.event_id,),
+                        ).fetchone()
+                        snapshot_row = connection.execute(
+                            "SELECT * FROM market_snapshots WHERE snapshot_id = ?",
+                            (reversal.snapshot.snapshot_id,),
+                        ).fetchone()
+                        if not (
+                            trade_row is not None and event_row is not None
+                            and snapshot_row is not None
+                            and _paper_entry_rows_match(
+                                trade_row, event_row, snapshot_row, reversal.trade,
+                                reversal.event, reversal.snapshot,
+                            )
+                        ):
+                            raise IdempotencyConflictError(
+                                "Paper reversal does not match the recorded exit."
+                            )
                     return False
                 raise IdempotencyConflictError(
                     "Paper-exit idempotency key was reused with different content."
@@ -1826,6 +1891,72 @@ class Mission04Repository:
             ).fetchone()
             if session_row is None or SessionState(session_row["state"]) is not SessionState.POSITION_OPEN:
                 raise InvalidStateTransitionError("Trade session is not in POSITION_OPEN.")
+            if reversal is not None:
+                new_trade = reversal.trade
+                signal_row = connection.execute(
+                    "SELECT * FROM signals WHERE signal_id = ?", (new_trade.signal_id,)
+                ).fetchone()
+                count = connection.execute(
+                    "SELECT COUNT(*) FROM paper_trades WHERE trading_date = ?",
+                    (trade_row["trading_date"],),
+                ).fetchone()[0]
+                signal_values = (
+                    json_load_object(signal_row["values_json"])
+                    if signal_row is not None else {}
+                )
+                expected_target = None
+                if new_trade.spot_entry_price is not None:
+                    expected_target = Decimal(str(new_trade.spot_entry_price)) + (
+                        Decimal("100") if new_trade.direction is Direction.LONG else Decimal("-100")
+                    )
+                if (
+                    command.reason is not ExitReason.STOP_LOSS
+                    or not any(
+                        observation.reason is ExitReason.STOP_LOSS
+                        and observation.details.get("signal_id") == new_trade.signal_id
+                        for observation in command.observed_conditions
+                    )
+                    or session_row["strategy_version"] != "mission04-intrabar-v1"
+                    or count != 1
+                    or new_trade.state is not TradeState.OPEN
+                    or new_trade.session_id != trade_row["session_id"]
+                    or new_trade.trading_date.isoformat() != trade_row["trading_date"]
+                    or new_trade.direction.value == trade_row["direction"]
+                    or new_trade.contract != _trade_from_row(trade_row).contract
+                    or new_trade.quantity != trade_row["quantity"]
+                    or new_trade.entry_price != command.exit_price
+                    or utc_iso(new_trade.entry_at) != utc_iso(command.exit_at)
+                    or new_trade.target_basis != "SPOT"
+                    or new_trade.spot_entry_price != signal_values.get("spot_price")
+                    or Decimal(str(new_trade.target_price)) != expected_target
+                    or signal_row is None
+                    or signal_row["session_id"] != new_trade.session_id
+                    or signal_row["direction"] != new_trade.direction.value
+                    or signal_row["strategy_version"] != session_row["strategy_version"]
+                    or session_row["auth_baseline_at"] is None
+                    or signal_row["opportunity_at"] <= session_row["auth_baseline_at"]
+                    or signal_row["opportunity_at"] <= trade_row["entry_at"]
+                    or signal_row["opportunity_at"] > utc_iso(command.exit_at)
+                    or parse_utc(signal_row["opportunity_at"]).astimezone(
+                        ZoneInfo("Asia/Kolkata")
+                    ).time() > time(12, 45)
+                    or reversal.event.trade_id != new_trade.trade_id
+                    or reversal.event.event_type is not TradeEventType.PAPER_ENTRY
+                    or reversal.event.sequence != 1
+                    or utc_iso(reversal.event.occurred_at) != utc_iso(new_trade.entry_at)
+                    or reversal.event.payload.get("quote_source_timestamp")
+                    != command.payload.get("quote_source_timestamp")
+                    or reversal.snapshot.trade_id != new_trade.trade_id
+                    or reversal.snapshot.session_id != new_trade.session_id
+                    or reversal.snapshot.role is not MarketRole.FUTURES
+                    or reversal.snapshot.instrument_token != new_trade.contract.instrument_token
+                    or reversal.snapshot.last_price != command.exit_price
+                    or utc_iso(reversal.snapshot.sampled_at) != utc_iso(command.exit_at)
+                    or reversal.snapshot.source_at is None
+                    or utc_iso(reversal.snapshot.source_at)
+                    != command.payload.get("quote_source_timestamp")
+                ):
+                    raise RepositoryError("Invalid or ineligible atomic paper reversal.")
             existing_events = int(
                 connection.execute(
                     "SELECT COALESCE(MAX(sequence), 0) FROM trade_events WHERE trade_id = ?",
@@ -1886,21 +2017,141 @@ class Mission04Repository:
             )
             if update_trade.rowcount != 1:
                 raise ConcurrentUpdateError("Paper trade changed while recording exit.")
+            if int(trade_row["quantity"]) == 2 * int(trade_row["lot_size"]):
+                lot_rows = connection.execute(
+                    "SELECT lot_number, quantity, reason FROM mission04_lot_exits "
+                    "WHERE trade_id = ?", (command.trade_id,),
+                ).fetchall()
+                existing_lots = {int(row["lot_number"]) for row in lot_rows}
+                if existing_lots not in (set(), {1}):
+                    raise RepositoryError("Invalid persisted Mission 04 lot exits.")
+                if lot_rows and (
+                    lot_rows[0]["reason"] != "TARGET_50"
+                    or lot_rows[0]["quantity"] != trade_row["lot_size"]
+                ):
+                    raise RepositoryError("Invalid first-lot exit.")
+                for lot_number in (1, 2):
+                    if lot_number in existing_lots:
+                        continue
+                    if command.reason is ExitReason.TARGET:
+                        reason = (
+                            "TRAILING_50" if command.payload.get("trailing_floor")
+                            else ("TARGET_50" if lot_number == 1 else "TARGET_100")
+                        )
+                    else:
+                        reason = command.reason.value
+                    connection.execute(
+                        "INSERT INTO mission04_lot_exits "
+                        "(trade_id, lot_number, quantity, exit_price, exit_at, reason, spot_price) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (command.trade_id, lot_number, int(trade_row["lot_size"]),
+                         command.exit_price, utc_iso(command.exit_at), reason,
+                         command.payload.get("spot_cmp")),
+                    )
+            if reversal is not None:
+                self._insert_trade(connection, reversal.trade)
+                self._insert_snapshot(connection, reversal.snapshot)
+                self._insert_trade_event(connection, reversal.event)
             update_session = connection.execute(
                 """
                 UPDATE trading_sessions
-                SET state = 'DAY_COMPLETE', version = version + 1, updated_at = ?, finished_at = ?
+                SET state = ?, version = version + 1, updated_at = ?, finished_at = ?
                 WHERE session_id = ? AND version = ? AND state = 'POSITION_OPEN'
                 """,
                 (
+                    "POSITION_OPEN" if reversal is not None else "DAY_COMPLETE",
                     utc_iso(command.exit_at),
-                    utc_iso(command.exit_at),
+                    None if reversal is not None else utc_iso(command.exit_at),
                     trade_row["session_id"],
                     int(session_row["version"]),
                 ),
             )
             if update_session.rowcount != 1:
                 raise ConcurrentUpdateError("Trading session changed while recording exit.")
+        return True
+
+    def lot_exits(self, trade_id: str) -> tuple[LotExit, ...]:
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT exits.*, trade.lot_size, trade.entry_at FROM mission04_lot_exits exits "
+                "JOIN paper_trades trade ON trade.trade_id = exits.trade_id "
+                "WHERE exits.trade_id = ? ORDER BY exits.lot_number",
+                (trade_id,),
+            ).fetchall()
+        if (
+            tuple(int(row["lot_number"]) for row in rows) not in ((), (1,), (1, 2))
+            or any(
+                row["quantity"] != row["lot_size"] or row["exit_at"] < row["entry_at"]
+                for row in rows
+            )
+            or (len(rows) == 1 and rows[0]["reason"] != "TARGET_50")
+        ):
+            raise RepositoryError("Persisted Mission 04 lot exits are inconsistent.")
+        return tuple(
+            LotExit(
+                lot_number=int(row["lot_number"]), quantity=int(row["quantity"]),
+                exit_price=float(row["exit_price"]), exit_at=parse_utc(row["exit_at"]),
+                reason=row["reason"],
+                spot_price=float(row["spot_price"]) if row["spot_price"] is not None else None,
+            )
+            for row in rows
+        )
+
+    def record_first_lot_target(
+        self, trade: PaperTrade, *, exit_price: float, spot_price: float,
+        exit_at: datetime, lease: WorkerLease,
+    ) -> bool:
+        require_aware(exit_at, "exit_at")
+        if trade.quantity != 2 * trade.contract.lot_size or trade.spot_entry_price is None:
+            raise ValueError("A two-lot spot-target trade is required.")
+        profit = Decimal(str(spot_price)) - Decimal(str(trade.spot_entry_price))
+        if trade.direction is Direction.SHORT:
+            profit = -profit
+        if profit < 50 or not math.isfinite(exit_price) or exit_price <= 0:
+            raise ValueError("First-lot target or futures exit quote is invalid.")
+        if exit_at < trade.entry_at or exit_at.astimezone(ZoneInfo("Asia/Kolkata")).time() >= time(15):
+            raise ValueError("First-lot exit is outside the eligible position window.")
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                "SELECT * FROM paper_trades WHERE trade_id = ?", (trade.trade_id,)
+            ).fetchone()
+            if row is None or row["status"] != "OPEN" or _trade_from_row(row) != trade:
+                raise ConcurrentUpdateError("Trade changed while closing the first lot.")
+            prior = connection.execute(
+                "SELECT * FROM mission04_lot_exits WHERE trade_id = ?",
+                (trade.trade_id,),
+            ).fetchall()
+            if prior:
+                raise ConcurrentUpdateError("A lot exit is already recorded.")
+            connection.execute(
+                "INSERT INTO mission04_lot_exits "
+                "(trade_id, lot_number, quantity, exit_price, exit_at, reason, spot_price) "
+                "VALUES (?, 1, ?, ?, ?, 'TARGET_50', ?)",
+                (trade.trade_id, trade.contract.lot_size, exit_price, utc_iso(exit_at), spot_price),
+            )
+            sequence = int(connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM trade_events WHERE trade_id = ?",
+                (trade.trade_id,),
+            ).fetchone()[0])
+            key = f"mission04:first-lot-target:{trade.trade_id}"
+            self._insert_trade_event(connection, TradeEvent(
+                event_id=str(uuid5(NAMESPACE_URL, key)), trade_id=trade.trade_id,
+                sequence=sequence, idempotency_key=key,
+                event_type=TradeEventType.EXIT_CONDITION_OBSERVED, occurred_at=exit_at,
+                payload={"condition": "TARGET_50", "lot_number": 1,
+                         "quantity": trade.contract.lot_size, "exit_price": exit_price,
+                         "spot_price": spot_price},
+            ))
+            self._insert_system_event(connection, SystemEvent(
+                event_id=str(uuid5(NAMESPACE_URL, f"mission04:execution-event:{key}")),
+                session_id=trade.session_id, idempotency_key=key,
+                event_type="FIRST_LOT_TARGET_REACHED", severity=EventSeverity.INFO,
+                occurred_at=exit_at,
+                payload={"trade_id": trade.trade_id, "lot_number": 1,
+                         "quantity": trade.contract.lot_size,
+                         "spot_cmp": spot_price, "exit_price": exit_price},
+            ))
         return True
 
     def mark_trade_recovery_required(
@@ -2236,6 +2487,9 @@ def _evaluation_row_matches(row: sqlite3.Row, values: tuple[Any, ...]) -> bool:
 
 
 def _signal_from_row(row: sqlite3.Row, signal_type: type[Signal] = Signal) -> Signal:
+    if signal_type is Signal and row["strategy_version"] == "mission04-intrabar-v1":
+        from app.mission04.models import IntrabarSignal
+        signal_type = IntrabarSignal
     return signal_type(
         signal_id=row["signal_id"],
         evaluation_id=row["evaluation_id"],

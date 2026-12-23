@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -27,6 +27,7 @@ from app.mission04.models import (
     EventSeverity,
     ExitConditionObservation,
     ExitReason,
+    IntrabarSignal,
     MarketRole,
     MarketSnapshot,
     PaperExitCommand,
@@ -34,6 +35,7 @@ from app.mission04.models import (
     SessionState,
     SystemEvent,
     TradeEventType,
+    TradeEvent,
     TradeState,
     WorkerLease,
     require_aware,
@@ -51,6 +53,7 @@ from app.mission04.paper_execution import (
 )
 from app.mission04.repository import (
     Mission04Repository,
+    ReversalEntry,
     RepositoryError,
 )
 from app.mission04.trade_events import persist_execution_event
@@ -85,6 +88,7 @@ class MonitorStatus(str, Enum):
     EXITED = "EXITED"
     ALREADY_TERMINAL = "ALREADY_TERMINAL"
     RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
+    REVERSED = "REVERSED"
 
 
 @dataclass(frozen=True)
@@ -210,6 +214,10 @@ def monitor_open_trade(
     lease: WorkerLease,
     policy: PaperExecutionPolicy,
     clock: Callable[[], datetime] | None = None,
+    intrabar_stop: tuple[IntrabarSignal, SpotQuote] | None = None,
+    target_trigger: SpotQuote | None = None,
+    square_off_spot: SpotQuote | None = None,
+    capture_square_off_spot: bool = False,
 ) -> MonitorResult:
     require_aware(decision_at, "decision_at")
     if not isinstance(policy, PaperExecutionPolicy):
@@ -396,12 +404,27 @@ def monitor_open_trade(
             trade = repository.get_trade(trade_id)
             if trade is None or trade.state is not TradeState.OPEN:
                 raise RepositoryError("Recovery verification did not restore the position.")
+        spot_for_exit = None
+        spot_status = "UNAVAILABLE" if capture_square_off_spot else None
+        if capture_square_off_spot and square_off_spot is not None:
+            try:
+                if square_off_spot.instrument != spot_instrument:
+                    raise ValueError("Square-off spot quote identity does not match.")
+                spot_for_exit = require_fresh_quote(
+                    square_off_spot, reference_at=decision_at,
+                    max_age=policy.quote_max_age, clock_skew=policy.quote_clock_skew,
+                )
+                spot_status = "AVAILABLE"
+            except (MarketDataError, ValueError):
+                spot_status = "STALE_OR_INVALID"
         return _square_off_at_fresh_cmp(
             repository,
             trade,
             quote,
             decision_at=decision_at,
             lease=lease,
+            spot_quote=spot_for_exit,
+            spot_status=spot_status,
         )
     if monitoring_gap and trade.state is TradeState.OPEN:
         _require_recovery(
@@ -449,11 +472,16 @@ def monitor_open_trade(
             reason=coverage_reason,
         )
 
-    stop = evaluate_regular_spot_stop_loss(
-        trade,
-        completed,
-        spot_instrument=spot_instrument,
-        reference_at=decision_at,
+    intrabar_strategy = session.strategy_version == "mission04-intrabar-v1"
+    stop = (
+        StopLossEvaluation(StopLossStatus.NO_STOP, None, (), ())
+        if intrabar_strategy
+        else evaluate_regular_spot_stop_loss(
+            trade,
+            completed,
+            spot_instrument=spot_instrument,
+            reference_at=decision_at,
+        )
     )
     if stop.status is StopLossStatus.INVALID_DATA:
         return _require_recovery(
@@ -466,9 +494,14 @@ def monitor_open_trade(
     _record_stop_sequence(repository, trade, stop)
 
     try:
-        spot_quote = spot_provider.fetch_latest_spot_quote(spot_instrument)
+        spot_quote = (
+            target_trigger if target_trigger is not None
+            else spot_provider.fetch_latest_spot_quote(spot_instrument)
+        )
         if not isinstance(spot_quote, SpotQuote) or spot_quote.instrument != spot_instrument:
             raise ValueError("Spot quote identity does not match the validated index.")
+        if target_trigger is not None and target_trigger.received_at <= trade.entry_at:
+            raise ValueError("Target tick must occur after the paper entry.")
         if clock is not None:
             completed_at = clock()
             require_aware(completed_at, "clock")
@@ -570,14 +603,26 @@ def monitor_open_trade(
         completed,
     )
 
+    two_lots = trade.quantity == 2 * trade.contract.lot_size
+    lot_exits = repository.lot_exits(trade.trade_id) if two_lots else ()
+    if lot_exits and (len(lot_exits) != 1 or lot_exits[0].lot_number != 1):
+        raise RepositoryError("Open two-lot trade has invalid lot exit records.")
+    first_lot_exited = bool(lot_exits)
+    spot_progress = Decimal(str(spot_quote.last_price)) - Decimal(str(trade.spot_entry_price))
+    if trade.direction is Direction.SHORT:
+        spot_progress = -spot_progress
+    trailing_hit = (
+        two_lots and target_trigger is not None and first_lot_exited and spot_progress <= 50
+        and spot_quote.received_at > lot_exits[0].exit_at
+    )
     conditions: list[tuple[ExitReason, datetime, dict[str, object]]] = []
     target = Decimal(str(trade.target_price))
-    target_hit = (
+    target_hit = (not two_lots or target_trigger is not None) and (
         Decimal(str(spot_quote.last_price)) >= target
         if trade.direction is Direction.LONG
         else Decimal(str(spot_quote.last_price)) <= target
     )
-    if target_hit:
+    if target_hit or trailing_hit:
         target_details = {
             "target_price": str(target),
             "spot_cmp": str(spot_quote.last_price),
@@ -587,6 +632,7 @@ def monitor_open_trade(
                 else None
             ),
             "spot_entry_price": str(Decimal(str(trade.spot_entry_price))),
+            "trailing_floor": trailing_hit and not target_hit,
         }
         persist_execution_event(
             repository,
@@ -620,6 +666,50 @@ def monitor_open_trade(
         )
         conditions.append((ExitReason.STOP_LOSS, stop.confirmed_at, stop_details))
 
+    if intrabar_stop is not None:
+        signal, trigger_quote = intrabar_stop
+        try:
+            require_fresh_quote(
+                trigger_quote, reference_at=decision_at,
+                max_age=policy.quote_max_age, clock_skew=policy.quote_clock_skew,
+            )
+            if (
+                not intrabar_strategy
+                or not isinstance(signal, IntrabarSignal)
+                or signal.session_id != trade.session_id
+                or signal.strategy_version != session.strategy_version
+                or signal.direction is trade.direction
+                or trigger_quote.instrument != spot_instrument
+                or trigger_quote.source_timestamp is None
+                or trigger_quote.received_at != signal.opportunity_at
+                or trigger_quote.received_at <= trade.entry_at
+                or signal.values.get("spot_price") != trigger_quote.last_price
+                or repository.get_signal(signal.signal_id) != signal
+            ):
+                raise ValueError("Invalid intrabar stop observation.")
+        except (MarketDataError, ValueError):
+            return _require_recovery(
+                repository, trade, decision_at=decision_at, lease=lease,
+                reason="INTRABAR_STOP_UNVERIFIED",
+            )
+        stop_details = {
+            "signal_id": signal.signal_id,
+            "signal_at": utc_iso(signal.opportunity_at),
+            "spot_price": trigger_quote.last_price,
+            "breakout_level": signal.values["breakout_level"],
+            "candle_a": signal.values["candle_a"],
+        }
+        persist_execution_event(
+            repository,
+            session_id=trade.session_id,
+            event_type="STOP_LOSS_CONFIRMED",
+            idempotency_key=f"mission04:intrabar-stop:{trade.trade_id}:{signal.signal_id}",
+            occurred_at=decision_at,
+            severity=EventSeverity.WARNING,
+            payload=stop_details,
+        )
+        conditions.append((ExitReason.STOP_LOSS, signal.opportunity_at, stop_details))
+
     if local_decision.time().replace(tzinfo=None) >= time(15, 0):
         square_off_local = datetime.combine(trade.trading_date, time(15, 0), _IST)
         square_off_details = {
@@ -637,17 +727,26 @@ def monitor_open_trade(
         )
         conditions.append((ExitReason.SQUARE_OFF, decision_at, square_off_details))
 
+    if (
+        not conditions and two_lots and target_trigger is not None
+        and not first_lot_exited and spot_progress >= 50
+    ):
+        repository.record_first_lot_target(
+            trade, exit_price=float(quote.last_price), spot_price=spot_quote.last_price,
+            exit_at=decision_at, lease=lease,
+        )
+        return MonitorResult(MonitorStatus.NO_EXIT, trade_id)
     if not conditions:
         return MonitorResult(MonitorStatus.NO_EXIT, trade_id)
     selected_reason = min(conditions, key=lambda item: _EXIT_PRIORITY[item[0]])[0]
+    exit_spot = (
+        intrabar_stop[1]
+        if selected_reason is ExitReason.STOP_LOSS and intrabar_stop is not None
+        else spot_quote
+    )
     exit_price = quote.last_price
     exit_decimal = exit_price
-    entry_decimal = Decimal(str(trade.entry_price))
-    gross = (
-        (exit_decimal - entry_decimal) * trade.quantity
-        if trade.direction is Direction.LONG
-        else (entry_decimal - exit_decimal) * trade.quantity
-    )
+    gross = _gross_with_lot_exits(trade, exit_decimal, lot_exits)
     duration_seconds = (
         decision_at.astimezone(timezone.utc) - trade.entry_at.astimezone(timezone.utc)
     ).total_seconds()
@@ -693,12 +792,86 @@ def monitor_open_trade(
             "duration_seconds": duration_seconds,
             "transaction_costs": None,
             "slippage": None,
+            "spot_cmp": exit_spot.last_price,
+            "trailing_floor": selected_reason is ExitReason.TARGET and trailing_hit and not target_hit,
         },
     )
-    inserted = repository.record_paper_exit(command, lease=lease)
+    reversal = None
+    if (
+        selected_reason is ExitReason.STOP_LOSS
+        and intrabar_stop is not None
+        and intrabar_stop[0].opportunity_at.astimezone(_IST).time() <= time(12, 45)
+        and repository.trade_count_for_date(trade.trading_date) == 1
+    ):
+        signal, trigger_quote = intrabar_stop
+        target = Decimal(str(trigger_quote.last_price)) + (
+            Decimal("100") if signal.direction is Direction.LONG else Decimal("-100")
+        )
+        if target <= 0:
+            return _require_recovery(
+                repository, trade, decision_at=decision_at, lease=lease,
+                reason="REVERSAL_TARGET_INVALID",
+            )
+        new_id = _stable_id("trade", trade.session_id, signal.signal_id)
+        new_trade = replace(
+            trade,
+            trade_id=new_id,
+            signal_id=signal.signal_id,
+            direction=signal.direction,
+            state=TradeState.OPEN,
+            entry_price=float(exit_price),
+            entry_at=decision_at,
+            target_price=float(target),
+            target_basis="SPOT",
+            spot_entry_price=trigger_quote.last_price,
+            exit_price=None,
+            exit_at=None,
+            exit_reason=None,
+            version=0,
+            created_at=decision_at,
+            updated_at=decision_at,
+        )
+        entry_key = f"mission04:paper-entry:{new_id}"
+        event = TradeEvent(
+            event_id=_stable_id("trade-event", entry_key),
+            trade_id=new_id, sequence=1, idempotency_key=entry_key,
+            event_type=TradeEventType.PAPER_ENTRY, occurred_at=decision_at,
+            payload={
+                "direction": signal.direction.value,
+                "fill_label": "PAPER_CMP",
+                "entry_price": str(exit_price),
+                "target_price": str(target),
+                "target_basis": "SPOT",
+                "spot_entry_price": str(trigger_quote.last_price),
+                "spot_quote_source_timestamp": utc_iso(trigger_quote.source_timestamp),
+                "quantity": trade.quantity,
+                "decision_at": utc_iso(decision_at),
+                "quote_source_timestamp": utc_iso(quote.source_timestamp),
+                "quote_received_at": utc_iso(quote.received_at),
+                "quote_source": quote.source,
+                "reverses_trade_id": trade.trade_id,
+            },
+        )
+        snapshot = MarketSnapshot(
+            snapshot_id=_stable_id("entry-snapshot", new_id),
+            session_id=trade.session_id, trade_id=new_id, role=MarketRole.FUTURES,
+            instrument_token=trade.contract.instrument_token, sampled_at=decision_at,
+            source_at=quote.source_timestamp, last_price=float(exit_price),
+            freshness="FRESH", source=quote.source,
+            idempotency_key=f"mission04:entry-cmp:{new_id}",
+        )
+        reversal = ReversalEntry(new_trade, event, snapshot)
+    inserted = (
+        repository.record_paper_exit(command, lease=lease, reversal=reversal)
+        if reversal is not None
+        else repository.record_paper_exit(command, lease=lease)
+    )
     if not inserted:
         return MonitorResult(MonitorStatus.ALREADY_TERMINAL, trade_id, selected_reason)
-    return MonitorResult(MonitorStatus.EXITED, trade_id, selected_reason)
+    return MonitorResult(
+        MonitorStatus.REVERSED if reversal is not None else MonitorStatus.EXITED,
+        trade_id, selected_reason,
+    )
 
 
 def _same_contract(trade: PaperTrade, selected: SelectedContract) -> bool:
@@ -723,14 +896,15 @@ def _square_off_at_fresh_cmp(
     *,
     decision_at: datetime,
     lease: WorkerLease,
+    spot_quote: SpotQuote | None,
+    spot_status: str | None,
 ) -> MonitorResult:
-    entry = Decimal(str(trade.entry_price))
     exit_price = quote.last_price
-    gross = (
-        (exit_price - entry) * trade.quantity
-        if trade.direction is Direction.LONG
-        else (entry - exit_price) * trade.quantity
+    lot_exits = (
+        repository.lot_exits(trade.trade_id)
+        if trade.quantity == 2 * trade.contract.lot_size else ()
     )
+    gross = _gross_with_lot_exits(trade, exit_price, lot_exits)
     details = {
         "cutoff_at": utc_iso(
             datetime.combine(trade.trading_date, time(15, 0), _IST)
@@ -766,6 +940,15 @@ def _square_off_at_fresh_cmp(
             "quantity": trade.quantity,
             "transaction_costs": None,
             "slippage": None,
+            **({
+                "spot_cmp": spot_quote.last_price if spot_quote is not None else None,
+                "spot_quote_source_at": (
+                    utc_iso(spot_quote.source_timestamp)
+                    if spot_quote is not None and spot_quote.source_timestamp is not None
+                    else None
+                ),
+                "spot_quote_status": spot_status,
+            } if spot_status is not None else {}),
             **details,
         },
     )
@@ -777,6 +960,21 @@ def _square_off_at_fresh_cmp(
             ExitReason.SQUARE_OFF,
         )
     return MonitorResult(MonitorStatus.EXITED, trade.trade_id, ExitReason.SQUARE_OFF)
+
+
+def _gross_with_lot_exits(trade: PaperTrade, exit_price: Decimal, lot_exits) -> Decimal:
+    entry = Decimal(str(trade.entry_price))
+    sign = 1 if trade.direction is Direction.LONG else -1
+    closed_quantity = sum(lot.quantity for lot in lot_exits)
+    if closed_quantity > trade.quantity:
+        raise RepositoryError("Recorded lot exits exceed the trade quantity.")
+    return sign * (
+        sum(
+            (Decimal(str(lot.exit_price)) - entry) * lot.quantity
+            for lot in lot_exits
+        )
+        + (exit_price - entry) * (trade.quantity - closed_quantity)
+    )
 
 
 def _relevant_completed_candles(

@@ -237,11 +237,11 @@ function button(dataset) {
 global.document={getElementById(id){if(!nodes.has(id)) nodes.set(id,new Element(id)); return nodes.get(id);}};
 global.window={setInterval(){return 1;},clearInterval(){},addEventListener(name,callback){windowListeners[name]=callback;},dispatchEvent(event){if(windowListeners[event.type]) windowListeners[event.type](event);}};
 const candidates=[
-  {symbol:'ZULU',company_name:'Zulu Ltd',direction:'LONG',setup_candle_time:'2026-11-26T09:45:00+05:30',confirmation_candle_time:'2026-11-26T10:00:00+05:30',latest_signal_time:'2026-11-26T10:00:00+05:30',breakout_pct:2,breakout_points:12},
+  {symbol:'ZULU',company_name:'Zulu Ltd',direction:'LONG',confirmation_basis:'HA_WICK',setup_candle_time:'2026-11-26T09:45:00+05:30',confirmation_candle_time:'2026-11-26T10:00:00+05:30',latest_signal_time:'2026-11-26T10:00:00+05:30',breakout_pct:2,breakout_points:12},
   {symbol:'ALPHA',company_name:'Alpha Ltd',direction:'SHORT',setup_candle_time:'2026-11-26T09:15:00+05:30',confirmation_candle_time:'2026-11-26T09:30:00+05:30',latest_signal_time:'2026-11-26T09:30:00+05:30',breakout_pct:10,breakout_points:100},
-  {symbol:'BETA',company_name:'Beta Ltd',direction:'SHORT',setup_candle_time:'2026-11-26T09:30:00+05:30',confirmation_candle_time:'2026-11-26T09:45:00+05:30',latest_signal_time:'2026-11-26T09:45:00+05:30',breakout_pct:5,breakout_points:50}
+  {symbol:'BETA',company_name:'Beta Ltd',direction:'SHORT',confirmation_basis:'HA_WICK',setup_candle_time:'2026-11-26T09:30:00+05:30',confirmation_candle_time:'2026-11-26T09:45:00+05:30',latest_signal_time:'2026-11-26T09:45:00+05:30',breakout_pct:5,breakout_points:50}
 ];
-const pairs=candidates.map(row=>({symbol:row.symbol,direction:row.direction,setup_candle_time:row.setup_candle_time,confirmation_candle_time:row.confirmation_candle_time,setup_ha_open:1,setup_ha_high:2,setup_ha_low:0,setup_ha_close:1,setup_dwma:1,confirmation_ha_open:2,confirmation_ha_high:3,confirmation_ha_low:1,confirmation_ha_close:2,confirmation_dwma:2,breakout_points:row.breakout_points,breakout_pct:row.breakout_pct,confirmation_minus_setup_high_points:row.breakout_points,confirmation_minus_setup_high_pct:row.breakout_pct,confirmation_minus_setup_low_points:row.breakout_points,confirmation_minus_setup_low_pct:row.breakout_pct}));
+const pairs=candidates.map(row=>({symbol:row.symbol,direction:row.direction,confirmation_basis:row.confirmation_basis,setup_candle_time:row.setup_candle_time,confirmation_candle_time:row.confirmation_candle_time,setup_ha_open:1,setup_ha_high:2,setup_ha_low:0,setup_ha_close:1,setup_dwma:1,confirmation_ha_open:2,confirmation_ha_high:3,confirmation_ha_low:1,confirmation_ha_close:2,confirmation_dwma:2,breakout_points:row.breakout_points,breakout_pct:row.breakout_pct,confirmation_minus_setup_high_points:row.breakout_points,confirmation_minus_setup_high_pct:row.breakout_pct,confirmation_minus_setup_low_points:row.breakout_points,confirmation_minus_setup_low_pct:row.breakout_pct}));
 global.fetch=async path=>{
   fetchCalls.push(path);
   if(path==='/api/intraday-scanner/latest') return {ok:true,json:async()=>({candidates,candle_pairs:pairs,summary:{}})};
@@ -266,7 +266,11 @@ __SCANNER_SCRIPT__
   sort('direction');
   const directionSorted=symbols();
   table.querySelectorAll('[data-candidate-symbol]').find(item=>item.dataset.candidateSymbol==='BETA').click();
-  console.log(JSON.stringify({initial,companyAscending,companyDescending,switchedToSymbol,directionSorted,inspectionVisible:nodes.get('scanner-verification').hidden===false,inspectionDetails:nodes.get('scanner-candle-details').innerHTML,runRequests:fetchCalls.filter(path=>path==='/api/intraday-scanner/run').length}));
+  const inspectionDetails=nodes.get('scanner-candle-details').innerHTML;
+  table.querySelectorAll('[data-candidate-symbol]').find(item=>item.dataset.candidateSymbol==='ZULU').click();
+  const longDetails=nodes.get('scanner-candle-details').innerHTML;
+  table.querySelectorAll('[data-candidate-symbol]').find(item=>item.dataset.candidateSymbol==='ALPHA').click();
+  console.log(JSON.stringify({initial,companyAscending,companyDescending,switchedToSymbol,directionSorted,inspectionVisible:nodes.get('scanner-verification').hidden===false,inspectionDetails,longDetails,legacyDetails:nodes.get('scanner-candle-details').innerHTML,runRequests:fetchCalls.filter(path=>path==='/api/intraday-scanner/run').length}));
 })().catch(error=>{console.error(error);process.exit(1);});
 """.replace("__SCANNER_SCRIPT__", script)
     result = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
@@ -280,5 +284,8 @@ __SCANNER_SCRIPT__
     assert observed["inspectionVisible"] is True
     assert "SHORT BREAKOUT" in observed["inspectionDetails"]
     assert "Setup HA Low" in observed["inspectionDetails"]
+    assert "Confirmation HA Low" in observed["inspectionDetails"]
+    assert "Confirmation HA High" in observed["longDetails"]
+    assert "Confirmation HA Close" in observed["legacyDetails"]
     assert "SETUP CANDLE" in observed["inspectionDetails"]
     assert observed["runRequests"] == 0

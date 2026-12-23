@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import logging
@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from app.auth.private_client import private_auth_client
 from app.mission04.calendar import CalendarResult, CalendarStatus, TradingCalendar
 from app.mission04.database import Mission04DatabaseError
-from app.mission04.models import MarketRole, Direction
+from app.mission04.models import MarketRole, Direction, TradeEventType
 from app.mission04.repository import RepositoryError
 
 
@@ -85,11 +85,102 @@ def activity_day(repository, activity_date: date, *, offset: int, limit: int, mi
             if trade is None:
                 raise RepositoryError("Activity references a missing trade.")
             gross_pnl = None
-            if trade.exit_price is not None:
+            lots = []
+            lot_details = []
+            if mission == "04" and trade.quantity == 2 * trade.contract.lot_size:
+                lot_exits = repository.lot_exits(trade.trade_id)
+                if trade.exit_price is not None and len(lot_exits) != 2:
+                    raise RepositoryError("Closed two-lot trade has incomplete lot exits.")
+                realized = Decimal("0")
+                for lot in lot_exits:
+                    points = Decimal(str(lot.exit_price)) - Decimal(str(trade.entry_price))
+                    if trade.direction is Direction.SHORT:
+                        points = -points
+                    realized += points * lot.quantity
+                    lots.append({
+                        "lot_number": lot.lot_number, "quantity": lot.quantity,
+                        "exit_price": lot.exit_price, "exit_at": lot.exit_at.isoformat(),
+                        "spot_price": lot.spot_price, "reason": lot.reason,
+                        "gross_pnl": float(points * lot.quantity),
+                    })
+                if lots:
+                    gross_pnl = float(realized)
+            elif trade.exit_price is not None:
                 points = Decimal(str(trade.exit_price)) - Decimal(str(trade.entry_price))
                 if trade.direction is Direction.SHORT:
                     points = -points
                 gross_pnl = float(points * trade.quantity)
+            if mission == "04":
+                if trade.quantity == trade.contract.lot_size and trade.exit_price is not None:
+                    exit_event = next(
+                        (event for event in repository.trade_events(trade.trade_id)
+                         if event.event_type is TradeEventType.PAPER_EXIT),
+                        None,
+                    )
+                    spot_exit = exit_event.payload.get("spot_cmp") if exit_event else None
+                    if exit_event is not None and "spot_cmp" not in exit_event.payload:
+                        snapshot = repository.latest_trade_snapshot(
+                            trade.trade_id, role=MarketRole.SPOT,
+                        )
+                        if (
+                            snapshot is not None and trade.exit_at is not None
+                            and snapshot.source_at is not None
+                            and snapshot.freshness == "FRESH"
+                            and timedelta(0) <= trade.exit_at - snapshot.sampled_at <= timedelta(seconds=1)
+                        ):
+                            spot_exit = snapshot.last_price
+                    if spot_exit is not None:
+                        if isinstance(spot_exit, bool):
+                            raise RepositoryError("Recorded exit spot reference is invalid.")
+                        try:
+                            spot_decimal = Decimal(str(spot_exit))
+                        except InvalidOperation as exc:
+                            raise RepositoryError("Recorded exit spot reference is invalid.") from exc
+                        if not spot_decimal.is_finite() or spot_decimal <= 0:
+                            raise RepositoryError("Recorded exit spot reference is invalid.")
+                        spot_exit = float(spot_decimal)
+                    lots = [{
+                        "lot_number": 1, "quantity": trade.quantity,
+                        "exit_price": trade.exit_price,
+                        "exit_at": trade.exit_at.isoformat() if trade.exit_at else None,
+                        "spot_price": spot_exit,
+                        "reason": trade.exit_reason.value if trade.exit_reason else None,
+                        "gross_pnl": gross_pnl,
+                    }]
+                exits_by_number = {lot["lot_number"]: lot for lot in lots}
+                lot_count = trade.quantity // trade.contract.lot_size
+                for number in range(1, lot_count + 1):
+                    lot = exits_by_number.get(number)
+                    target = trade.target_price
+                    trailing_floor = None
+                    if lot_count == 2 and number == 1 and trade.spot_entry_price is not None:
+                        target = float(Decimal(str(trade.spot_entry_price)) + (
+                            Decimal("50") if trade.direction is Direction.LONG else Decimal("-50")
+                        ))
+                    if lot_count == 2 and number == 2 and trade.spot_entry_price is not None:
+                        first_exit = exits_by_number.get(1)
+                        if (
+                            first_exit is not None and first_exit["reason"] == "TARGET_50"
+                            and (lot is None or lot["exit_at"] > first_exit["exit_at"])
+                        ):
+                            trailing_floor = float(Decimal(str(trade.spot_entry_price)) + (
+                                Decimal("50") if trade.direction is Direction.LONG else Decimal("-50")
+                            ))
+                    lot_details.append({
+                        "lot_number": number, "quantity": trade.contract.lot_size,
+                        "state": "CLOSED" if lot is not None else trade.state.value,
+                        "entry_at": trade.entry_at.isoformat(),
+                        "entry_spot_price": trade.spot_entry_price,
+                        "entry_futures_price": trade.entry_price,
+                        "target_price": target,
+                        "stop_loss": "Opposite HA/DWMA breakout" if lot_count == 2 else None,
+                        "trailing_floor": trailing_floor,
+                        "exit_at": lot["exit_at"] if lot is not None else None,
+                        "exit_spot_price": lot["spot_price"] if lot is not None else None,
+                        "exit_futures_price": lot["exit_price"] if lot is not None else None,
+                        "exit_reason": lot["reason"] if lot is not None else None,
+                        "gross_pnl": lot["gross_pnl"] if lot is not None else None,
+                    })
             trades.append({
                 "trading_date": trade.trading_date.isoformat(),
                 "direction": trade.direction.value,
@@ -105,6 +196,8 @@ def activity_day(repository, activity_date: date, *, offset: int, limit: int, mi
                 "exit_at": trade.exit_at.isoformat() if trade.exit_at is not None else None,
                 "exit_reason": trade.exit_reason.value if trade.exit_reason is not None else None,
                 "gross_pnl": gross_pnl,
+                "lot_exits": lots,
+                "lots": lot_details,
                 "monitoring_gap_unverified": repository.trade_has_unverified_monitoring_gap(
                     trade.trade_id
                 ),
@@ -172,6 +265,8 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
     scan_evaluation_status = "UNAVAILABLE"
     stop_loss = None
     pnl = None
+    gross_pnl = None
+    lot_status = None
     worker_lease_active = None
     monitoring_gap_unverified = None
 
@@ -196,12 +291,37 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
                 last_trading_evaluation,
                 today_signal_count,
             ) = repository.evaluation_summary_for_date(today)
+            latest_setup = repository.latest_setup_for_date(today)
+            if latest_setup is not None and (
+                last_trading_evaluation is None or latest_setup > last_trading_evaluation
+            ):
+                last_trading_evaluation = latest_setup
+                if today_signal_count is None:
+                    today_signal_count = 0
             scan_evaluation_status = (
                 "AVAILABLE"
                 if last_trading_evaluation is not None
                 else "NO_SCAN"
             )
             if active_trade is not None:
+                if active_trade.quantity == 2 * active_trade.contract.lot_size:
+                    exits = repository.lot_exits(active_trade.trade_id)
+                    if len(exits) > 1 or (exits and exits[0].lot_number != 1):
+                        raise RepositoryError("Open two-lot trade has invalid lot exits.")
+                    first_target = Decimal(str(active_trade.spot_entry_price)) + (
+                        Decimal("50") if active_trade.direction is Direction.LONG else Decimal("-50")
+                    )
+                    lot_status = {
+                        "remaining_lots": 2 - len(exits),
+                        "first_target": float(first_target),
+                        "first_target_exited": bool(exits),
+                        "trailing_floor": float(first_target) if exits else None,
+                    }
+                if (
+                    dashboard.session is not None
+                    and dashboard.session.strategy_version == "mission04-intrabar-v1"
+                ):
+                    stop_loss = "Opposite HA/DWMA breakout"
                 snapshot = repository.latest_trade_snapshot(
                     active_trade.trade_id,
                     role=MarketRole.FUTURES,
@@ -212,6 +332,18 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
                         if active_trade.direction is Direction.LONG
                         else active_trade.entry_price - snapshot.last_price
                     )
+                    if lot_status is not None:
+                        sign = 1 if active_trade.direction is Direction.LONG else -1
+                        entry = Decimal(str(active_trade.entry_price))
+                        realized = sum(
+                            sign * (Decimal(str(lot.exit_price)) - entry) * lot.quantity
+                            for lot in exits
+                        )
+                        remaining = active_trade.quantity - sum(lot.quantity for lot in exits)
+                        unrealized = sign * (
+                            Decimal(str(snapshot.last_price)) - entry
+                        ) * remaining
+                        gross_pnl = float(realized + unrealized)
             for trade in repository.trade_history(limit=10).trades:
                 for event in repository.trade_events(trade.trade_id)[-5:]:
                     recent_events.append(
@@ -363,6 +495,8 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
             "stop_loss": stop_loss,
             "target": active_trade.target_price if active_trade is not None else None,
             "pnl": pnl,
+            "gross_pnl": gross_pnl,
+            "lot_status": lot_status,
         },
         "today_signal_count": today_signal_count,
         "scan_evaluation_status": scan_evaluation_status,
@@ -460,6 +594,8 @@ MISSION04_STYLES = """
 .mission04-trade-details div{min-width:0}
 .mission04-trade-details dt{color:var(--muted);font-size:.75rem}
 .mission04-trade-details dd{margin:4px 0 0;overflow-wrap:anywhere}
+.mission04-lot{margin-top:14px;padding-top:10px;border-top:1px solid var(--line)}
+.mission04-lot h5{margin:0 0 8px;font-size:.95rem}
 .mission04-activity-events{padding-left:22px}
 .mission04-activity-events li{margin:7px 0;overflow-wrap:anywhere}
 .mission04-activity-warning{color:#ffd4a3}
@@ -493,25 +629,56 @@ MISSION04_UI_SCRIPT = """
 
   function renderActivityTrade(content,trade) {
     content.appendChild(element('h4','Paper trade · '+displayValue(trade.trading_date)));
+    const hasLots=Array.isArray(trade.lots) && trade.lots.length>0;
     const fields=[
       ['Direction',trade.direction],['State',trade.state],
-      ['Futures contract',trade.contract],['Quantity (one lot)',trade.quantity],
+      ['Futures contract',trade.contract],['Entry quantity',trade.quantity],
+      ...(!hasLots ? [
       ['Entry futures price',trade.entry_price],['Entry time',formatIst(trade.entry_at)],
       ['Spot entry reference',trade.spot_entry_price],
       ['Target ('+displayValue(trade.target_basis)+')',trade.target_price],
-      ['Exit futures price',trade.exit_price],['Exit time',formatIst(trade.exit_at)],
-      ['Exit reason',trade.exit_reason],
-      ['Gross paper P&L (before costs)',trade.gross_pnl == null ? null
+      [trade.lot_exits && trade.lot_exits.length ? 'Final exit futures price' : 'Exit futures price',trade.exit_price],
+      ['Exit time',formatIst(trade.exit_at)],['Exit reason',trade.exit_reason],
+      ] : []),
+      ['Realized gross paper P&L (before costs)',trade.gross_pnl == null ? null
         : new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}).format(trade.gross_pnl)]
     ];
-    const list=element('dl',undefined,'mission04-trade-details');
-    fields.forEach(([label,value])=>{
-      const item=element('div');
-      item.appendChild(element('dt',label));
-      item.appendChild(element('dd',displayValue(value)));
-      list.appendChild(item);
-    });
-    content.appendChild(list);
+    const appendFields=(parent,items)=>{
+      const list=element('dl',undefined,'mission04-trade-details');
+      items.forEach(([label,value])=>{
+        const item=element('div');
+        item.appendChild(element('dt',label));
+        item.appendChild(element('dd',displayValue(value)));
+        list.appendChild(item);
+      });
+      parent.appendChild(list);
+    };
+    appendFields(content,fields);
+    if(hasLots) {
+      trade.lots.forEach(lot=>{
+        const section=element('section',undefined,'mission04-lot');
+        section.appendChild(element('h5','Lot '+lot.lot_number+' · '+displayValue(lot.state)));
+        const open=lot.exit_at == null;
+        const exitValue=value=>open ? 'NOT EXITED' : displayValue(value);
+        appendFields(section,[
+          ['Quantity',lot.quantity],['Entry time',formatIst(lot.entry_at)],
+          ['Entry spot reference',lot.entry_spot_price],['Entry futures price',lot.entry_futures_price],
+          ['Target ('+displayValue(trade.target_basis)+')',lot.target_price],
+          ...(lot.stop_loss ? [['Stop-loss',lot.stop_loss]] : []),
+          ...(lot.trailing_floor != null ? [['Trailing floor (SPOT)',lot.trailing_floor]] : []),
+          ['Exit time',open ? 'NOT EXITED' : formatIst(lot.exit_at)],
+          ['Exit spot reference',exitValue(lot.exit_spot_price)],
+          ['Exit futures price',exitValue(lot.exit_futures_price)],
+          ['Exit reason',exitValue(lot.exit_reason)],
+          ['Realized gross P&L',lot.gross_pnl == null ? exitValue(null)
+            : new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}).format(lot.gross_pnl)]
+        ]);
+        content.appendChild(section);
+      });
+      content.appendChild(element('p',
+        'Spot prices are observed references; an unrecorded reference is unavailable.',
+        'mission04-muted'));
+    }
     if(trade.monitoring_gap_unverified) {
       content.appendChild(element('p','UNVERIFIED MONITORING GAP · A past target may have been missed.','mission04-activity-warning'));
     }
@@ -644,11 +811,20 @@ MISSION04_UI_SCRIPT = """
       byId('mission04-last-trading-evaluation').textContent=formatIst(data.last_trading_evaluation);
       byId('mission04-last-reminder-evaluation').textContent=formatIst(data.last_successful_reminder_evaluation);
       const position=data.position || {};
-      byId('mission04-position').textContent=position.state ? (position.direction+' · '+position.state) : 'NO OPEN PAPER POSITION';
+      byId('mission04-position').textContent=position.state ? (position.direction+' · '+position.state+
+        (position.lot_status ? ' · '+position.lot_status.remaining_lots+' LOT(S) OPEN' : '')) : 'NO OPEN PAPER POSITION';
       byId('mission04-entry-price').textContent=position.entry_price != null ? String(position.entry_price) : 'UNAVAILABLE';
       byId('mission04-stop-loss').textContent=position.stop_loss != null ? String(position.stop_loss) : 'UNAVAILABLE';
-      byId('mission04-target').textContent=position.target != null ? String(position.target) : 'UNAVAILABLE';
-      byId('mission04-pnl').textContent=position.pnl != null ? String(position.pnl) : 'UNAVAILABLE';
+      byId('mission04-target').textContent=position.target != null
+        ? (position.lot_status
+          ? '50: '+position.lot_status.first_target+
+            (position.lot_status.first_target_exited ? ' (closed; trail active)' : '')+
+            ' · 100: '+position.target
+          : String(position.target))
+        : 'UNAVAILABLE';
+      byId('mission04-pnl').textContent=position.gross_pnl != null
+        ? '₹'+new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}).format(position.gross_pnl)+' gross'
+        : position.pnl != null ? String(position.pnl)+' points' : 'UNAVAILABLE';
       byId('mission04-monitoring-gap').textContent=data.monitoring_gap_unverified === true
         ? 'UNVERIFIED GAP · A PAST TARGET MAY HAVE BEEN MISSED'
         : data.monitoring_gap_unverified === false ? 'NO GAP RECORDED' : 'UNAVAILABLE';

@@ -59,7 +59,7 @@ def canonical_indicators(monkeypatch):
     source_root = (
         Path(configured_root).expanduser().resolve()
         if configured_root
-        else Path(__file__).resolve().parents[2].parent / "kite-scanner"
+        else Path(__file__).resolve().parents[2]
     )
     module_path = source_root / "kite_scanner" / "indicators.py"
     assert module_path.is_file(), "Canonical scanner checkout is required for parity tests."

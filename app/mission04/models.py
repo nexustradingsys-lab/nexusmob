@@ -284,6 +284,13 @@ class Signal:
             raise ValueError("Signal opportunity must be candle B's 15-minute close.")
 
 
+class IntrabarSignal(Signal):
+    def _validate_opportunity(self) -> None:
+        elapsed = self.opportunity_at - self.candle_b_open_at
+        if not timedelta(0) <= elapsed < timedelta(minutes=15):
+            raise ValueError("Intrabar signal must occur within candle B.")
+
+
 @dataclass(frozen=True)
 class PaperTrade:
     trade_id: str
@@ -314,8 +321,8 @@ class PaperTrade:
             raise TypeError("direction must be a Direction.")
         if not isinstance(self.state, TradeState):
             raise TypeError("state must be a TradeState.")
-        if self.quantity <= 0 or self.quantity != self.contract.lot_size:
-            raise ValueError("Paper trade quantity must equal the recorded one-lot size.")
+        if self.quantity not in (self.contract.lot_size, 2 * self.contract.lot_size):
+            raise ValueError("Paper trade quantity must equal one or two recorded lots.")
         _finite_positive(self.entry_price, "entry_price")
         _finite_positive(self.target_price, "target_price")
         if self.target_basis not in {"FUTURES", "SPOT"}:

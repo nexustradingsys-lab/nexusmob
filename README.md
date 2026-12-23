@@ -23,7 +23,9 @@ FastAPI service for Mobile raw evidence acquisition and the in-process Stage 0 r
 
 The intraday scanner endpoints use the existing Nexus Kite session and cached NSE instrument master. Scanner routes reuse the shared `private_auth_client` dependency used by the existing mobile routes. It permits loopback, private and link-local client addresses, plus explicitly configured addresses in `TAILSCALE_SERVE_PROXY_IPS`. Invalid proxy configuration fails closed with HTTP 503; untrusted public client addresses receive HTTP 403. This is network-source access control, not individual Tailscale-user authentication: scanner routes do not validate `Tailscale-User-Login` or Tailscale app-capability headers. Run records and per-run candle archives are stored beneath `ANALYSIS_RUNS_PATH/kite-scanner/`; archive writes complete before a run is marked completed.
 
-The Nexus daily scanner uses its independent symbol list at `app/daily_scanner/stocks.json`. It passes that list to the canonical daily scan entry point without changing the standalone `kite_scanner/stocks.json` universe or the intraday scanner universe. Daily signal qualification mirrors the canonical intraday pair rule on Heikin-Ashi candles: the breakout candle body must cross strictly from below to above DWMA(10), and the immediately following completed candle must close strictly above the breakout candle's HA high. Both candles need valid DWMA values; the confirmation candle does not need another crossover. The existing 90-day fetch and 50-candle indicator context are retained. The former daily downtrend streak/bucket is metadata only and no longer gates a confirmed signal. Confirmed pairs are written to the additive `scan_results_confirmed.csv` report with breakout and confirmation details; the legacy reports remain available.
+The Nexus daily scanner uses its independent symbol list at `app/daily_scanner/stocks.json`. It passes that list to the canonical daily scan entry point without changing the standalone `kite_scanner/stocks.json` universe or the intraday scanner universe. Daily signal qualification requires the breakout Heikin-Ashi candle body to cross strictly from below to above DWMA(10), and the immediately following completed candle must close strictly above the breakout candle's HA high. Both candles need valid DWMA values; the confirmation candle does not need another crossover. The existing 90-day fetch and 50-candle indicator context are retained. The former daily downtrend streak/bucket is metadata only and no longer gates a confirmed signal. Confirmed pairs are written to the additive `scan_results_confirmed.csv` report with breakout and confirmation details; the legacy reports remain available.
+
+The intraday scanner uses the confirmation candle's HA high for LONG or HA low for SHORT, including the wick, and waits for that candle to complete. Its breakout points and percentage use that same high or low; earlier archived scans retain their original close-based values.
 
 Each scanner service UUID has its own `intraday/runs/<uuid>/` directory and persistent state JSON, so same-date runs remain separate. Completed results include a summary, signal pairs, stock summary, and failure CSV. A scan that returns incomplete universe data is persisted as `FAILED` with its available result rows and must be displayed as partial, not as a successful scan. A process-interrupted run is marked `FAILED` with a distinct interruption reason; an archive may be absent if interruption preceded archive finalization. Signal records contain exact setup and confirmation HA OHLC fields. A future dashboard can filter date and UUID from these records using a read-only mount of the shared analysis volume.
 
@@ -51,21 +53,25 @@ pair from the current session can qualify an entry; missing history fails
 closed. Cross-year history additionally requires a verified previous-year
 calendar, as described in the worker guide.
 
-Mission 04 uses a strict HA body crossover of DWMA(10), followed by a completed
-HA candle whose high is above the setup high for LONG, or whose low is below
-the setup low for SHORT. Wicks count; equality does not. Unlike Mission 2, the
-confirmation candle need not close beyond the setup high or low. Both candles
-need valid DWMA values; there is no confirmation-body-versus-DWMA filter. The
-new rules use strategy version `dwma10-v3`. A worker restarted into an existing
-older-version session blocks new entries for that session, but continues to
-monitor any existing paper position.
+Mission 04 uses strategy version `mission04-intrabar-v1`. After a completed
+HA body crosses DWMA(10), a fresh spot tick during the next candle triggers a
+LONG strictly above the setup HA high, or a SHORT strictly below its low. An
+opposite qualifying signal exits the position. When the first stop signal
+occurs by 12:45 IST, the paper position reverses atomically at the same
+futures quote; at most two trades are allowed per date. Each new position
+uses two actual contract lots: lot 1 exits at +50 spot points, lot 2 at +100.
+After lot 1 exits, lot 2 has a fixed +50-point spot floor; a later tick at or
+beyond that floor exits it. An opposite stop closes all remaining lots and can
+reverse into two lots by the cutoff, even after the first lot has exited.
+Any remaining lots are squared off at 15:00. An unverified intrabar feed gap
+requires recovery; missed ticks are not reconstructed.
 
 Mission 05 is an independent paper-only worker and ledger. It uses the same
 completed setup candle and DWMA crossover, but enters on the first fresh,
 post-authentication NIFTY spot tick strictly beyond that candle's HA high
 (LONG) or low (SHORT), without waiting for the following candle to close.
-Its target, normal-candle stop, square-off, and one-trade limit remain
-independent and follow Mission 04. Missed ticks are never reconstructed.
+Its 100-point spot target, two-opposite-regular-candle stop, square-off, and
+one-trade limit remain unchanged. Missed ticks are never reconstructed.
 Both worker services start in standby after a host restart unless manually
 stopped. See [worker operations](docs/mission04-worker-operations.md).
 
@@ -120,9 +126,9 @@ Kite access tokens are short-lived and are not refreshed automatically by Kite. 
 
 ## Docker Build and Compose
 
-The image packages the canonical scanner from the Compose `kite_scanner` additional build context. By default this is the sibling `../kite-scanner/kite_scanner` directory; set `KITE_SCANNER_BUILD_CONTEXT` at build time when the canonical package is staged elsewhere. Only that package directory, including `stocks.json`, is sent as the additional context. The scanner source must be supplied by the release build; it is not copied from a Windows absolute path.
+The image packages the version-controlled `kite_scanner` directory, including `stocks.json`, from the same commit as the application.
 
-For local development outside Docker, the adapter resolves the sibling `../kite-scanner` checkout. If the checkout is elsewhere, set `KITE_SCANNER_SOURCE_PATH` to the directory containing its `kite_scanner` package.
+For local development outside Docker, the adapter uses the version-controlled package. Set `KITE_SCANNER_SOURCE_PATH` only when intentionally testing another directory containing a `kite_scanner` package.
 
 Create the protected secret files and `.env` beside `compose.yaml`:
 

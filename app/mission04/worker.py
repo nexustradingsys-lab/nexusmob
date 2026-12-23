@@ -128,6 +128,7 @@ class WorkerRunError(RuntimeError):
 class Mission04Worker:
     session_strategy_version = STRATEGY_VERSION
     worker_lease_name = "mission04"
+    _monitor_position = staticmethod(monitor_open_trade)
 
     def __init__(
         self,
@@ -675,7 +676,7 @@ class Mission04Worker:
                     now,
                     reason=result.recovery_reason or "Open-position data is unverified.",
                 )
-            result = monitor_open_trade(
+            result = self._monitor_position(
                 self.repository,
                 trade.trade_id,
                 registry.futures,
@@ -700,6 +701,13 @@ class Mission04Worker:
                     Mission04LifecycleState.POSITION_OPEN,
                     now,
                     reason="Open position monitoring is active.",
+                )
+            if result.status is MonitorStatus.REVERSED:
+                return self._update_lifecycle(
+                    session,
+                    Mission04LifecycleState.POSITION_OPEN,
+                    now,
+                    reason="Paper position reversed on the opposite signal.",
                 )
             if result.status is MonitorStatus.RECOVERY_REQUIRED:
                 return self._update_lifecycle(
