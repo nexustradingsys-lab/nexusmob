@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+import sqlite3
 import sys
 from zoneinfo import ZoneInfo
 
@@ -60,6 +61,26 @@ def test_preflight_stops_before_compose_when_ledger_is_unresolved(tmp_path, monk
     with pytest.raises(RuntimeError, match="unresolved position"):
         cutover._preflight("image", "sha256:test", overlay)
     assert commands[-1][1] == "exec"
+
+
+def test_ledger_check_accepts_closed_trades_and_rejects_open_options(tmp_path):
+    for mission in ("04", "05"):
+        folder = tmp_path / f"mission{mission}"
+        folder.mkdir()
+        with sqlite3.connect(folder / f"mission{mission}.sqlite3") as db:
+            db.execute("CREATE TABLE paper_trades (status TEXT NOT NULL)")
+            db.execute("INSERT INTO paper_trades VALUES ('CLOSED_TARGET')")
+            if mission == "05":
+                db.execute("CREATE TABLE mission05_option_trades (status TEXT NOT NULL)")
+                db.execute("INSERT INTO mission05_option_trades VALUES ('CLOSED')")
+    script = cutover.LEDGER_CHECK.replace(
+        "/var/lib/nexus-mobile/analysis/runs", tmp_path.as_posix()
+    )
+    exec(script, {})
+    with sqlite3.connect(tmp_path / "mission05" / "mission05.sqlite3") as db:
+        db.execute("INSERT INTO mission05_option_trades VALUES ('RECOVERY_REQUIRED')")
+    with pytest.raises(RuntimeError, match="unresolved option positions"):
+        exec(script, {})
 
 
 def test_failed_rollover_restores_calendar_and_compose(tmp_path, monkeypatch):

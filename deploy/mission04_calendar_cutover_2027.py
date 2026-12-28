@@ -43,7 +43,7 @@ for mission in ('04', '05'):
     path = f'/var/lib/nexus-mobile/analysis/runs/mission{mission}/mission{mission}.sqlite3'
     with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
         unresolved = db.execute(
-            "SELECT count(*) FROM paper_trades WHERE state NOT IN "
+            "SELECT count(*) FROM paper_trades WHERE status NOT IN "
             "('CLOSED_TARGET','CLOSED_STOP_LOSS','CLOSED_SQUARE_OFF')"
         ).fetchone()[0]
         if unresolved:
