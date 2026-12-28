@@ -17,6 +17,7 @@ from app.mission04.models import Direction, TradeState
 from app.mission04.paper_execution import FuturesQuote, FuturesQuoteUnavailableError
 from app.mission04.worker import AuthenticationStatus, FakeAuthenticationReadiness
 from app.mission05.entry_engine import IntrabarSetup, current_setup, evaluate_spot_tick
+from app.mission05.stream import IntrabarTickLatch
 from app.routes import mission04_ui
 from app.routes.mission04_ui import activity_day
 from tests.mission04.test_phase8_orchestration import (
@@ -28,6 +29,38 @@ from tests.mission05.test_mission05_entry_engine import _prepared, _quote
 
 
 IST = ZoneInfo("Asia/Kolkata")
+
+
+@pytest.mark.parametrize("direction", [Direction.LONG, Direction.SHORT])
+@pytest.mark.parametrize(
+    ("ticks", "exit_progress", "peak_progress"),
+    [((50, 90, 61, 60, 99), 60, 90), ((50, 100, 60), 100, 100)],
+)
+def test_trailing_latch_preserves_ticks_while_first_exit_is_pending(
+    direction, ticks, exit_progress, peak_progress,
+):
+    start = datetime(2026, 12, 28, 10, 0, tzinfo=IST)
+    sign = 1 if direction is Direction.LONG else -1
+    latch = IntrabarTickLatch(
+        max_age=timedelta(seconds=30), clock_skew=timedelta(seconds=1),
+        wake=lambda: None,
+    )
+    latch.connected()
+    latch.watch_targets(direction, 1000, after=start)
+    for seconds, progress in enumerate(ticks, 1):
+        latch.offer(_quote(1000 + sign * progress, start + timedelta(seconds=seconds)))
+
+    first = latch.take_target()
+    assert first.quote.last_price == 1000 + sign * 50
+    assert first.peak is None
+    latch.watch_targets(
+        direction, 1000, after=start, first_lot_exited=True,
+        initial_peak=(1000 + sign * 50, start + timedelta(seconds=1)),
+    )
+    trailing = latch.take_target()
+    assert trailing.quote.last_price == 1000 + sign * exit_progress
+    assert trailing.peak == (Decimal(1000 + sign * peak_progress), start + timedelta(seconds=2))
+    assert latch.target_peak() == trailing.peak
 
 
 @pytest.mark.parametrize(
@@ -273,8 +306,9 @@ def test_intrabar_stop_atomically_reverses_at_same_quote(
 @pytest.mark.parametrize("direction", [Direction.LONG, Direction.SHORT])
 @pytest.mark.parametrize(
     "exit_kind",
-    ["trail", "trail_gap", "target", "square_off", "stop", "stop_at_boundary", "direct_target",
-     "early_square_off", "stale_square_off", "restart", "partial_failure", "partial_system_failure"],
+    ["trail", "trail_gap", "buffered_trail", "target", "square_off", "stop", "stop_at_boundary", "direct_target",
+     "early_square_off", "stale_square_off", "restart", "partial_failure", "partial_system_failure",
+     "missing_peak", "peak_write_failure"],
 )
 def test_two_lots_partial_target_trail_and_reversal(
     tmp_path, monkeypatch, direction, exit_kind,
@@ -344,6 +378,13 @@ def test_two_lots_partial_target_trail_and_reversal(
     trade = repo.get_trade_by_date(start.date())
     assert trade.quantity == 2 * trade.contract.lot_size
     assert trade.spot_entry_price == 1010
+    entry_alerts = repo.pending_lot_alerts()
+    assert [event.event_type for event in entry_alerts] == ["PAPER_LOT_ENTRY"] * 2
+    assert {event.payload["lot_number"] for event in entry_alerts} == {1, 2}
+    for event in entry_alerts:
+        assert event.payload["quantity"] == trade.contract.lot_size
+        assert event.payload["entry_spot"] == trade.spot_entry_price
+        assert event.payload["entry_price"] == trade.entry_price
 
     sign = 1 if direction is Direction.LONG else -1
     if exit_kind in ("direct_target", "early_square_off", "stale_square_off"):
@@ -397,6 +438,11 @@ def test_two_lots_partial_target_trail_and_reversal(
                 "BEGIN SELECT RAISE(ABORT, 'synthetic partial failure'); END"
             )
     stream.send(quotes.spot_price, clock())
+    if exit_kind == "buffered_trail":
+        for progress in (90, 61, 60):
+            clock.value += timedelta(seconds=1)
+            quotes.spot_price = 1010 + sign * progress
+            stream.send(quotes.spot_price, clock())
     assert worker._wake.is_set()
     worker._wake.clear()
     worker.run_cycle()
@@ -410,6 +456,10 @@ def test_two_lots_partial_target_trail_and_reversal(
         (1, "TARGET_50", 25050)
     ]
     assert repo.get_trade(trade.trade_id).state is TradeState.OPEN
+    assert [(event.payload["lot_number"], event.payload["exit_reason"])
+            for event in repo.pending_lot_alerts() if event.event_type == "PAPER_LOT_EXIT"] == [
+        (1, "TARGET_50")
+    ]
     activity = activity_day(repo, start.date(), offset=0, limit=50)["trades"][0]
     assert activity["gross_pnl"] == sign * 3250
     assert activity["lot_exits"][0]["reason"] == "TARGET_50"
@@ -421,7 +471,8 @@ def test_two_lots_partial_target_trail_and_reversal(
     assert second["state"] == "OPEN" and second["exit_spot_price"] is None
     assert first["stop_loss"] == second["stop_loss"] == "Opposite HA/DWMA breakout"
     assert first["trailing_floor"] is None
-    assert second["trailing_floor"] == 1010 + sign * 50
+    expected_floor = 1010 + sign * (60 if exit_kind == "buffered_trail" else 20)
+    assert second["trailing_floor"] == expected_floor
 
     class ReplayDatetime(datetime):
         @classmethod
@@ -432,8 +483,42 @@ def test_two_lots_partial_target_trail_and_reversal(
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
     position = mission04_ui.mission_status(request, repo)["position"]
     assert position["lot_status"]["remaining_lots"] == 1
-    assert position["lot_status"]["trailing_floor"] == 1010 + sign * 50
+    assert position["lot_status"]["trailing_floor"] == expected_floor
     assert position["gross_pnl"] == sign * 6500
+
+    if exit_kind == "buffered_trail":
+        assert repo.trailing_peak(trade.trade_id).spot_price == 1010 + sign * 90
+        quotes.futures_price = Decimal("25060")
+        worker.run_cycle()
+        assert [lot.reason for lot in repo.lot_exits(trade.trade_id)] == [
+            "TARGET_50", "TRAILING_30"
+        ]
+        assert repo.lot_exits(trade.trade_id)[1].spot_price == 1010 + sign * 60
+        worker.stop()
+        return
+
+    if exit_kind in ("missing_peak", "peak_write_failure"):
+        if exit_kind == "missing_peak":
+            with repo.database.transaction() as connection:
+                connection.execute(
+                    "DELETE FROM mission04_trailing_peaks WHERE trade_id = ?", (trade.trade_id,)
+                )
+        else:
+            def fail_peak_write(*args, **kwargs):
+                raise sqlite3.OperationalError("simulated peak persistence failure")
+
+            monkeypatch.setattr(repo, "record_trailing_peak", fail_peak_write)
+            clock.value += timedelta(seconds=1)
+            stream.send(1010 + sign * 70, clock())
+        worker.run_cycle()
+        assert repo.get_trade(trade.trade_id).state is TradeState.RECOVERY_REQUIRED
+        assert repo.has_stream_recovery_lock(trade.trade_id)
+        assert len(repo.lot_exits(trade.trade_id)) == 1
+        if exit_kind == "missing_peak":
+            activity = activity_day(repo, start.date(), offset=0, limit=50)["trades"][0]
+            assert activity["lots"][1]["trailing_floor"] is None
+        worker.stop()
+        return
 
     if exit_kind == "restart":
         worker.stop()
@@ -484,9 +569,10 @@ def test_two_lots_partial_target_trail_and_reversal(
             quotes.spot_price = 1010
         worker.run_cycle()
         assert repo.get_trade(trade.trade_id).state is TradeState.OPEN
+        assert repo.trailing_peak(trade.trade_id).spot_price == 1010 + sign * 90
         clock.value += timedelta(seconds=1)
-        target_progress = 49 if exit_kind == "trail_gap" else (
-            50 if exit_kind == "trail" else 100
+        target_progress = 59 if exit_kind == "trail_gap" else (
+            60 if exit_kind == "trail" else 100
         )
         quotes.spot_price = 1010 + sign * target_progress
         stream.send(quotes.spot_price, clock())
@@ -495,8 +581,8 @@ def test_two_lots_partial_target_trail_and_reversal(
     worker.run_cycle()
     closed = repo.get_trade(trade.trade_id)
     expected = {
-        "trail": ("TARGET", "TRAILING_50"),
-        "trail_gap": ("TARGET", "TRAILING_50"),
+        "trail": ("TARGET", "TRAILING_30"),
+        "trail_gap": ("TARGET", "TRAILING_30"),
         "target": ("TARGET", "TARGET_100"),
         "square_off": ("SQUARE_OFF", "SQUARE_OFF"),
         "stop": ("STOP_LOSS", "STOP_LOSS"),
@@ -507,6 +593,15 @@ def test_two_lots_partial_target_trail_and_reversal(
     assert [(lot.lot_number, lot.reason, lot.exit_price) for lot in lots] == [
         (1, "TARGET_50", 25050), (2, expected[exit_kind][1], 25060),
     ]
+    assert {event.payload["lot_number"] for event in repo.pending_lot_alerts()
+            if event.event_type == "PAPER_LOT_EXIT"} == {1, 2}
+    second_alert = next(
+        event for event in repo.pending_lot_alerts()
+        if event.event_type == "PAPER_LOT_EXIT" and event.payload["lot_number"] == 2
+    )
+    assert second_alert.payload["exit_spot"] == quotes.spot_price
+    assert second_alert.payload["exit_price"] == 25060
+    assert Decimal(second_alert.payload["gross_pnl"]) == sign * Decimal("3900")
     exit_event = repo.trade_events(trade.trade_id)[-1]
     assert Decimal(exit_event.payload["gross_pnl"]) == sign * Decimal("7150")
     activity = next(
@@ -519,6 +614,18 @@ def test_two_lots_partial_target_trail_and_reversal(
     ]
     assert activity["lots"][1]["exit_spot_price"] == quotes.spot_price
     assert activity["lots"][1]["exit_futures_price"] == 25060
+    if exit_kind == "trail":
+        assert activity["lots"][1]["trailing_floor"] == 1010 + sign * 60
+        with repo.database.transaction() as connection:
+            connection.execute(
+                "DELETE FROM mission04_trailing_peaks WHERE trade_id = ?", (trade.trade_id,)
+            )
+            connection.execute(
+                "UPDATE mission04_lot_exits SET reason = 'TRAILING_50' "
+                "WHERE trade_id = ? AND lot_number = 2", (trade.trade_id,),
+            )
+        history = activity_day(repo, start.date(), offset=0, limit=50)["trades"][0]
+        assert history["lots"][1]["trailing_floor"] == 1010 + sign * 50
     if exit_kind in ("stop", "stop_at_boundary"):
         reversal = repo.get_trade_by_date(start.date())
         assert reversal.direction is opposite

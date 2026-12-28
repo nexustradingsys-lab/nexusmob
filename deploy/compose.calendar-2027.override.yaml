@@ -1,0 +1,13 @@
+services:
+  nexus-mobile:
+    environment:
+      MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/mission04-2027-operator-confirmed.json
+      MISSION04_PREVIOUS_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
+  mission04-paper-worker:
+    environment:
+      MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/mission04-2027-operator-confirmed.json
+      MISSION04_PREVIOUS_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json
+  mission05-paper-worker:
+    environment:
+      MISSION04_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/mission04-2027-operator-confirmed.json
+      MISSION04_PREVIOUS_CALENDAR_PATH: /opt/nexus-mobile/data/mission04/nse_equity_derivatives_calendar_2026.json

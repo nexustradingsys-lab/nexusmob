@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, time, timedelta, timezone
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 from app.mission04.calendar import TradingCalendar, is_trading_day
 from app.mission04.database import Mission04Database
 from app.mission04.reminder import (
+    ConsoleReminderDelivery,
     Mission04Reminder,
     OperatorAlertContent,
     ReminderDelivery,
@@ -19,11 +21,17 @@ from app.mission04.repository import (
     LeaseUnavailableError,
     Mission04Repository,
 )
+from app.mission04.models import parse_utc
 
 
 _IST = ZoneInfo("Asia/Kolkata")
 _REMINDER_TIME = time(9, 10)
 _LOGGER = logging.getLogger(__name__)
+
+
+class _UnavailableTelegramDelivery:
+    def emit(self, content: object) -> None:
+        raise ReminderDeliveryError("Telegram delivery is not configured.")
 
 
 class Mission04ReminderScheduler:
@@ -39,6 +47,7 @@ class Mission04ReminderScheduler:
         *,
         auth_status: Callable[[datetime], bool],
         delivery: ReminderDelivery,
+        workers_armed: Callable[[datetime], bool] | None = None,
         clock: Callable[[], datetime] | None = None,
         calendar_dir: str | Path | None = None,
         poll_interval_seconds: float = 30.0,
@@ -47,6 +56,7 @@ class Mission04ReminderScheduler:
         self.repository = Mission04Repository(database)
         self.auth_status = auth_status
         self.delivery = delivery
+        self.workers_armed = workers_armed
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.calendar_dir = (
             Path(calendar_dir)
@@ -84,6 +94,7 @@ class Mission04ReminderScheduler:
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return False
         alert_sent = self._dispatch_recovery_alerts(now)
+        alert_sent = self._dispatch_lot_alerts(now) or alert_sent
         if not self.login_reminder_enabled:
             return alert_sent
         local = now.astimezone(_IST)
@@ -115,11 +126,22 @@ class Mission04ReminderScheduler:
                 type(exc).__name__,
             )
             authenticated = False
-        if authenticated:
-            return alert_sent
+        armed = False
+        if authenticated and self.workers_armed is not None:
+            try:
+                armed = bool(self.workers_armed(now))
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+                _LOGGER.warning(
+                    "Mission worker readiness check failed category=%s",
+                    type(exc).__name__,
+                )
 
         calendar = self._calendar_for(trading_date)
-        reminder = Mission04Reminder(self.repository, calendar, self.delivery)
+        delivery = (
+            _UnavailableTelegramDelivery()
+            if isinstance(self.delivery, ConsoleReminderDelivery) else self.delivery
+        )
+        reminder = Mission04Reminder(self.repository, calendar, delivery)
         lease = self.repository.acquire_worker_lease(
             "mission04-reminder-scheduler",
             lease_duration=timedelta(minutes=5),
@@ -130,7 +152,8 @@ class Mission04ReminderScheduler:
                 trading_date,
                 checked_at=now,
                 lease=lease,
-                authenticated=False,
+                authenticated=authenticated,
+                workers_armed=armed,
             )
             return alert_sent or reminder_sent
         finally:
@@ -184,6 +207,66 @@ class Mission04ReminderScheduler:
                         state="SENT",
                         attempted_at=attempted_at,
                         lease=lease,
+                    )
+                    sent = True
+        finally:
+            self.repository.release_worker_lease(lease)
+        return sent
+
+    def _dispatch_lot_alerts(self, attempted_at: datetime) -> bool:
+        try:
+            lease = self.repository.acquire_worker_lease(
+                self.recovery_lease_name,
+                lease_duration=timedelta(minutes=5),
+                lease_name=self.recovery_lease_name,
+            )
+        except LeaseUnavailableError:
+            return False
+        sent = False
+        try:
+            for event in self.repository.pending_lot_alerts(limit=100):
+                payload = event.payload
+                def display(value):
+                    return "Unavailable" if value is None else str(value)
+
+                def local_time(value):
+                    return parse_utc(value).astimezone(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
+
+                action = "ENTRY" if event.event_type == "PAPER_LOT_ENTRY" else "EXIT"
+                price_label = "option premium" if payload.get("instrument_kind") == "OPTION" else "futures price"
+                lines = [
+                    f"{self.mission_label} LOT {payload['lot_number']} {action} (PAPER ONLY)",
+                    f"Contract: {payload['contract']} · {payload['direction']}",
+                    f"Quantity: {payload['quantity']}",
+                    f"Entry time: {local_time(payload['entry_at'])}",
+                    f"Entry spot reference: {display(payload['entry_spot'])}",
+                    f"Entry {price_label}: {payload['entry_price']}",
+                    f"Target ({payload['target_basis']}): {payload['target']}",
+                    f"Stop-loss: {payload['stop_loss']}",
+                ]
+                if action == "EXIT":
+                    lines.extend([
+                        f"Exit time: {local_time(payload['exit_at'])}",
+                        f"Exit spot reference: {display(payload['exit_spot'])}",
+                        f"Exit {price_label}: {payload['exit_price']}",
+                        f"Exit reason: {payload['exit_reason']}",
+                        f"Realized gross P&L: {payload['gross_pnl']}",
+                    ])
+                try:
+                    if isinstance(self.delivery, ConsoleReminderDelivery):
+                        raise ReminderDeliveryError("Telegram delivery is not configured.")
+                    self.delivery.emit(OperatorAlertContent(message="\n".join(lines)))
+                except ReminderDeliveryError as exc:
+                    self.repository.update_lot_alert_state(
+                        event.event_id, state="FAILED", attempted_at=attempted_at, lease=lease,
+                    )
+                    _LOGGER.warning(
+                        "Paper lot alert delivery failed event_id=%s category=%s",
+                        event.event_id, type(exc).__name__,
+                    )
+                else:
+                    self.repository.update_lot_alert_state(
+                        event.event_id, state="SENT", attempted_at=attempted_at, lease=lease,
                     )
                     sent = True
         finally:

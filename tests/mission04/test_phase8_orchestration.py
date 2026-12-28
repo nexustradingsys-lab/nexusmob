@@ -254,7 +254,7 @@ def test_reminder_is_persisted_once_across_restart(repo):
     assert reminder.emit_once(date(2026, 12, 16), checked_at=now, lease=lease) is False
 
 
-def test_valid_session_suppresses_login_reminder(repo):
+def test_valid_session_reports_when_worker_readiness_is_unconfirmed(repo):
     now = datetime(2027, 1, 25, 9, 10, tzinfo=IST)
     repo._clock = lambda: now.astimezone(UTC)
     lease = repo.acquire_worker_lease(
@@ -277,8 +277,10 @@ def test_valid_session_suppresses_login_reminder(repo):
         checked_at=now,
         lease=lease,
         authenticated=True,
-    ) is False
-    assert emitted == []
+    ) is True
+    assert len(emitted) == 1
+    assert "Kite is authenticated" in emitted[0]
+    assert "not confirmed armed" in emitted[0]
 
 
 def test_invalid_session_on_2027_trading_day_sends_due_reminder(repo):

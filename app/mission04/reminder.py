@@ -5,7 +5,7 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Protocol
 
-from app.mission04.calendar import CalendarStatus, TradingCalendar, is_trading_day
+from app.mission04.calendar import CalendarStatus, TradingCalendar
 from app.mission04.repository import Mission04Repository
 from app.mission04.models import WorkerLease
 from app.mission04.models import require_aware
@@ -56,13 +56,12 @@ class Mission04Reminder:
         checked_at: datetime,
         lease: WorkerLease,
         authenticated: bool | None = None,
+        workers_armed: bool = False,
     ) -> bool:
         require_aware(checked_at, "checked_at")
-        if authenticated is True:
-            return False
-        if trading_date.year >= 2027 and not is_trading_day(trading_date):
-            return False
         result = self.calendar.evaluate(trading_date, checked_at=checked_at)
+        if trading_date.year >= 2027 and result.status is not CalendarStatus.OPEN:
+            return False
         if result.provisional:
             message = (
                 f"Mission 04 power-up reminder: {trading_date.isoformat()} is classified "
@@ -75,6 +74,14 @@ class Mission04Reminder:
                 f"operator confirmation ({result.verification_classification}): "
                 f"{result.verification_reason}"
             )
+        elif (
+            result.status is CalendarStatus.OPEN
+            and result.source_classification == "OPERATOR_CONFIRMED_NOT_NSE_VERIFIED"
+        ):
+            message = (
+                f"Mission 04 power-up reminder: {trading_date.isoformat()} is open "
+                "according to the operator-confirmed calendar; it is not independently NSE-verified."
+            )
         elif result.status is CalendarStatus.OPEN:
             message = f"Mission 04 power-up reminder: market session is open for {trading_date.isoformat()}."
         elif result.status is CalendarStatus.CLOSED:
@@ -83,6 +90,12 @@ class Mission04Reminder:
             message = (
                 f"Mission 04 power-up reminder: calendar validation required for "
                 f"{trading_date.isoformat()}."
+            )
+        if authenticated is True:
+            message += (
+                "\nAlready powered up; Mission 04 and Mission 05 workers are armed."
+                if workers_armed else
+                "\nKite is authenticated, but both workers are not confirmed armed."
             )
         reminder = ReminderContent(trading_date, result.status, message)
         def deliver() -> dict[str, str]:

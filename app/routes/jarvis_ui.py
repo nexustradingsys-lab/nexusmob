@@ -69,14 +69,14 @@ JARVIS_HOME_HTML = """
       <span><span class="mission-index">MISSION 03</span><h2 class="mission-title">DAILY SCANNER</h2><p class="mission-copy">Discover daily Heikin-Ashi DWMA crossover opportunities across the NSE universe.</p></span>
     </button>
     <button class="mission-card" type="button" data-open-screen="mission04-rover">
-      <svg class="mission-art" viewBox="0 0 100 100" role="img" aria-label="NIFTY 50 DWMA Rover emblem">
+      <svg class="mission-art" viewBox="0 0 100 100" role="img" aria-label="NIFTY 50 Intrabar Futures Rover emblem">
         <circle cx="50" cy="50" r="41" fill="none" stroke="currentColor" stroke-width="2"/>
         <circle cx="50" cy="50" r="31" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".7"/>
         <path d="M22 67c12-18 44-28 56-38" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
         <path d="M25 72h50M32 60l9-7 9 4 9-10 15-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
         <circle cx="50" cy="50" r="5" fill="#62e5ff" opacity=".8"/>
       </svg>
-      <span><span class="mission-index">MISSION 04</span><h2 class="mission-title">NIFTY 50 DWMA ROVER</h2><p class="mission-copy">Paper-trading engine for NIFTY 50 DWMA crossover opportunities.</p></span>
+      <span><span class="mission-index">MISSION 04</span><h2 class="mission-title">NIFTY 50 INTRABAR FUTURES ROVER</h2><p class="mission-copy">Paper futures entries on NIFTY 50 spot breakouts.</p></span>
     </button>
     <button class="mission-card" type="button" data-open-screen="mission05-rover">
       <svg class="mission-art" viewBox="0 0 100 100" role="img" aria-label="Original black panther mask">
@@ -84,7 +84,7 @@ JARVIS_HOME_HTML = """
         <path d="m22 43 19 6-7 8-12-5m56-9-19 6 7 8 12-5M50 25v29m-12 9 12 6 12-6M35 76l15 9 15-9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
         <path d="m40 58 10 6 10-6" fill="none" stroke="currentColor" stroke-width="1.5"/>
       </svg>
-      <span><span class="mission-index">MISSION 05</span><h2 class="mission-title">NIFTY 50 INTRABAR PANTHER</h2><p class="mission-copy">Independent paper entries on live NIFTY spot breakouts.</p></span>
+      <span><span class="mission-index">MISSION 05</span><h2 class="mission-title">NIFTY 50 INTRABAR OPTIONS PANTHER</h2><p class="mission-copy">Paper options entries on NIFTY 50 spot breakouts.</p></span>
     </button>
   </section>
   <section id="market-telemetry" class="home-telemetry" aria-labelledby="telemetry-title" hidden>

@@ -1,4 +1,4 @@
-"""Mission 04 — NIFTY 50 DWMA Rover."""
+"""Mission 04 — NIFTY 50 Intrabar Futures Rover."""
 
 from app.mission04.database import Mission04Database
 from app.mission04.repository import Mission04Repository

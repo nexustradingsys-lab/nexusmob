@@ -216,6 +216,7 @@ def monitor_open_trade(
     clock: Callable[[], datetime] | None = None,
     intrabar_stop: tuple[IntrabarSignal, SpotQuote] | None = None,
     target_trigger: SpotQuote | None = None,
+    trailing_peak: tuple[float, datetime] | None = None,
     square_off_spot: SpotQuote | None = None,
     capture_square_off_spot: bool = False,
 ) -> MonitorResult:
@@ -611,10 +612,22 @@ def monitor_open_trade(
     spot_progress = Decimal(str(spot_quote.last_price)) - Decimal(str(trade.spot_entry_price))
     if trade.direction is Direction.SHORT:
         spot_progress = -spot_progress
-    trailing_hit = (
-        two_lots and target_trigger is not None and first_lot_exited and spot_progress <= 50
-        and spot_quote.received_at > lot_exits[0].exit_at
-    )
+    trailing_hit = False
+    if two_lots and target_trigger is not None and first_lot_exited:
+        if trailing_peak is None or trailing_peak[1] > spot_quote.received_at:
+            return _require_recovery(
+                repository, trade, decision_at=decision_at, lease=lease,
+                reason="TRAILING_PEAK_UNVERIFIED",
+            )
+        peak_progress = Decimal(str(trailing_peak[0])) - Decimal(str(trade.spot_entry_price))
+        if trade.direction is Direction.SHORT:
+            peak_progress = -peak_progress
+        if peak_progress < 50 or spot_progress > peak_progress:
+            return _require_recovery(
+                repository, trade, decision_at=decision_at, lease=lease,
+                reason="TRAILING_PEAK_UNVERIFIED",
+            )
+        trailing_hit = spot_progress <= peak_progress - 30
     conditions: list[tuple[ExitReason, datetime, dict[str, object]]] = []
     target = Decimal(str(trade.target_price))
     target_hit = (not two_lots or target_trigger is not None) and (
@@ -633,6 +646,7 @@ def monitor_open_trade(
             ),
             "spot_entry_price": str(Decimal(str(trade.spot_entry_price))),
             "trailing_floor": trailing_hit and not target_hit,
+            "trailing_peak": trailing_peak[0] if trailing_peak is not None else None,
         }
         persist_execution_event(
             repository,
@@ -733,7 +747,7 @@ def monitor_open_trade(
     ):
         repository.record_first_lot_target(
             trade, exit_price=float(quote.last_price), spot_price=spot_quote.last_price,
-            exit_at=decision_at, lease=lease,
+            exit_at=decision_at, observed_at=spot_quote.received_at, lease=lease,
         )
         return MonitorResult(MonitorStatus.NO_EXIT, trade_id)
     if not conditions:

@@ -87,8 +87,10 @@ def activity_day(repository, activity_date: date, *, offset: int, limit: int, mi
             gross_pnl = None
             lots = []
             lot_details = []
+            trailing_peak = None
             if mission == "04" and trade.quantity == 2 * trade.contract.lot_size:
                 lot_exits = repository.lot_exits(trade.trade_id)
+                trailing_peak = repository.trailing_peak(trade.trade_id)
                 if trade.exit_price is not None and len(lot_exits) != 2:
                     raise RepositoryError("Closed two-lot trade has incomplete lot exits.")
                 realized = Decimal("0")
@@ -163,9 +165,14 @@ def activity_day(repository, activity_date: date, *, offset: int, limit: int, mi
                             first_exit is not None and first_exit["reason"] == "TARGET_50"
                             and (lot is None or lot["exit_at"] > first_exit["exit_at"])
                         ):
-                            trailing_floor = float(Decimal(str(trade.spot_entry_price)) + (
-                                Decimal("50") if trade.direction is Direction.LONG else Decimal("-50")
-                            ))
+                            if trailing_peak is not None:
+                                trailing_floor = float(Decimal(str(trailing_peak.spot_price)) + (
+                                    Decimal("-30") if trade.direction is Direction.LONG else Decimal("30")
+                                ))
+                            elif lot is not None:
+                                trailing_floor = float(Decimal(str(trade.spot_entry_price)) + (
+                                    Decimal("50") if trade.direction is Direction.LONG else Decimal("-50")
+                                ))
                     lot_details.append({
                         "lot_number": number, "quantity": trade.contract.lot_size,
                         "state": "CLOSED" if lot is not None else trade.state.value,
@@ -315,8 +322,15 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
                         "remaining_lots": 2 - len(exits),
                         "first_target": float(first_target),
                         "first_target_exited": bool(exits),
-                        "trailing_floor": float(first_target) if exits else None,
+                        "trailing_floor": None,
                     }
+                    if exits:
+                        peak = repository.trailing_peak(active_trade.trade_id)
+                        lot_status["trailing_floor"] = (
+                            float(Decimal(str(peak.spot_price)) + (
+                                Decimal("-30") if active_trade.direction is Direction.LONG else Decimal("30")
+                            )) if peak is not None else None
+                        )
                 if (
                     dashboard.session is not None
                     and dashboard.session.strategy_version == "mission04-intrabar-v1"
@@ -395,24 +409,28 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
             eligibility_status = "TRADING_DAY"
         elif current_year_result.status is CalendarStatus.CLOSED:
             eligibility_status = "CLOSED"
-    if current_year_result is not None:
-        year_2026_status = current_year_result.status.value
-    elif today.year == 2026:
-        year_2026_status = "UNAVAILABLE"
-    else:
+    if today.year != 2026:
         year_2026_status = "NOT_CURRENT_YEAR"
-    if (
-        future_year_probe is None
-        or not future_year_probe.provisional
-        or future_year_probe.status is CalendarStatus.UNVERIFIED
-    ):
-        year_2027_status = "UNAVAILABLE"
-    elif today.year < 2027:
-        year_2027_status = "PROVISIONAL - READY FOR FUTURE-YEAR USE"
-    elif today.year == 2027:
-        year_2027_status = "PROVISIONAL - CURRENT YEAR"
+    elif current_year_result is not None:
+        year_2026_status = current_year_result.status.value
     else:
-        year_2027_status = "PROVISIONAL - REFERENCE YEAR"
+        year_2026_status = "UNAVAILABLE"
+    if future_year_probe is None or future_year_probe.status is CalendarStatus.UNVERIFIED:
+        year_2027_status = "UNAVAILABLE"
+        year_2027_type = "UNAVAILABLE"
+    else:
+        year_2027_type = (
+            "PROVISIONAL_OPERATOR_PROVIDED" if future_year_probe.provisional
+            else future_year_probe.source_classification or "CLASSIFIED"
+        )
+        year_2027_designation = (
+            "READY FOR FUTURE-YEAR USE" if today.year < 2027
+            else "CURRENT YEAR" if today.year == 2027 else "REFERENCE YEAR"
+        )
+        year_2027_status = (
+            "PROVISIONAL" if future_year_probe.provisional
+            else year_2027_type.replace("_", " ")
+        ) + " - " + year_2027_designation
 
     if worker_lease_active is None:
         engine_status = "UNAVAILABLE"
@@ -444,7 +462,7 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
             },
             "year_2027": {
                 "status": year_2027_status,
-                "type": "PROVISIONAL_OPERATOR_PROVIDED",
+                "type": year_2027_type,
             },
             "trading_eligibility": {
                 "date": today.isoformat(),
@@ -463,7 +481,7 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
             },
             "status": eligibility_status,
             "type": (
-                "PROVISIONAL_OPERATOR_PROVIDED"
+                year_2027_type
                 if today.year == 2027
                 else (
                     _CALENDAR_2026_SOURCE_CLASSIFICATION
@@ -514,10 +532,20 @@ def mission_status(request: Request, repository, *, reminder_repository=None):
         "safety": {
             "paper_only": True,
             "live_orders": False,
-            "provisional_calendar": True,
+            "provisional_calendar": (
+                future_year_probe.provisional if future_year_probe is not None else None
+            ),
             "worker_started": worker_lease_active,
         },
     }
+
+
+MISSION04_DESCRIPTION = (
+    "A 15-minute NIFTY 50 spot HA/DWMA(10) crossover and live breakout trigger two paper futures lots.<br>"
+    "Lot 1 targets +50 spot points; lot 2 targets +100 and trails by 30 points after +50.<br>"
+    "An opposite breakout stops remaining lots; one reversal is allowed by 12:45 IST.<br>"
+    "Remaining lots square off at 15:00 IST. Market data only; no live orders."
+)
 
 
 MISSION04_UI_HTML = """
@@ -525,8 +553,8 @@ MISSION04_UI_HTML = """
   <div class="workspace-top">
     <button class="nexus-button" type="button" data-home aria-label="Back to Nexus home">← HOME</button>
     <div>
-      <h1 class="workspace-title">MISSION 04 — NIFTY 50 DWMA ROVER</h1>
-      <p class="workspace-description">NIFTY 50 spot-based DWMA Heikin-Ashi paper-trading engine.</p>
+      <h1 class="workspace-title">MISSION 04 — NIFTY 50 INTRABAR FUTURES ROVER</h1>
+      <p class="workspace-description">__MISSION04_DESCRIPTION__</p>
     </div>
   </div>
   <div class="workspace-content mission04-screen">
@@ -569,13 +597,13 @@ MISSION04_UI_HTML = """
       <ul>
         <li>PAPER TRADING ONLY</li>
         <li>No live broker orders</li>
-        <li>Provisional 2027 calendar</li>
+        <li id="mission04-calendar-safety">2027 calendar provenance unavailable</li>
         <li>Worker lease status may remain active until expiry after an unexpected stop</li>
       </ul>
     </section>
   </div>
 </main>
-"""
+""".replace("__MISSION04_DESCRIPTION__", MISSION04_DESCRIPTION)
 
 
 MISSION04_STYLES = """
@@ -665,7 +693,7 @@ MISSION04_UI_SCRIPT = """
           ['Entry spot reference',lot.entry_spot_price],['Entry futures price',lot.entry_futures_price],
           ['Target ('+displayValue(trade.target_basis)+')',lot.target_price],
           ...(lot.stop_loss ? [['Stop-loss',lot.stop_loss]] : []),
-          ...(lot.trailing_floor != null ? [['Trailing floor (SPOT)',lot.trailing_floor]] : []),
+          ...(lot.trailing_floor != null ? [['Trailing stop (SPOT)',lot.trailing_floor]] : []),
           ['Exit time',open ? 'NOT EXITED' : formatIst(lot.exit_at)],
           ['Exit spot reference',exitValue(lot.exit_spot_price)],
           ['Exit futures price',exitValue(lot.exit_futures_price)],
@@ -801,6 +829,9 @@ MISSION04_UI_SCRIPT = """
         ? calendar2026.designation+' · '+(calendar2026.status || 'UNAVAILABLE')+source2026+confirmationLabel
         : 'UNAVAILABLE';
       byId('mission04-calendar-2027').textContent=calendar2027.status || 'UNAVAILABLE';
+      byId('mission04-calendar-safety').textContent=calendar2027.type
+        ? '2027 calendar: '+calendar2027.type.replace(/_/g,' ')
+        : '2027 calendar provenance unavailable';
       byId('mission04-trading-eligibility').textContent=eligibility.date
         ? eligibility.date+' · '+(eligibility.status || 'UNAVAILABLE')
           +(eligibility.verification_classification

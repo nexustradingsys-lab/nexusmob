@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 import json
@@ -29,6 +30,12 @@ _MAX_BUFFERED_TICKS = 4096
 
 class StreamDataError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class TargetTrigger:
+    quote: SpotQuote
+    peak: tuple[Decimal, datetime] | None = None
 
 
 def parse_index_ticks(frame: bytes, instrument: SpotInstrument, received_at: datetime) -> tuple[SpotQuote, ...]:
@@ -94,7 +101,11 @@ class IntrabarTickLatch:
         self._gap_count = 0
         self._target_buffer: deque[SpotQuote] = deque(maxlen=_MAX_BUFFERED_TICKS)
         self._target_watch: tuple[Direction, Decimal, datetime, bool] | None = None
-        self._target_latched: SpotQuote | None = None
+        self._target_latched: TargetTrigger | None = None
+        self._target_deferred: TargetTrigger | None = None
+        self._target_peak: tuple[Decimal, datetime] | None = None
+        self._first_target_seen = False
+        self._target_finished = False
 
     def connected(self) -> None:
         with self._lock:
@@ -110,6 +121,7 @@ class IntrabarTickLatch:
             self._buffer.clear()
             self._target_buffer.clear()
             self._target_latched = None
+            self._target_deferred = None
             self._last_source = None
             self._last_received = None
         self._wake()
@@ -174,8 +186,7 @@ class IntrabarTickLatch:
             if self._latched is None and self._matches(quote):
                 self._latched = quote
                 notify = True
-            if self._target_latched is None and self._matches_target(quote):
-                self._target_latched = quote
+            if self._offer_target(quote):
                 notify = True
         if notify:
             self._wake()
@@ -183,6 +194,7 @@ class IntrabarTickLatch:
     def watch_targets(
         self, direction: Direction | None, spot_entry: float | None = None,
         *, after: datetime | None = None, first_lot_exited: bool = False,
+        initial_peak: tuple[float, datetime] | None = None,
     ) -> None:
         if direction is not None:
             if spot_entry is None or after is None:
@@ -194,23 +206,46 @@ class IntrabarTickLatch:
         with self._lock:
             if watch == self._target_watch:
                 return
+            same_trade = (
+                watch is not None and self._target_watch is not None
+                and watch[:3] == self._target_watch[:3]
+            )
             self._target_watch = watch
-            self._target_latched = None
-            if self._connected:
-                self._target_latched = next(
-                    (quote for quote in self._target_buffer if self._matches_target(quote)), None
-                )
+            if same_trade:
+                if first_lot_exited and self._target_deferred is not None:
+                    self._target_latched = self._target_deferred
+                    self._target_deferred = None
+            else:
+                self._target_latched = None
+                self._target_deferred = None
+                self._target_peak = None
+                self._first_target_seen = False
+                self._target_finished = False
+                if first_lot_exited:
+                    if initial_peak is None:
+                        raise ValueError("An active trailing stop requires a verified peak.")
+                    require_aware(initial_peak[1], "initial_peak time")
+                    self._target_peak = (Decimal(str(initial_peak[0])), initial_peak[1])
+                    self._first_target_seen = True
+                if self._connected:
+                    for quote in self._target_buffer:
+                        if initial_peak is None or quote.received_at > initial_peak[1]:
+                            self._offer_target(quote)
             notify = self._target_latched is not None
         if notify:
             self._wake()
 
-    def take_target(self) -> SpotQuote | None:
+    def take_target(self) -> TargetTrigger | None:
         with self._lock:
             result = self._target_latched
             self._target_latched = None
             return result
 
-    def _matches_target(self, quote: SpotQuote) -> bool:
+    def target_peak(self) -> tuple[Decimal, datetime] | None:
+        with self._lock:
+            return self._target_peak
+
+    def _offer_target(self, quote: SpotQuote) -> bool:
         if self._target_watch is None:
             return False
         direction, entry, after, first_lot_exited = self._target_watch
@@ -219,10 +254,38 @@ class IntrabarTickLatch:
         progress = Decimal(str(quote.last_price)) - entry
         if direction is Direction.SHORT:
             progress = -progress
-        return (
-            progress >= 100 or progress <= 50
-            if first_lot_exited else progress >= 50
-        )
+        if not self._first_target_seen:
+            if progress < 50:
+                return False
+            self._first_target_seen = True
+            self._target_peak = (Decimal(str(quote.last_price)), quote.received_at)
+            self._target_latched = TargetTrigger(quote)
+            if progress >= 100:
+                self._target_deferred = TargetTrigger(quote, self._target_peak)
+                self._target_finished = True
+            return True
+        if self._target_finished:
+            return False
+        if self._target_peak is None:
+            raise StreamDataError("Trailing peak is unavailable.")
+        price = Decimal(str(quote.last_price))
+        peak_price = self._target_peak[0]
+        if (direction is Direction.LONG and price > peak_price) or (
+            direction is Direction.SHORT and price < peak_price
+        ):
+            self._target_peak = (price, quote.received_at)
+            peak_price = price
+        peak_progress = peak_price - entry
+        if direction is Direction.SHORT:
+            peak_progress = -peak_progress
+        if progress >= 100 or progress <= peak_progress - 30:
+            trigger = TargetTrigger(quote, self._target_peak)
+            self._target_finished = True
+            if first_lot_exited:
+                self._target_latched = trigger
+                return True
+            self._target_deferred = trigger
+        return False
 
     def take(self) -> SpotQuote | None:
         with self._lock:

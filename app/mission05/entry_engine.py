@@ -12,7 +12,7 @@ from app.mission04.market_data import SpotQuote, require_fresh_quote
 from app.mission04.models import Direction, require_aware
 
 
-STRATEGY_VERSION = "mission05-dwma10-v1"
+STRATEGY_VERSION = "mission05-options-v1"
 _IST = ZoneInfo("Asia/Kolkata")
 _BAR = timedelta(minutes=15)
 _ENTRY_START = time(9, 45)

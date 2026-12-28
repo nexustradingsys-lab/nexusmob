@@ -193,6 +193,11 @@ class Mission05Worker(Mission04Worker):
                 return
 
     def run_cycle(self) -> TradingSession | None:
+        if self.worker_lease_name != "mission04":
+            raise WorkerRunError(
+                "The legacy Mission 05 futures worker is disabled; use the options worker.",
+                error_category="legacy-futures-disabled", retries=0,
+            )
         session = super().run_cycle()
         if session is None or session.lifecycle_state in (
             Mission04LifecycleState.WAITING_FOR_AUTH,
@@ -270,6 +275,11 @@ class Mission05Worker(Mission04Worker):
         )
 
     def _handle_breach(self, session, window, lease, registry, setup, quote):
+        if self.worker_lease_name != "mission04":
+            raise WorkerRunError(
+                "Legacy Mission 05 futures entries are disabled.",
+                error_category="legacy-futures-disabled", retries=0,
+            )
         now = self.clock()
         if session.auth_baseline_at is None:
             raise WorkerRunError("Authentication baseline is missing.", error_category="auth", retries=0)

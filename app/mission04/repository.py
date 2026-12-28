@@ -121,6 +121,12 @@ class LotExit:
     spot_price: float | None
 
 
+@dataclass(frozen=True)
+class TrailingPeak:
+    spot_price: float
+    observed_at: datetime
+
+
 _SESSION_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
     SessionState.CALENDAR_CHECK: frozenset(
         {SessionState.WAITING_AUTH, SessionState.BLOCKED, SessionState.RECOVERY_REQUIRED}
@@ -1274,6 +1280,7 @@ class Mission04Repository:
                     UNION
                     SELECT date(substr(occurred_at, 1, 19), '+05:30') AS activity_date
                     FROM system_events
+                    WHERE event_type NOT IN ('PAPER_LOT_ENTRY', 'PAPER_LOT_EXIT')
                     UNION
                     SELECT trading_date AS activity_date FROM paper_trades
                 )
@@ -1303,6 +1310,7 @@ class Mission04Repository:
                     SELECT occurred_at, event_type, NULL, severity, event_id, 'system', payload_json
                     FROM system_events
                     WHERE occurred_at >= ? AND occurred_at < ?
+                      AND event_type NOT IN ('PAPER_LOT_ENTRY', 'PAPER_LOT_EXIT')
                 )
                 ORDER BY timestamp DESC, event_id DESC, source DESC
                 LIMIT ? OFFSET ?
@@ -1319,6 +1327,7 @@ class Mission04Repository:
                 SELECT t.trade_id FROM system_events AS e
                 JOIN paper_trades AS t ON t.session_id = e.session_id
                 WHERE e.occurred_at >= ? AND e.occurred_at < ?
+                  AND e.event_type NOT IN ('PAPER_LOT_ENTRY', 'PAPER_LOT_EXIT')
                 ORDER BY trade_id
                 """,
                 (activity_date.isoformat(), start_utc, end_utc, start_utc, end_utc),
@@ -1505,8 +1514,43 @@ class Mission04Repository:
         attempted_at: datetime,
         lease: WorkerLease,
     ) -> bool:
+        return self._update_alert_state(
+            event_id, state=state, attempted_at=attempted_at, lease=lease,
+            allowed_types=("RECOVERY_REQUIRED",),
+        )
+
+    def pending_lot_alerts(self, *, limit: int = 100) -> tuple[SystemEvent, ...]:
+        if limit < 1 or limit > 500:
+            raise ValueError("limit must be between 1 and 500.")
+        now = utc_iso(self._clock())
+        with self.database.connection(read_only=True) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM system_events
+                WHERE event_type IN ('PAPER_LOT_ENTRY', 'PAPER_LOT_EXIT')
+                  AND (notification_state = 'PENDING' OR
+                       (notification_state = 'FAILED' AND
+                        (notification_next_attempt_at IS NULL OR notification_next_attempt_at <= ?)))
+                ORDER BY occurred_at, rowid LIMIT ?
+                """,
+                (now, limit),
+            ).fetchall()
+        return tuple(_system_event_from_row(row) for row in rows)
+
+    def update_lot_alert_state(
+        self, event_id: str, *, state: str, attempted_at: datetime, lease: WorkerLease,
+    ) -> bool:
+        return self._update_alert_state(
+            event_id, state=state, attempted_at=attempted_at, lease=lease,
+            allowed_types=("PAPER_LOT_ENTRY", "PAPER_LOT_EXIT"),
+        )
+
+    def _update_alert_state(
+        self, event_id: str, *, state: str, attempted_at: datetime, lease: WorkerLease,
+        allowed_types: tuple[str, ...],
+    ) -> bool:
         if state not in {"SENT", "FAILED"}:
-            raise ValueError("Recovery alert state must be SENT or FAILED.")
+            raise ValueError("Alert state must be SENT or FAILED.")
         attempted_at_value = utc_iso(attempted_at)
         with self.database.transaction() as connection:
             self._assert_current_lease(connection, lease)
@@ -1519,8 +1563,8 @@ class Mission04Repository:
             ).fetchone()
             if row is None:
                 raise KeyError(f"Unknown recovery alert event: {event_id}")
-            if row["event_type"] != "RECOVERY_REQUIRED":
-                raise RepositoryError("Only recovery events have alert delivery state.")
+            if row["event_type"] not in allowed_types:
+                raise RepositoryError("Event type is not eligible for this alert delivery.")
             if row["notification_state"] == "SENT":
                 if state == "SENT":
                     return False
@@ -1544,10 +1588,10 @@ class Mission04Repository:
                     notification_attempt_count = ?,
                     notification_last_attempt_at = ?,
                     notification_next_attempt_at = ?
-                WHERE event_id = ? AND event_type = 'RECOVERY_REQUIRED'
+                WHERE event_id = ? AND event_type = ?
                     AND notification_state IN ('PENDING', 'FAILED')
                 """,
-                (state, attempt_count, attempted_at_value, next_attempt_at, event_id),
+                (state, attempt_count, attempted_at_value, next_attempt_at, event_id, row["event_type"]),
             )
             if updated.rowcount == 1:
                 return True
@@ -1798,6 +1842,7 @@ class Mission04Repository:
             self._insert_trade(connection, trade)
             self._insert_snapshot(connection, entry_snapshot)
             self._insert_trade_event(connection, entry_event)
+            self._queue_lot_alerts(connection, trade, entry_event.occurred_at)
             update = connection.execute(
                 """
                 UPDATE trading_sessions
@@ -2035,7 +2080,7 @@ class Mission04Repository:
                         continue
                     if command.reason is ExitReason.TARGET:
                         reason = (
-                            "TRAILING_50" if command.payload.get("trailing_floor")
+                            "TRAILING_30" if command.payload.get("trailing_floor")
                             else ("TARGET_50" if lot_number == 1 else "TARGET_100")
                         )
                     else:
@@ -2048,10 +2093,22 @@ class Mission04Repository:
                          command.exit_price, utc_iso(command.exit_at), reason,
                          command.payload.get("spot_cmp")),
                     )
+                    self._queue_lot_alerts(
+                        connection, _trade_from_row(trade_row), command.exit_at,
+                        lot_numbers=(lot_number,), exit_price=command.exit_price,
+                        exit_spot=command.payload.get("spot_cmp"), exit_reason=reason,
+                    )
+            else:
+                self._queue_lot_alerts(
+                    connection, _trade_from_row(trade_row), command.exit_at,
+                    lot_numbers=(1,), exit_price=command.exit_price,
+                    exit_spot=command.payload.get("spot_cmp"), exit_reason=command.reason.value,
+                )
             if reversal is not None:
                 self._insert_trade(connection, reversal.trade)
                 self._insert_snapshot(connection, reversal.snapshot)
                 self._insert_trade_event(connection, reversal.event)
+                self._queue_lot_alerts(connection, reversal.trade, reversal.event.occurred_at)
             update_session = connection.execute(
                 """
                 UPDATE trading_sessions
@@ -2099,9 +2156,10 @@ class Mission04Repository:
 
     def record_first_lot_target(
         self, trade: PaperTrade, *, exit_price: float, spot_price: float,
-        exit_at: datetime, lease: WorkerLease,
+        exit_at: datetime, observed_at: datetime, lease: WorkerLease,
     ) -> bool:
         require_aware(exit_at, "exit_at")
+        require_aware(observed_at, "observed_at")
         if trade.quantity != 2 * trade.contract.lot_size or trade.spot_entry_price is None:
             raise ValueError("A two-lot spot-target trade is required.")
         profit = Decimal(str(spot_price)) - Decimal(str(trade.spot_entry_price))
@@ -2109,7 +2167,7 @@ class Mission04Repository:
             profit = -profit
         if profit < 50 or not math.isfinite(exit_price) or exit_price <= 0:
             raise ValueError("First-lot target or futures exit quote is invalid.")
-        if exit_at < trade.entry_at or exit_at.astimezone(ZoneInfo("Asia/Kolkata")).time() >= time(15):
+        if not trade.entry_at < observed_at <= exit_at or exit_at.astimezone(ZoneInfo("Asia/Kolkata")).time() >= time(15):
             raise ValueError("First-lot exit is outside the eligible position window.")
         with self.database.transaction() as connection:
             self._assert_current_lease(connection, lease)
@@ -2129,6 +2187,15 @@ class Mission04Repository:
                 "(trade_id, lot_number, quantity, exit_price, exit_at, reason, spot_price) "
                 "VALUES (?, 1, ?, ?, ?, 'TARGET_50', ?)",
                 (trade.trade_id, trade.contract.lot_size, exit_price, utc_iso(exit_at), spot_price),
+            )
+            connection.execute(
+                "INSERT INTO mission04_trailing_peaks (trade_id, spot_price, observed_at) "
+                "VALUES (?, ?, ?)",
+                (trade.trade_id, spot_price, utc_iso(observed_at)),
+            )
+            self._queue_lot_alerts(
+                connection, trade, exit_at, lot_numbers=(1,), exit_price=exit_price,
+                exit_spot=spot_price, exit_reason="TARGET_50",
             )
             sequence = int(connection.execute(
                 "SELECT COALESCE(MAX(sequence), 0) + 1 FROM trade_events WHERE trade_id = ?",
@@ -2153,6 +2220,97 @@ class Mission04Repository:
                          "spot_cmp": spot_price, "exit_price": exit_price},
             ))
         return True
+
+    def _queue_lot_alerts(
+        self, connection: sqlite3.Connection, trade: PaperTrade, occurred_at: datetime, *,
+        lot_numbers: tuple[int, ...] | None = None, exit_price: float | None = None,
+        exit_spot: float | None = None, exit_reason: str | None = None,
+    ) -> None:
+        lot_count = trade.quantity // trade.contract.lot_size
+        if lot_numbers is None:
+            lot_numbers = tuple(range(1, lot_count + 1))
+        strategy = connection.execute(
+            "SELECT strategy_version FROM trading_sessions WHERE session_id = ?",
+            (trade.session_id,),
+        ).fetchone()
+        if strategy is None:
+            raise RepositoryError("Cannot queue a lot alert without its session.")
+        is_intrabar_stop = strategy["strategy_version"] == "mission04-intrabar-v1"
+        for number in lot_numbers:
+            target = trade.target_price
+            if lot_count == 2 and number == 1 and trade.spot_entry_price is not None:
+                target = float(Decimal(str(trade.spot_entry_price)) + (
+                    Decimal("50") if trade.direction is Direction.LONG else Decimal("-50")
+                ))
+            action = "EXIT" if exit_price is not None else "ENTRY"
+            key = f"{self.worker_lease_name}:lot-alert:{trade.trade_id}:{number}:{action}"
+            stop_loss = (
+                "Opposite HA/DWMA breakout" if is_intrabar_stop
+                else "Two consecutive opposite regular spot candles"
+            )
+            if is_intrabar_stop and lot_count == 2 and number == 2:
+                stop_loss += "; 30-point spot trail after +50"
+            payload = {
+                "trade_id": trade.trade_id, "lot_number": number,
+                "contract": trade.contract.tradingsymbol, "direction": trade.direction.value,
+                "quantity": trade.contract.lot_size, "entry_at": utc_iso(trade.entry_at),
+                "entry_spot": trade.spot_entry_price, "entry_price": trade.entry_price,
+                "target": target, "target_basis": trade.target_basis,
+                "stop_loss": stop_loss,
+            }
+            if exit_price is not None:
+                points = Decimal(str(exit_price)) - Decimal(str(trade.entry_price))
+                if trade.direction is Direction.SHORT:
+                    points = -points
+                payload.update({
+                    "exit_at": utc_iso(occurred_at), "exit_spot": exit_spot,
+                    "exit_price": exit_price, "exit_reason": exit_reason,
+                    "gross_pnl": str(points * trade.contract.lot_size),
+                })
+            self._insert_system_event(connection, SystemEvent(
+                event_id=str(uuid5(NAMESPACE_URL, key)), session_id=trade.session_id,
+                idempotency_key=key, event_type=f"PAPER_LOT_{action}",
+                severity=EventSeverity.INFO, occurred_at=occurred_at, payload=payload,
+            ))
+
+    def trailing_peak(self, trade_id: str) -> TrailingPeak | None:
+        with self.database.connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT spot_price, observed_at FROM mission04_trailing_peaks WHERE trade_id = ?",
+                (trade_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return TrailingPeak(float(row["spot_price"]), parse_utc(row["observed_at"]))
+
+    def record_trailing_peak(
+        self, trade: PaperTrade, *, spot_price: float, observed_at: datetime,
+        lease: WorkerLease,
+    ) -> None:
+        require_aware(observed_at, "observed_at")
+        if not math.isfinite(spot_price) or spot_price <= 0:
+            raise ValueError("Trailing peak must be finite and positive.")
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                "SELECT p.spot_price, p.observed_at, t.status, t.direction "
+                "FROM mission04_trailing_peaks p JOIN paper_trades t ON t.trade_id = p.trade_id "
+                "WHERE p.trade_id = ?",
+                (trade.trade_id,),
+            ).fetchone()
+            if row is None or row["status"] != "OPEN" or row["direction"] != trade.direction.value:
+                raise RepositoryError("An open trade with a verified trailing peak is required.")
+            previous = Decimal(str(row["spot_price"]))
+            current = Decimal(str(spot_price))
+            better = current > previous if trade.direction is Direction.LONG else current < previous
+            if better:
+                if utc_iso(observed_at) < row["observed_at"]:
+                    raise RepositoryError("A trailing peak cannot precede the previous peak.")
+                connection.execute(
+                    "UPDATE mission04_trailing_peaks SET spot_price = ?, observed_at = ? "
+                    "WHERE trade_id = ?",
+                    (spot_price, utc_iso(observed_at), trade.trade_id),
+                )
 
     def mark_trade_recovery_required(
         self,

@@ -246,6 +246,23 @@ def test_2026_legacy_calendar_file_identifies_open_day(tmp_path):
     ) is False
 
 
+def test_operator_confirmed_2027_calendar_is_used_by_trading_day_lookup(tmp_path):
+    source = Path("deploy/calendars/mission04-2027-operator-confirmed.json")
+    (tmp_path / "nse_trading_calendar_2027.json").write_text(
+        source.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    checked_at = datetime(2027, 1, 25, 4, 0, tzinfo=timezone.utc)
+    calendar = TradingCalendar.from_file(tmp_path / "nse_trading_calendar_2027.json")
+    result = calendar.evaluate(date(2027, 1, 25), checked_at=checked_at)
+    assert result.source_classification == "OPERATOR_CONFIRMED_NOT_NSE_VERIFIED"
+    assert is_trading_day(date(2027, 1, 25), calendar_dir=tmp_path, checked_at=checked_at)
+    assert not is_trading_day(date(2027, 1, 26), calendar_dir=tmp_path, checked_at=checked_at)
+    assert not is_trading_day(
+        date(2027, 1, 25), calendar_dir=tmp_path,
+        checked_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+
+
 def test_2026_operator_confirmed_open_day_preserves_calendar_dates_and_provenance():
     artifact = json.loads(
         Path("data/mission04/nse_equity_derivatives_calendar_2026.json").read_text(

@@ -284,8 +284,9 @@ def session_window_from_calendar(
     regular_open_time: time | None = None,
     regular_close_time: time | None = None,
     regular_source_reference: str | None = None,
+    allow_provisional: bool = False,
 ) -> TradingSessionWindow:
-    if getattr(result, "provisional", False):
+    if getattr(result, "provisional", False) and not allow_provisional:
         raise CandleEngineError(
             "A provisional operator-provided calendar cannot define verified trading session hours."
         )

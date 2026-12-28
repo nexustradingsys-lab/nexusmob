@@ -35,8 +35,15 @@ def test_mission05_status_and_daily_activity_use_only_its_own_ledger(tmp_path):
 def test_dashboard_has_independent_navigation_and_safe_activity_text():
     assert 'data-open-screen="mission05-rover"' in JARVIS_HOME_HTML
     assert 'aria-label="Original black panther mask"' in JARVIS_HOME_HTML
+    assert "NIFTY 50 INTRABAR OPTIONS PANTHER" in JARVIS_HOME_HTML
+    assert "NIFTY 50 INTRABAR FUTURES ROVER" in JARVIS_HOME_HTML
     assert "nexus:mission05-open" in JARVIS_HOME_SCRIPT
     assert 'id="mission05-rover-screen"' in MISSION05_UI_HTML
+    assert "MISSION 05 — NIFTY 50 INTRABAR OPTIONS PANTHER" in MISSION05_UI_HTML
+    assert "Buy CE for LONG at rounded spot +100" in MISSION05_UI_HTML
+    assert "PE for SHORT at rounded spot -100" in MISSION05_UI_HTML
+    assert "trails by 30 points after +50" in MISSION05_UI_HTML
+    assert "paper futures lots" not in MISSION05_UI_HTML
     assert "/api/mission05/activity/" in MISSION05_UI_SCRIPT
     assert "event.payload ? '· '+JSON.stringify(event.payload)" in MISSION05_UI_SCRIPT
     assert "node.textContent=text" in MISSION05_UI_SCRIPT

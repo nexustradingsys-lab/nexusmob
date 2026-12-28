@@ -140,3 +140,40 @@ def test_new_live_observation_after_restart_can_be_recorded_in_same_bar(tmp_path
     assert {signal.signal_id for signal in resumed.recent_signals()} == {
         first.signal_id, later.signal_id,
     }
+
+
+def test_schema_seven_history_survives_additive_options_migration(tmp_path):
+    from tests.mission04.conftest import make_entry_event, make_entry_snapshot, make_trade
+
+    class SchemaSeven(Mission05Database):
+        supported_schema_version = 7
+
+    original = SchemaSeven(tmp_path / "mission05.sqlite")
+    repo = Mission05Repository(original)
+    repo.create_session(_session())
+    signal = _signal()
+    repo.persist_evaluation(_evaluation(signal))
+    repo.persist_signal(signal)
+    with original.transaction() as connection:
+        connection.execute(
+            "UPDATE trading_sessions SET state = 'ARMED', auth_epoch = 'legacy', auth_baseline_at = ? "
+            "WHERE session_id = ?", ("2026-12-22T08:30:00.000000Z", signal.session_id),
+        )
+    at = signal.opportunity_at + timedelta(seconds=1)
+    trade = make_trade(
+        session_id=signal.session_id, signal_id=signal.signal_id,
+        trading_date=signal.opportunity_at.date(), entry_at=at,
+    )
+    repo._clock = lambda: at
+    lease = repo.acquire_worker_lease("test", lease_name="mission05", lease_duration=timedelta(minutes=5))
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade), entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    migrated = Mission05Database(original.path)
+    assert migrated.schema_version() == 8
+    assert Mission05Repository(migrated).get_signal(signal.signal_id) == signal
+    assert Mission05Repository(migrated).get_trade(trade.trade_id) == trade
+    with migrated.connection(read_only=True) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM mission05_option_trades").fetchone()[0] == 0
+        assert connection.execute("SELECT mission FROM mission_identity").fetchone()[0] == "mission05"
+    migrated.integrity_check()

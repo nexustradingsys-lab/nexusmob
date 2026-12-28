@@ -43,8 +43,8 @@ The paper-only Mission 04 worker uses an operator-maintained annual trading
 calendar. Calendar verification does not expire after seven days; the operator
 reviews and updates the calendar when needed. Missing, malformed, future-dated,
 wrong-year, out-of-range, and unclassified calendar data still fails closed.
-Quote freshness checks are unchanged. The 2027 calendar must be selected and
-deployed separately before use; see
+Quote freshness checks are unchanged. The operator-confirmed 2027 calendar is
+not independently NSE-verified and must be selected before use; see
 [worker operations](docs/mission04-worker-operations.md).
 
 Mission 04 warms its 15-minute spot Heikin Ashi and DWMA indicators with up to
@@ -60,18 +60,26 @@ opposite qualifying signal exits the position. When the first stop signal
 occurs by 12:45 IST, the paper position reverses atomically at the same
 futures quote; at most two trades are allowed per date. Each new position
 uses two actual contract lots: lot 1 exits at +50 spot points, lot 2 at +100.
-After lot 1 exits, lot 2 has a fixed +50-point spot floor; a later tick at or
-beyond that floor exits it. An opposite stop closes all remaining lots and can
-reverse into two lots by the cutoff, even after the first lot has exited.
+Once spot reaches +50 points, lot 2 trails the best observed spot price by
+30 points; a later tick at or beyond the trailing stop exits it. An opposite
+stop closes all remaining lots and can reverse into two lots by the cutoff,
+even after the first lot has exited.
 Any remaining lots are squared off at 15:00. An unverified intrabar feed gap
 requires recovery; missed ticks are not reconstructed.
 
-Mission 05 is an independent paper-only worker and ledger. It uses the same
-completed setup candle and DWMA crossover, but enters on the first fresh,
-post-authentication NIFTY spot tick strictly beyond that candle's HA high
-(LONG) or low (SHORT), without waiting for the following candle to close.
-Its 100-point spot target, two-opposite-regular-candle stop, square-off, and
-one-trade limit remain unchanged. Missed ticks are never reconstructed.
+Mission 05 is an independent paper-only options worker and ledger using the
+same spot signals, two-lot spot targets, opposite-signal stop, 30-point trail,
+15:00 square-off and single eligible reversal as Mission 04. It buys CE for
+LONG and PE for SHORT; option P&L is always based on the change in premium.
+The strike is the nearest 50-point spot level (25 rounds up), plus 100 for CE
+or minus 100 for PE. The selected expiry is in the next Monday-Sunday week,
+using the supplied expiry dates through 30 March 2027; a missing next-week
+expiry blocks entry. Lot sizes and option identities come from Kite's NFO
+instrument master. Both workers remain market-data-only.
+The operator-approved provisional 2027 calendar is accepted for Mission 05
+paper trading through 30 March 2027; Mission 04 still requires verification.
+Legacy Mission 05 futures history is preserved, but new futures entries are
+disabled. Missed ticks are never reconstructed.
 Both worker services start in standby after a host restart unless manually
 stopped. See [worker operations](docs/mission04-worker-operations.md).
 

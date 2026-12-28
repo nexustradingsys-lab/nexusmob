@@ -52,6 +52,14 @@ class _KiteStatus:
         }
 
 
+def test_mission04_heading_and_strategy_description():
+    assert "MISSION 04 — NIFTY 50 INTRABAR FUTURES ROVER" in MISSION04_UI_HTML
+    assert "two paper futures lots" in MISSION04_UI_HTML
+    assert "trails by 30 points after +50" in MISSION04_UI_HTML
+    assert "one reversal is allowed by 12:45 IST" in MISSION04_UI_HTML
+    assert "square off at 15:00 IST" in MISSION04_UI_HTML
+
+
 def test_status_endpoint_renders_redacted_unavailable_state(tmp_path):
     app = FastAPI()
     app.include_router(router)
@@ -175,6 +183,29 @@ def test_dashboard_calendar_helper_reports_requested_open_and_closed_dates():
     assert confirmed.verification_reason == (
         "Operator explicitly confirmed December 21, 2026 as a market-open day."
     )
+
+
+def test_dashboard_displays_operator_confirmed_2027_calendar(tmp_path, monkeypatch):
+    (tmp_path / "nse_trading_calendar_2027.json").write_text(
+        Path("deploy/calendars/mission04-2027-operator-confirmed.json").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mission04_ui, "_CALENDAR_DIR", tmp_path)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.kite_auth = None
+    app.state.mission04_repository = Mission04Repository(
+        Mission04Database(tmp_path / "mission04-ui.sqlite3")
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        payload = client.get("/api/mission04/status").json()
+    assert payload["calendar"]["year_2027"]["type"] == "OPERATOR_CONFIRMED_NOT_NSE_VERIFIED"
+    assert payload["calendar"]["year_2027"]["status"].startswith(
+        "OPERATOR CONFIRMED NOT NSE VERIFIED"
+    )
+    assert payload["safety"]["provisional_calendar"] is False
 
 
 def test_status_endpoint_without_repository_returns_unavailable():
@@ -664,7 +695,7 @@ __MISSION04_SCRIPT__
     assert "Exit spot referenceUNAVAILABLE" in rendered["first"]["expanded"]
     assert "Exit spot referenceNOT EXITED" in rendered["first"]["expanded"]
     assert "Stop-lossOpposite HA/DWMA breakout" in rendered["first"]["expanded"]
-    assert "Trailing floor (SPOT)25350" in rendered["first"]["expanded"]
+    assert "Trailing stop (SPOT)25350" in rendered["first"]["expanded"]
     assert "UNVERIFIED MONITORING GAP" in rendered["first"]["expanded"]
     assert "UNAVAILABLE <img onerror=alert(1)>" in rendered["first"]["eventText"]
     assert rendered["first"]["unsafeEventHtml"] is False
@@ -681,10 +712,10 @@ __MISSION04_SCRIPT__
 
 
 def test_mission04_ui_is_read_only_and_has_no_trading_controls():
-    assert "MISSION 04 — NIFTY 50 DWMA ROVER" in MISSION04_UI_HTML
+    assert "MISSION 04 — NIFTY 50 INTRABAR FUTURES ROVER" in MISSION04_UI_HTML
     assert "PAPER TRADING ONLY" in MISSION04_UI_HTML
     assert "No live broker orders" in MISSION04_UI_HTML
-    assert "Provisional 2027 calendar" in MISSION04_UI_HTML
+    assert 'id="mission04-calendar-safety"' in MISSION04_UI_HTML
     assert "id=\"mission04-rover-screen\"" in MISSION04_UI_HTML
     assert "fetch('/api/mission04/status'" in MISSION04_UI_SCRIPT
     assert "mission04-calendar-2026" in MISSION04_UI_SCRIPT

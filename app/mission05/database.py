@@ -19,7 +19,7 @@ class Mission05DatabaseError(Mission04DatabaseError):
 
 
 class Mission05Database(Mission04Database):
-    supported_schema_version = 7
+    supported_schema_version = 8
 
     def __init__(self, path: str | Path, *, busy_timeout_ms: int = 5_000) -> None:
         resolved = Path(path).expanduser().resolve()
@@ -72,4 +72,60 @@ class Mission05Database(Mission04Database):
         connection.execute(
             "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
             (1, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_8(connection: sqlite3.Connection) -> None:
+        connection.execute("""
+            CREATE TABLE mission05_option_trades (
+                trade_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES trading_sessions(session_id),
+                trading_date TEXT NOT NULL,
+                signal_id TEXT NOT NULL UNIQUE REFERENCES signals(signal_id),
+                direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                status TEXT NOT NULL CHECK (status IN ('OPEN', 'RECOVERY_REQUIRED', 'CLOSED')),
+                symbol TEXT NOT NULL,
+                instrument_token INTEGER NOT NULL CHECK (instrument_token > 0),
+                expiry TEXT NOT NULL,
+                strike INTEGER NOT NULL CHECK (strike > 0),
+                option_type TEXT NOT NULL CHECK (option_type IN ('CE', 'PE')),
+                lot_size INTEGER NOT NULL CHECK (lot_size > 0),
+                tick_size TEXT NOT NULL,
+                entry_price TEXT NOT NULL,
+                entry_spot TEXT NOT NULL,
+                entry_at TEXT NOT NULL,
+                peak_spot TEXT,
+                peak_at TEXT,
+                latest_price TEXT,
+                latest_price_at TEXT,
+                recovery_reason TEXT,
+                CHECK ((direction = 'LONG' AND option_type = 'CE')
+                    OR (direction = 'SHORT' AND option_type = 'PE')),
+                FOREIGN KEY (session_id, trading_date)
+                    REFERENCES trading_sessions(session_id, trading_date)
+            )
+        """)
+        connection.execute("""
+            CREATE UNIQUE INDEX mission05_option_one_open
+            ON mission05_option_trades(trading_date)
+            WHERE status IN ('OPEN', 'RECOVERY_REQUIRED')
+        """)
+        connection.execute("""
+            CREATE TABLE mission05_option_lots (
+                trade_id TEXT NOT NULL REFERENCES mission05_option_trades(trade_id),
+                lot_number INTEGER NOT NULL CHECK (lot_number IN (1, 2)),
+                exit_price TEXT,
+                exit_spot TEXT,
+                exit_at TEXT,
+                exit_reason TEXT CHECK (exit_reason IN (
+                    'TARGET_50', 'TARGET_100', 'TRAILING_30', 'STOP_LOSS', 'SQUARE_OFF'
+                )),
+                PRIMARY KEY (trade_id, lot_number),
+                CHECK ((exit_price IS NULL AND exit_spot IS NULL AND exit_at IS NULL AND exit_reason IS NULL)
+                    OR (exit_price IS NOT NULL AND exit_at IS NOT NULL AND exit_reason IS NOT NULL))
+            )
+        """)
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (8, _migration_timestamp()),
         )

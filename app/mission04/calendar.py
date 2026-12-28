@@ -40,6 +40,7 @@ class CalendarResult:
     provisional: bool = False
     verification_classification: str | None = None
     verification_reason: str | None = None
+    source_classification: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class _CalendarArtifact:
     closed_dates: frozenset[date]
     special_sessions: Mapping[date, SpecialSession]
     operator_confirmations: Mapping[date, tuple[str, str]]
+    source_classification: str | None
 
 
 class TradingCalendar:
@@ -135,6 +137,7 @@ class TradingCalendar:
                     "special session conflicts with Mission 04's fixed 09:45-15:00 IST schedule",
                     artifact.version,
                     special,
+                    source_classification=artifact.source_classification,
                 )
             return CalendarResult(
                 CalendarStatus.OPEN,
@@ -142,17 +145,20 @@ class TradingCalendar:
                 "verified special session covers Mission 04's fixed operating window",
                 artifact.version,
                 special,
+                source_classification=artifact.source_classification,
             )
 
         if trading_date in artifact.closed_dates:
             return CalendarResult(
                 CalendarStatus.CLOSED, trading_date, "date is explicitly listed as a market closure",
                 artifact.version,
+                source_classification=artifact.source_classification,
             )
         if trading_date.weekday() >= 5:
             return CalendarResult(
                 CalendarStatus.CLOSED, trading_date, "weekend with no verified special session",
                 artifact.version,
+                source_classification=artifact.source_classification,
             )
         if trading_date in artifact.open_dates:
             confirmation = artifact.operator_confirmations.get(trading_date)
@@ -161,6 +167,7 @@ class TradingCalendar:
                 artifact.version,
                 verification_classification=confirmation[0] if confirmation else None,
                 verification_reason=confirmation[1] if confirmation else None,
+                source_classification=artifact.source_classification,
             )
         return self._unverified(
             trading_date,
@@ -235,6 +242,11 @@ def _parse_artifact(raw: object) -> _CalendarArtifact:
     if isinstance(year, bool) or not isinstance(year, int) or year < 1:
         raise ValueError("calendar_year must be a positive integer")
     market_segment = _required_string(raw, "market_segment")
+    source_classification = raw.get("source_classification")
+    if source_classification is not None and (
+        not isinstance(source_classification, str) or not source_classification.strip()
+    ):
+        raise ValueError("source_classification must be a non-empty string when supplied")
     _required_string(raw, "source_description")
     _required_string(raw, "source_reference")
     verified_at = _parse_aware_datetime(raw.get("verified_at"), "verified_at")
@@ -275,6 +287,7 @@ def _parse_artifact(raw: object) -> _CalendarArtifact:
         closed_dates=frozenset(closed_dates),
         special_sessions=special_sessions,
         operator_confirmations=operator_confirmations,
+        source_classification=source_classification,
     )
 
 
@@ -467,23 +480,10 @@ def is_trading_day(
         else Path(__file__).resolve().parents[2] / "data" / "mission04"
     )
     path = base / f"nse_trading_calendar_{trading_date.year}.json"
-    uses_legacy_2026_calendar = False
     if not path.is_file() and trading_date.year == 2026:
         path = base / "nse_equity_derivatives_calendar_2026.json"
-        uses_legacy_2026_calendar = True
-    try:
-        artifact = json.loads(path.read_text(encoding="utf-8"))
-        if uses_legacy_2026_calendar:
-            reference_at = checked_at or datetime.now(timezone.utc)
-            if not isinstance(reference_at, datetime) or not _is_aware(reference_at):
-                return False
-            result = TradingCalendar(artifact).evaluate(trading_date, checked_at=reference_at)
-            return result.status is CalendarStatus.OPEN
-        calendar = _parse_simple_artifact(artifact)
-    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError, ZoneInfoNotFoundError):
+    reference_at = checked_at if checked_at is not None else datetime.now(timezone.utc)
+    if not isinstance(reference_at, datetime) or not _is_aware(reference_at):
         return False
-    if calendar.year != trading_date.year:
-        return False
-    if trading_date.weekday() >= 5:
-        return False
-    return trading_date not in calendar.holidays
+    result = TradingCalendar.from_file(path).evaluate(trading_date, checked_at=reference_at)
+    return result.status is CalendarStatus.OPEN

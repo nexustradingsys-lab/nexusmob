@@ -9,7 +9,7 @@ from typing import Generator
 
 
 DEFAULT_DATABASE_PATH = Path("/var/lib/nexus-mobile/mission04/mission04.sqlite3")
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 
 
 class Mission04DatabaseError(RuntimeError):
@@ -487,6 +487,9 @@ class Mission04Database:
                         version = 8
                     if version == 8 and self.supported_schema_version >= 9:
                         self._apply_migration_9(connection)
+                        version = 9
+                    if version == 9 and self.supported_schema_version >= 10:
+                        self._apply_migration_10(connection)
                     if connection.execute("PRAGMA foreign_key_check").fetchone():
                         raise DatabaseIntegrityError(
                             "Database migration produced foreign-key violations."
@@ -703,6 +706,42 @@ class Mission04Database:
         connection.execute(
             "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
             (9, _migration_timestamp()),
+        )
+
+    @staticmethod
+    def _apply_migration_10(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE mission04_lot_exits_new (
+                trade_id TEXT NOT NULL REFERENCES paper_trades(trade_id),
+                lot_number INTEGER NOT NULL CHECK (lot_number IN (1, 2)),
+                quantity INTEGER NOT NULL CHECK (quantity > 0),
+                exit_price REAL NOT NULL CHECK (exit_price > 0),
+                exit_at TEXT NOT NULL CHECK (substr(exit_at, -1) = 'Z'),
+                reason TEXT NOT NULL CHECK (reason IN (
+                    'TARGET_50', 'TARGET_100', 'TRAILING_50', 'TRAILING_30',
+                    'STOP_LOSS', 'SQUARE_OFF'
+                )),
+                spot_price REAL CHECK (spot_price IS NULL OR spot_price > 0),
+                PRIMARY KEY (trade_id, lot_number)
+            )
+            """
+        )
+        connection.execute("INSERT INTO mission04_lot_exits_new SELECT * FROM mission04_lot_exits")
+        connection.execute("DROP TABLE mission04_lot_exits")
+        connection.execute("ALTER TABLE mission04_lot_exits_new RENAME TO mission04_lot_exits")
+        connection.execute(
+            """
+            CREATE TABLE mission04_trailing_peaks (
+                trade_id TEXT PRIMARY KEY REFERENCES paper_trades(trade_id),
+                spot_price REAL NOT NULL CHECK (spot_price > 0),
+                observed_at TEXT NOT NULL CHECK (substr(observed_at, -1) = 'Z')
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+            (10, _migration_timestamp()),
         )
 
 

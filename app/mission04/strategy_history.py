@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from app.mission04.calendar import CalendarStatus, TradingCalendar
+from app.mission04.calendar import CalendarResult, CalendarStatus, TradingCalendar
 from app.mission04.candle_engine import (
     CandleEngineError,
     CandleNormalizationResult,
@@ -45,6 +45,7 @@ def load_strategy_history(
     requested_at: datetime,
     clock: Callable[[], datetime],
     previous_calendar: TradingCalendar | None = None,
+    allow_provisional: Callable[[CalendarResult], bool] | None = None,
 ) -> StrategyHistory:
     require_aware(requested_at, "requested_at")
     trading_date = session_window.trading_date
@@ -62,7 +63,10 @@ def load_strategy_history(
                 f"Previous-year calendar is required to validate strategy history for {day}."
             )
         result = history_calendar.evaluate(day, checked_at=requested_at)
-        if result.provisional or result.status is CalendarStatus.UNVERIFIED:
+        approved_provisional = bool(
+            result.provisional and allow_provisional and allow_provisional(result)
+        )
+        if (result.provisional and not approved_provisional) or result.status is CalendarStatus.UNVERIFIED:
             raise CandleEngineError(f"Strategy history calendar is unverified for {day}.")
         if result.status is CalendarStatus.CLOSED:
             if result.special_session is not None:
@@ -75,6 +79,7 @@ def load_strategy_history(
             regular_open_time=time(9, 15),
             regular_close_time=time(15, 30),
             regular_source_reference=session_window.source_reference,
+            allow_provisional=approved_provisional,
         )
     windows[trading_date] = session_window
     start_at = datetime.combine(first_date, time(9, 15), _IST)

@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 
@@ -25,6 +26,7 @@ from app.mission04.database import Mission04Database
 from app.mission04.reminder_scheduler import Mission04ReminderScheduler
 from app.mission04.telegram import build_reminder_delivery
 from app.mission04.repository import Mission04Repository
+from app.mission04.models import Mission04LifecycleState
 from app.routes.mission04_ui import router as mission04_ui_router
 from app.mission05.database import Mission05Database, Mission05DatabaseError
 from app.mission05.recovery_scheduler import Mission05RecoveryScheduler
@@ -34,6 +36,22 @@ from app.routes.mobile import router
 
 configure_logging()
 logger = logging.getLogger("nexus_mobile.request")
+
+
+def _workers_armed(app: FastAPI, reference_at) -> bool:
+    trading_date = reference_at.astimezone(ZoneInfo("Asia/Kolkata")).date()
+    armed_states = {
+        Mission04LifecycleState.SESSION_ARMED,
+        Mission04LifecycleState.SCANNING,
+        Mission04LifecycleState.POSITION_OPEN,
+    }
+    for repository in (app.state.mission04_repository, app.state.mission05_repository):
+        if repository is None or not repository.worker_lease_is_active():
+            return False
+        session = repository.dashboard(trading_date).session
+        if session is None or session.lifecycle_state not in armed_states:
+            return False
+    return True
 
 
 @asynccontextmanager
@@ -97,6 +115,7 @@ async def lifespan(app: FastAPI):
             mission04_database,
             auth_status=auth_status,
             delivery=delivery,
+            workers_armed=lambda reference_at: _workers_armed(app, reference_at),
         )
         app.state.mission04_reminder_scheduler = reminder_scheduler
         reminder_scheduler.start()

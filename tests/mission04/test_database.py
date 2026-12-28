@@ -119,6 +119,43 @@ def test_v8_migration_preserves_existing_trade_and_audit(tmp_path):
     assert migrated_repo.lot_exits(trade.trade_id) == ()
 
 
+def test_v9_migration_preserves_historical_trailing_exits(tmp_path):
+    class Version9Database(Mission04Database):
+        supported_schema_version = 9
+
+    from app.mission04.repository import Mission04Repository
+
+    path = tmp_path / "version9.sqlite3"
+    legacy = Version9Database(path)
+    repo = Mission04Repository(legacy, clock=lambda: BASE)
+    arm_session(repo)
+    repo.persist_evaluation(make_evaluation())
+    repo.persist_signal(make_signal())
+    trade = make_trade()
+    lease = repo.acquire_worker_lease("test-owner", lease_duration=timedelta(hours=1))
+    repo.record_paper_entry(
+        trade, entry_event=make_entry_event(trade),
+        entry_snapshot=make_entry_snapshot(trade), lease=lease,
+    )
+    with legacy.transaction() as connection:
+        connection.executemany(
+            "INSERT INTO mission04_lot_exits VALUES (?, ?, ?, 150, "
+            "'2026-12-20T08:30:00Z', ?, 25000)",
+            [
+                (trade.trade_id, 1, trade.contract.lot_size, "TARGET_50"),
+                (trade.trade_id, 2, trade.contract.lot_size, "TRAILING_50"),
+            ],
+        )
+    migrated = Mission04Database(path)
+    migrated.integrity_check()
+    migrated_repo = Mission04Repository(migrated, clock=lambda: BASE)
+    assert migrated_repo.get_trade(trade.trade_id) == trade
+    assert [item.reason for item in migrated_repo.lot_exits(trade.trade_id)] == [
+        "TARGET_50", "TRAILING_50"
+    ]
+    assert migrated_repo.trailing_peak(trade.trade_id) is None
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes are required")
 def test_database_and_sqlite_sidecars_use_private_permissions(tmp_path):
     database = Mission04Database(tmp_path / "mission04" / "mission04.sqlite3")

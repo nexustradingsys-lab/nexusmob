@@ -44,7 +44,7 @@ class Mission04IntrabarWorker(Mission05Worker):
         self._pending_stop = None
         self._pending_target = None
 
-    def _watch_trade_targets(self, trade):
+    def _watch_trade_targets(self, trade, lease):
         if (
             trade is None or trade.state is not TradeState.OPEN
             or trade.quantity != 2 * trade.contract.lot_size
@@ -54,18 +54,37 @@ class Mission04IntrabarWorker(Mission05Worker):
         lots = self.repository.lot_exits(trade.trade_id)
         if lots and (len(lots) != 1 or lots[0].lot_number != 1):
             raise RepositoryError("Open two-lot trade has invalid lot exit records.")
+        stored_peak = self.repository.trailing_peak(trade.trade_id) if lots else None
+        if lots and stored_peak is None:
+            raise RepositoryError("An open trailing position has no verified peak.")
         self._latch.watch_targets(
             trade.direction, trade.spot_entry_price,
-            after=lots[0].exit_at if lots else trade.entry_at,
+            after=trade.entry_at,
             first_lot_exited=bool(lots),
+            initial_peak=(
+                (stored_peak.spot_price, stored_peak.observed_at)
+                if stored_peak is not None else None
+            ),
         )
+        peak = self._latch.target_peak()
+        if lots and peak is not None and (
+            float(peak[0]) != stored_peak.spot_price or peak[1] != stored_peak.observed_at
+        ):
+            self.repository.record_trailing_peak(
+                trade, spot_price=float(peak[0]), observed_at=peak[1], lease=lease,
+            )
 
     def _monitor_position(self, *args, **kwargs):
         pending = self._pending_stop
         target = self._pending_target
         try:
             result = monitor_open_trade(
-                *args, intrabar_stop=pending, target_trigger=target,
+                *args, intrabar_stop=pending,
+                target_trigger=target.quote if target is not None else None,
+                trailing_peak=(
+                    (float(target.peak[0]), target.peak[1])
+                    if target is not None and target.peak is not None else None
+                ),
                 square_off_spot=self._latch.latest_quote(),
                 capture_square_off_spot=True, **kwargs
             )
@@ -153,7 +172,10 @@ class Mission04IntrabarWorker(Mission05Worker):
                 if trade is not None and trade.state is TradeState.OPEN:
                     self._position_stream_gaps = self._latch.state()[1]
                     self._position_auth_epoch = session.auth_epoch
-                    self._watch_trade_targets(trade)
+                    try:
+                        self._watch_trade_targets(trade, lease)
+                    except (RepositoryError, sqlite3.Error, ValueError):
+                        return self._lock_stream_recovery(session, trade, self.clock(), lease)
                     self._setup = None
                     self._setup_bucket = None
                     return session
@@ -166,8 +188,16 @@ class Mission04IntrabarWorker(Mission05Worker):
                     return self._lock_stream_recovery(session, trade, self.clock(), lease)
 
         if trade is not None:
-            self._watch_trade_targets(trade)
-            self._pending_target = self._latch.take_target()
+            try:
+                self._watch_trade_targets(trade, lease)
+                self._pending_target = self._latch.take_target()
+                if self._pending_target is not None and self._pending_target.peak is not None:
+                    peak = self._pending_target.peak
+                    self.repository.record_trailing_peak(
+                        trade, spot_price=float(peak[0]), observed_at=peak[1], lease=lease,
+                    )
+            except (RepositoryError, sqlite3.Error, ValueError):
+                return self._lock_stream_recovery(session, trade, self.clock(), lease)
         now = self.clock()
         local = now.astimezone(_IST)
         bucket = local.replace(minute=(local.minute // 15) * 15, second=0, microsecond=0)
@@ -227,7 +257,13 @@ class Mission04IntrabarWorker(Mission05Worker):
                         "Open trade disappeared.", error_category="persistence", retries=0
                     )
                 return self._lock_stream_recovery(session, current, self.clock(), lease)
-            self._watch_trade_targets(self.repository.get_trade_by_date(session.trading_date))
+            current = self.repository.get_trade_by_date(session.trading_date)
+            try:
+                self._watch_trade_targets(current, lease)
+            except (RepositoryError, sqlite3.Error, ValueError):
+                if current is None:
+                    raise
+                return self._lock_stream_recovery(session, current, self.clock(), lease)
             return result
         return self._update_lifecycle(
             session, Mission04LifecycleState.SCANNING, self.clock(),

@@ -31,6 +31,8 @@ class Mission04RuntimeConfiguration:
 
 def load_runtime_configuration(
     config: Settings | None = None,
+    *,
+    require_contract_metadata: bool = True,
 ) -> Mission04RuntimeConfiguration:
     effective_config = config if config is not None else settings
     request_timeout = getattr(effective_config, "request_timeout_seconds", None)
@@ -49,8 +51,12 @@ def load_runtime_configuration(
         raise Mission04ConfigurationError(
             "The configured Mission 04 calendar artifact is unavailable."
         )
-    contract_metadata_path = Path(_required("MISSION04_CONTRACT_METADATA_PATH"))
-    if not contract_metadata_path.is_file():
+    contract_metadata_value = (
+        _required("MISSION04_CONTRACT_METADATA_PATH") if require_contract_metadata
+        else os.getenv("MISSION04_CONTRACT_METADATA_PATH", "").strip()
+    )
+    contract_metadata_path = Path(contract_metadata_value or ".")
+    if require_contract_metadata and not contract_metadata_path.is_file():
         raise Mission04ConfigurationError(
             "The configured Mission 04 contract metadata file is unavailable."
         )

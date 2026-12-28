@@ -6,8 +6,10 @@ import json
 import sqlite3
 from typing import Any
 
-from app.mission04.models import Signal, utc_iso
-from app.mission04.repository import Mission04Repository, _signal_from_row
+from app.mission04.models import Signal, TradingSession, WorkerLease, utc_iso
+from app.mission04.repository import (
+    ConcurrentUpdateError, InvalidStateTransitionError, Mission04Repository, _signal_from_row,
+)
 from app.mission05.database import Mission05Database
 from app.mission05.entry_engine import STRATEGY_VERSION
 from app.mission05.models import IntrabarSignal
@@ -32,6 +34,39 @@ class Mission05Repository(Mission04Repository):
         return connection.execute(
             "SELECT * FROM scan_evaluations WHERE evaluation_id = ?", values[:1]
         ).fetchone()
+
+    def refresh_entry_authentication(
+        self, session: TradingSession, *, auth_epoch: str, auth_baseline_at: datetime,
+        updated_at: datetime, lease: WorkerLease,
+    ) -> TradingSession:
+        if not auth_epoch.strip():
+            raise ValueError("Authentication epoch is required.")
+        with self.database.transaction() as connection:
+            self._assert_current_lease(connection, lease)
+            row = connection.execute(
+                "SELECT state, version FROM trading_sessions WHERE session_id = ?",
+                (session.session_id,),
+            ).fetchone()
+            if row is None or row["state"] not in ("ARMED", "SCANNING"):
+                raise InvalidStateTransitionError("An armed entry session is required.")
+            if row["version"] != session.version:
+                raise ConcurrentUpdateError("Entry session changed during authentication refresh.")
+            if connection.execute(
+                "SELECT 1 FROM mission05_option_trades WHERE session_id = ? "
+                "UNION ALL SELECT 1 FROM paper_trades WHERE session_id = ? LIMIT 1",
+                (session.session_id, session.session_id),
+            ).fetchone():
+                raise InvalidStateTransitionError("A prior paper trade prevents entry re-arming.")
+            connection.execute(
+                "UPDATE trading_sessions SET auth_epoch = ?, auth_baseline_at = ?, "
+                "updated_at = ?, version = version + 1 WHERE session_id = ? AND version = ?",
+                (auth_epoch, utc_iso(auth_baseline_at), utc_iso(updated_at),
+                 session.session_id, session.version),
+            )
+        refreshed = self.get_session(session.session_id)
+        if refreshed is None:
+            raise ConcurrentUpdateError("Entry session disappeared after authentication refresh.")
+        return refreshed
 
     def _evaluation_matches_signal(self, evaluation: sqlite3.Row, signal: Signal) -> bool:
         return (
