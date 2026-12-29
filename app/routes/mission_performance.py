@@ -2,6 +2,8 @@ from datetime import datetime, time, timezone
 from decimal import Decimal, InvalidOperation
 import logging
 import sqlite3
+import os
+from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -11,6 +13,7 @@ from app.auth.private_client import private_auth_client
 from app.mission04.database import Mission04DatabaseError
 from app.mission04.models import utc_iso
 from app.mission04.repository import RepositoryError
+from app.mission06.core import Mission06Store
 
 
 router = APIRouter(prefix="/api/mission-performance", tags=["mission performance"])
@@ -106,8 +109,39 @@ def _historical_performance(repository, mission: Literal["04", "05"], now: datet
     return {"gross_pnl": str(total), "closed_lots": closed_lots, "before_date": today.isoformat()}
 
 
+def _mission06_historical_performance(store: Mission06Store, now: datetime):
+    today = now.astimezone(IST).date()
+    cutoff = datetime.combine(today, time.min, tzinfo=IST)
+    total = Decimal("0")
+    closed_lifecycles = 0
+    for position in store.load_positions():
+        if position.closed_at is None or position.closed_at >= cutoff:
+            continue
+        if position.entry_at.astimezone(IST).date() >= today:
+            continue
+        total += position.gross_pnl
+        closed_lifecycles += 1
+    return {
+        "gross_pnl": str(total),
+        "closed_lots": closed_lifecycles,
+        "before_date": today.isoformat(),
+    }
+
+
 @router.get("/{mission}", dependencies=[Depends(private_auth_client)])
-def historical_performance(mission: Literal["04", "05"], request: Request):
+def historical_performance(mission: Literal["04", "05", "06"], request: Request):
+    if mission == "06":
+        path = Path(os.getenv(
+            "MISSION06_DATABASE_PATH",
+            "data/mission06/mission06.sqlite3",
+        ))
+        try:
+            return _mission06_historical_performance(Mission06Store(path), datetime.now(timezone.utc))
+        except (sqlite3.Error, OSError, ValueError, TypeError, InvalidOperation) as exc:
+            logger.warning("mission06_historical_pnl_unavailable category=%s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503, detail="Mission 06 historical P&L is unavailable."
+            ) from exc
     repository = getattr(request.app.state, f"mission{mission}_repository", None)
     if repository is None:
         raise HTTPException(status_code=503, detail=f"Mission {mission} historical P&L is unavailable.")

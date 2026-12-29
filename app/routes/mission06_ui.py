@@ -1,0 +1,144 @@
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+import os
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from app.auth.private_client import private_auth_client
+from app.mission06.core import Mission06PaperEngine, Mission06Store, scan_setups
+
+
+router = APIRouter(prefix="/api/mission06", tags=["mission06 dashboard"])
+_STORE = Mission06Store(Path(os.getenv("MISSION06_DATABASE_PATH", "data/mission06/mission06.sqlite3")))
+_ENGINE = Mission06PaperEngine(_STORE)
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _kite(request: Request):
+    auth = getattr(request.app.state, "kite_auth", None)
+    if auth is None:
+        raise HTTPException(status_code=503, detail="Kite authentication unavailable.")
+    try:
+        return auth.create_kite_client(verify_profile=True)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Kite authentication unavailable.") from None
+
+
+@router.get("/status", dependencies=[Depends(private_auth_client)])
+def status():
+    positions = _STORE.load_positions()
+    open_positions = [p for p in positions if p.closed_at is None]
+    today = datetime.now(timezone.utc).astimezone(IST).date()
+    selected = _STORE.selection(today)
+    return {
+        "paper_mode": "PAPER TRADING ONLY",
+        "selected_count": len(selected),
+        "open_positions": len(open_positions),
+        "worker_lease_active": _STORE.lease_active("mission06", datetime.now(timezone.utc)),
+        "recovery_required": _STORE.recovery_required(today),
+        "positions": [{
+            "symbol": p.symbol, "direction": p.direction,
+            "entry_spot": str(p.entry_spot), "execution_price": str(p.execution_price),
+            "slippage_pct": str(p.slippage_pct), "quantity": p.quantity,
+            "remaining": p.remaining, "multiplier": str(p.multiplier),
+            "target1": str(p.target1), "target2": str(p.target2),
+            "gross_pnl": str(p.gross_pnl), "net_pnl": str(p.net_pnl),
+            "setup_at": p.setup.setup_at.isoformat(), "setup_open": p.setup.setup_open,
+            "setup_high": p.setup.setup_high, "setup_low": p.setup.setup_low,
+            "setup_close": p.setup.setup_close, "ha_open": p.setup.ha_open,
+            "ha_high": p.setup.ha_high, "ha_low": p.setup.ha_low,
+            "ha_close": p.setup.ha_close, "dwma": p.setup.dwma,
+            "trigger": p.setup.trigger, "target1_hit": p.target1_hit,
+            "target2_hit": p.target2_hit, "ha_stop_used": p.ha_stop_used,
+            "reversal_used": p.reversal_used, "reversed": p.reversed,
+            "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+            "exit_reason": p.exit_reason, "charges": "100",
+        } for p in open_positions],
+        "recent_events": _STORE.recent_events(20),
+    }
+
+
+@router.post("/scan", dependencies=[Depends(private_auth_client)])
+def scan(request: Request):
+    kite = _kite(request)
+    setups, failures = scan_setups(kite, datetime.now(timezone.utc))
+    _ENGINE.arm_setups(setups)
+    return {"setups": len(setups), "failures": len(failures), "failure_symbols": sorted(failures)}
+
+
+@router.post("/tick", dependencies=[Depends(private_auth_client)])
+def tick(request: Request, symbol: str, price: float, timestamp: datetime):
+    kite = _kite(request)
+    position = _ENGINE.process_tick(
+        kite, symbol.upper(), Decimal(str(price)), timestamp,
+        received_at=datetime.now(timezone.utc),
+    )
+    return {"entered": position is not None, "position": status()["positions"]}
+
+
+@router.get("/activity/days", dependencies=[Depends(private_auth_client)])
+def activity_days():
+    with _STORE._connection() as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT substr(occurred_at,1,10) AS day FROM mission06_events "
+            "UNION SELECT DISTINCT trading_date FROM mission06_selection "
+            "ORDER BY day DESC"
+        ).fetchall()
+    return {"days": [r["day"] for r in rows], "has_more": False}
+
+
+@router.get("/activity/{activity_date}", dependencies=[Depends(private_auth_client)])
+def activity_day(activity_date: str):
+    with _STORE._connection() as connection:
+        rows = connection.execute(
+            "SELECT * FROM mission06_events WHERE substr(occurred_at,1,10)=? ORDER BY event_id DESC",
+            (activity_date,),
+        ).fetchall()
+        positions = connection.execute(
+            "SELECT * FROM mission06_positions WHERE substr(entry_at,1,10)=?",
+            (activity_date,),
+        ).fetchall()
+    return {"date": activity_date, "trades": [dict(r) for r in positions], "events": [dict(r) for r in rows]}
+
+
+MISSION06_STYLES = """
+.mission06-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.mission06-card{padding:16px;border:1px solid rgba(97,223,255,.25);border-radius:12px;background:#091724}.mission06-card h3{margin:0 0 10px;color:#62e5ff;letter-spacing:.12em}.mission06-kpi{display:flex;justify-content:space-between;gap:12px;margin:7px 0}.mission06-events{max-height:420px;overflow:auto}.mission06-event{padding:10px;border-bottom:1px solid #b2eafa18}.mission06-muted{color:#91a9b8}.mission06-warning{color:#ffd27a}
+@media(max-width:720px){.mission06-grid{grid-template-columns:1fr}}
+"""
+
+MISSION06_UI_HTML = """
+<main id="mission06-falcon-screen" class="workspace" hidden>
+  <div class="workspace-top"><button class="nexus-button" type="button" data-home>← HOME</button><div><h1 class="workspace-title">MISSION 06 — STOCKS FALCON</h1><p class="workspace-description">210 NSE stocks, first five live breakouts, independent ₹20K paper allocations.</p></div></div>
+  <div class="workspace-content">
+    <section class="panel"><h2>Trading</h2><div id="mission06-status" class="status">Loading...</div><div id="mission06-positions" class="mission06-grid"></div></section>
+    <section class="panel"><h2>Activity</h2><h3>Recent paper trading events</h3><div id="mission06-days" class="mission06-grid"></div><div id="mission06-day-summary"></div><div id="mission06-events" class="mission06-events"></div></section>
+  </div>
+</main>
+"""
+
+MISSION06_UI_SCRIPT = """
+(()=>{
+ const byId=id=>document.getElementById(id);
+ const esc=value=>String(value??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
+ async function day(value){
+  const r=await fetch('/api/mission06/activity/'+encodeURIComponent(value),{cache:'no-store'});
+  const d=await r.json(); const trades=d.trades||[];
+  byId('mission06-day-summary').innerHTML='<article class="mission06-card"><h3>'+esc(value)+' summary</h3><div class="mission06-kpi"><span>Trades</span><strong>'+trades.length+'</strong></div><div class="mission06-kpi"><span>Gross P&L</span><strong>'+trades.reduce((n,t)=>n+Number(t.gross_pnl||0),0).toFixed(2)+'</strong></div><div class="mission06-kpi"><span>Net P&L</span><strong>'+trades.reduce((n,t)=>n+Number(t.net_pnl||0),0).toFixed(2)+'</strong></div></article>';
+  byId('mission06-events').innerHTML=(d.events||[]).map(e=>'<div class="mission06-event"><strong>'+esc(e.event_type)+'</strong> · '+esc(e.symbol)+' · '+esc(e.occurred_at)+'<div class="mission06-muted">'+esc(e.payload_json)+'</div></div>').join('');
+ }
+ async function load(){
+  try{
+   const r=await fetch('/api/mission06/status',{cache:'no-store'}); const d=await r.json();
+   byId('mission06-status').textContent='PAPER TRADING ONLY · '+d.selected_count+' selected · '+d.open_positions+' open · worker lease '+(d.worker_lease_active?'ACTIVE':'UNVERIFIED')+(d.recovery_required?' · RECOVERY REQUIRED':'');
+   byId('mission06-positions').innerHTML=d.positions.map(p=>'<article class="mission06-card"><h3>'+esc(p.symbol)+' · '+esc(p.direction)+'</h3><div class="mission06-kpi"><span>Setup / trigger</span><strong>'+esc(p.setup_at)+' / '+esc(p.trigger)+'</strong></div><div class="mission06-kpi"><span>Entry spot reference</span><strong>₹'+esc(p.entry_spot)+'</strong></div><div class="mission06-kpi"><span>Simulated market execution</span><strong>₹'+esc(p.execution_price)+'</strong></div><div class="mission06-kpi"><span>Slippage</span><strong>'+esc(p.slippage_pct)+'%</strong></div><div class="mission06-kpi"><span>Quantity / remaining</span><strong>'+esc(p.quantity)+' / '+esc(p.remaining)+'</strong></div><div class="mission06-kpi"><span>Allocation / multiplier</span><strong>₹20,000 / '+esc(p.multiplier)+'×</strong></div><div class="mission06-kpi"><span>Target 1 / 2</span><strong>'+esc(p.target1)+' / '+esc(p.target2)+'</strong></div><div class="mission06-kpi"><span>Gross / net P&L</span><strong>'+esc(p.gross_pnl)+' / '+esc(p.net_pnl)+' </strong></div><div class="mission06-kpi"><span>Charges</span><strong>₹'+esc(p.charges)+' lifecycle</strong></div></article>').join('');
+   byId('mission06-events').innerHTML=d.recent_events.map(e=>'<div class="mission06-event"><strong>'+esc(e.event_type)+'</strong> · '+esc(e.symbol)+' · '+esc(e.occurred_at)+'<div class="mission06-muted">'+esc(e.payload_json)+'</div></div>').join('');
+   const dr=await fetch('/api/mission06/activity/days',{cache:'no-store'}); const dd=await dr.json();
+   byId('mission06-days').innerHTML=(dd.days||[]).map(v=>'<button type="button" class="nexus-button" data-mission06-day="'+esc(v)+'">'+esc(v)+'</button>').join('');
+   byId('mission06-days').querySelectorAll('[data-mission06-day]').forEach(b=>b.addEventListener('click',()=>day(b.dataset.mission06Day)));
+  }catch(e){byId('mission06-status').textContent='Mission 06 status unavailable.';}
+ }
+ window.addEventListener('nexus:mission06-open',load); load();
+})();
+"""

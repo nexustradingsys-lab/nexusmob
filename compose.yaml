@@ -14,6 +14,7 @@ services:
       STAGE1_ARCHIVE_PATH: /var/lib/nexus-mobile/stage1/runs
       MOBILE_AUTH_SESSION_PATH: /var/lib/nexus-mobile/auth/zerodha_session.json
       ANALYSIS_RUNS_PATH: /var/lib/nexus-mobile/analysis/runs
+      MISSION06_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission06/mission06.sqlite3
     secrets:
       - kite_api_key
       - kite_api_secret
@@ -32,6 +33,34 @@ services:
       - ALL
     healthcheck:
       test: ["CMD", "python", "-c", "import os; from urllib.request import urlopen; urlopen('http://127.0.0.1:'+os.getenv('PORT','8000')+'/mobile', timeout=3).read(1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+  mission06-paper-worker:
+    image: nexus-mobile:local
+    container_name: nexus-mobile-mission06-paper-worker
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MISSION06_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission06/mission06.sqlite3
+      ANALYSIS_RUNS_PATH: /var/lib/nexus-mobile/analysis/runs
+    command: ["python", "-m", "app.mission06", "worker"]
+    working_dir: /opt/nexus-mobile
+    volumes:
+      - kite-auth:/var/lib/nexus-mobile/auth
+      - analysis-runs:/var/lib/nexus-mobile/analysis/runs
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sqlite3,sys; p=os.getenv('MISSION06_DATABASE_PATH'); c=sqlite3.connect(p); n=c.execute(\"SELECT count(*) FROM mission06_worker_leases WHERE lease_name='mission06' AND released_at IS NULL\").fetchone()[0]; sys.exit(0 if n else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3

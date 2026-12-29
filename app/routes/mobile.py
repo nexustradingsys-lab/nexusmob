@@ -1,8 +1,9 @@
 import os
+from pathlib import Path
 from typing import List, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, FileResponse
 from pydantic import BaseModel
 
 from app.acquisition.kite import ZerodhaMarketDataProvider
@@ -27,11 +28,13 @@ from app.routes.mission04_ui import (
     MISSION04_UI_SCRIPT,
 )
 from app.routes.mission05_ui import MISSION05_STYLES, MISSION05_UI_HTML, MISSION05_UI_SCRIPT
+from app.routes.mission06_ui import MISSION06_STYLES, MISSION06_UI_HTML, MISSION06_UI_SCRIPT, router as mission06_router
 from app.routes.mission_performance import router as mission_performance_router
 from app.security import safe_error
 
 router = APIRouter()
 router.include_router(mission_performance_router)
+router.include_router(mission06_router)
 
 
 class Stage2Request(BaseModel):
@@ -94,6 +97,14 @@ def _auth_session(request: Request) -> KiteAuthSession:
 @router.get("/mobile", response_class=HTMLResponse)
 def mobile_ui():
     return HTMLResponse(content=MOBILE_HTML)
+
+
+@router.get("/static/mission06-phoenix.png")
+def mission06_phoenix():
+    path = Path(__file__).resolve().parents[2] / "app" / "static" / "mission06-phoenix.png"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Mission 06 phoenix icon is unavailable.")
+    return FileResponse(path, media_type="image/png")
 
 
 @router.post("/mobile/stage0/raw")
@@ -204,7 +215,7 @@ MOBILE_HTML = (
     "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
     "<meta name=\"theme-color\" content=\"#050b14\"><title>Nexus · Trading Intelligence</title>"
-    f"<style>{JARVIS_STYLES}{MISSION04_STYLES}{MISSION05_STYLES}</style></head>"
+    f"<style>{JARVIS_STYLES}{MISSION04_STYLES}{MISSION05_STYLES}{MISSION06_STYLES}</style></head>"
     + JARVIS_HOME_HTML
     + """
 <main id="stage-screen" class="workspace" hidden>
@@ -248,12 +259,14 @@ MOBILE_HTML = (
 """
     + MISSION04_UI_HTML
     + MISSION05_UI_HTML
+    + MISSION06_UI_HTML
     + """
 <footer class="nexus-footer">NEXUS · TRADING INTELLIGENCE</footer>
 <script>"""
     + JARVIS_HOME_SCRIPT
     + MISSION04_UI_SCRIPT
     + MISSION05_UI_SCRIPT
+    + MISSION06_UI_SCRIPT
     + """</script>
 <script>
 function formatAnalysisIst(value){if(typeof value!=='string'||!/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$/i.test(value))return value;const date=new Date(value);return Number.isNaN(date.getTime())?value:new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'}).format(date)+' IST';}

@@ -39,6 +39,7 @@ def test_mobile_page_has_authenticated_home_and_preserves_existing_workflows():
         "MISSION PERFORMANCE · HISTORICAL",
         'id="telemetry-mission04"',
         'id="telemetry-mission05"',
+        'id="telemetry-mission06"',
         "through yesterday IST",
         "Mission 05 includes legacy futures trades",
         "DATA UNAVAILABLE",
@@ -120,6 +121,7 @@ global.fetch=async (url,options={})=>{
   if(url==='/auth/zerodha/logout') {authState={authenticated:false,session_valid:false};return {ok:true,json:async()=>({status:'logout'})};}
   if(url==='/api/mission-performance/04') return {ok:true,json:async()=>({gross_pnl:'12345.50'})};
   if(url==='/api/mission-performance/05') return failMission05 ? {ok:false} : {ok:true,json:async()=>({gross_pnl:'-750.25'})};
+  if(url==='/api/mission-performance/06') return {ok:true,json:async()=>({gross_pnl:'2500.00'})};
   throw new Error('unexpected request: '+url);
 };
 __HOME_SCRIPT__
@@ -131,7 +133,7 @@ __HOME_SCRIPT__
   authState={authenticated:true,session_valid:true};
   documentListeners.visibilitychange();
   await new Promise(resolve=>setTimeout(resolve,0));
-  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,mission04:document.getElementById('telemetry-mission04').textContent,mission05:document.getElementById('telemetry-mission05').textContent,profit:document.getElementById('telemetry-mission04').classList.contains('profit'),loss:document.getElementById('telemetry-mission05').classList.contains('loss')};
+  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,mission04:document.getElementById('telemetry-mission04').textContent,mission05:document.getElementById('telemetry-mission05').textContent,mission06:document.getElementById('telemetry-mission06').textContent,profit:document.getElementById('telemetry-mission04').classList.contains('profit'),loss:document.getElementById('telemetry-mission05').classList.contains('loss')};
   failMission05=true;
   documentListeners.visibilitychange();
   await new Promise(resolve=>setTimeout(resolve,0));
@@ -164,6 +166,7 @@ __HOME_SCRIPT__
     assert result_data["connected"]["missionsHidden"] is False
     assert result_data["connected"]["mission04"] == "+₹12,345.50"
     assert result_data["connected"]["mission05"] == "-₹750.25"
+    assert result_data["connected"]["mission06"] == "+₹2,500.00"
     assert result_data["connected"]["profit"] is True
     assert result_data["connected"]["loss"] is True
     assert result_data["partialFailure"] == {

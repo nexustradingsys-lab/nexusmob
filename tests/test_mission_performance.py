@@ -11,6 +11,7 @@ from app.mission04.repository import Mission04Repository
 from app.mission05.database import Mission05Database
 from app.mission05.repository import Mission05Repository
 from app.routes import mission_performance
+from app.mission06.core import Mission06Store
 from app.routes.mobile import router as mobile_router
 from tests.mission04.conftest import make_trade
 
@@ -187,3 +188,32 @@ def test_incomplete_option_trade_is_unavailable(tmp_path, monkeypatch):
     app.state.mission05_repository = repo
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert client.get("/api/mission-performance/05").status_code == 503
+
+
+def test_mission06_historical_gross_excludes_today_and_open_positions(tmp_path):
+    store = Mission06Store(tmp_path / "mission06.sqlite3")
+    now = datetime(2026, 12, 29, 4, tzinfo=timezone.utc)
+    from app.mission06.core import Position, Setup
+    setup = Setup(
+        symbol="TCS", direction="LONG", setup_at=now,
+        setup_open=100, setup_high=101, setup_low=99, setup_close=100,
+        ha_open=100, ha_high=101, ha_low=99, ha_close=100,
+        dwma=99, trigger=101, instrument_token=123,
+    )
+    for index, (entry, closed, gross) in enumerate((
+        (datetime(2026, 12, 27, 4, tzinfo=timezone.utc), datetime(2026, 12, 27, 9, tzinfo=timezone.utc), Decimal("500")),
+        (datetime(2026, 12, 28, 4, tzinfo=timezone.utc), datetime(2026, 12, 28, 9, tzinfo=timezone.utc), Decimal("-200")),
+        (datetime(2026, 12, 29, 4, tzinfo=timezone.utc), datetime(2026, 12, 29, 9, tzinfo=timezone.utc), Decimal("999")),
+    ), 1):
+        position = Position(
+            symbol=f"TCS-{index}", direction="LONG", setup=setup,
+            entry_spot=Decimal("100"), execution_price=Decimal("100"),
+            slippage_pct=Decimal("0"), quantity=1, remaining=0,
+            multiplier=Decimal("5"), target1=Decimal("100"), target2=Decimal("101"),
+            entry_at=entry, closed_at=closed, gross_pnl=gross,
+            lifecycle_id=f"test-{index}",
+        )
+        store.save_position(position)
+    assert mission_performance._mission06_historical_performance(store, now) == {
+        "gross_pnl": "300", "closed_lots": 2, "before_date": "2026-12-29",
+    }
