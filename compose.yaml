@@ -47,11 +47,15 @@ services:
     environment:
       MISSION06_DATABASE_PATH: /var/lib/nexus-mobile/analysis/runs/mission06/mission06.sqlite3
       ANALYSIS_RUNS_PATH: /var/lib/nexus-mobile/analysis/runs
+      MOBILE_AUTH_SESSION_PATH: /var/lib/nexus-mobile/auth/zerodha_session.json
     command: ["python", "-m", "app.mission06", "worker"]
     working_dir: /opt/nexus-mobile
     volumes:
       - kite-auth:/var/lib/nexus-mobile/auth
       - analysis-runs:/var/lib/nexus-mobile/analysis/runs
+    secrets:
+      - kite_api_key
+      - kite_api_secret
     read_only: true
     tmpfs:
       - /tmp:size=32m,mode=1777

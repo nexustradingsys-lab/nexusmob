@@ -11,7 +11,10 @@ from app.mission06.core import Mission06PaperEngine, Mission06Store, scan_setups
 
 
 router = APIRouter(prefix="/api/mission06", tags=["mission06 dashboard"])
-_STORE = Mission06Store(Path(os.getenv("MISSION06_DATABASE_PATH", "data/mission06/mission06.sqlite3")))
+_STORE = Mission06Store(Path(os.getenv(
+    "MISSION06_DATABASE_PATH",
+    "/var/lib/nexus-mobile/analysis/runs/mission06/mission06.sqlite3",
+)))
 _ENGINE = Mission06PaperEngine(_STORE)
 IST = ZoneInfo("Asia/Kolkata")
 
