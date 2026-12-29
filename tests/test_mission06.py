@@ -76,6 +76,12 @@ def test_mission06_status_and_ui_have_trading_activity_and_slippage():
     assert response.status_code == 200
     assert response.json()["paper_mode"] == "PAPER TRADING ONLY"
     assert "MISSION 06 — STOCKS FALCON" in MISSION06_UI_HTML
+    assert "<h2>Status</h2>" in MISSION06_UI_HTML
+    assert 'id="mission06-engine-status"' in MISSION06_UI_HTML
+    assert 'id="mission06-worker-lease"' in MISSION06_UI_HTML
+    assert 'id="mission06-kite-status"' in MISSION06_UI_HTML
+    assert 'id="mission06-entry-cutoff"' in MISSION06_UI_HTML
+    assert 'id="mission06-last-heartbeat"' in MISSION06_UI_HTML
     assert "Entry spot reference" in MISSION06_UI_SCRIPT
     assert "Simulated market execution" in MISSION06_UI_SCRIPT
     assert "Slippage" in MISSION06_UI_SCRIPT

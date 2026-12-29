@@ -40,6 +40,12 @@ class Mission06Worker:
                     {"category": detail, "paper_only": True},
                 )
             )
+        self.engine.store.add_event(
+            __import__("app.mission06.core", fromlist=["PaperEvent"]).PaperEvent(
+                now, "SCAN_COMPLETE", "SYSTEM", None,
+                {"setup_count": len(setups), "failure_count": len(failures), "paper_only": True},
+            )
+        )
         return len(setups), len(failures)
 
     def scan_opposite(self, kite, now: datetime | None = None) -> tuple[int, int]:
@@ -70,10 +76,14 @@ class Mission06Worker:
                 timestamp = tick.get("timestamp") or self.clock()
                 if isinstance(timestamp, datetime):
                     timestamp = timestamp.astimezone(timezone.utc)
-                self.engine.process_tick(
+                position = self.engine.process_tick(
                     kite, symbol, Decimal(str(price)), timestamp,
                     received_at=self.clock(),
                 )
+                if position is not None:
+                    self.engine.store.set_lifecycle(
+                        "POSITION_OPEN", self.clock(), "Paper position entered.",
+                    )
                 self.engine.monitor(symbol, Decimal(str(price)), self.clock())
 
         ticker.on_ticks = on_ticks
@@ -99,10 +109,12 @@ class Mission06Worker:
             self.engine.store.heartbeat(self.lease_name, self.owner_id, now)
             local = now.astimezone(IST)
             if local.time() < time(9, 30):
+                self.engine.store.set_lifecycle("WAITING", now, "Waiting for 09:30 setup scan.")
                 stop.wait(1)
                 continue
             if local.time() >= time(15):
                 self.square_off(kite, now)
+                self.engine.store.set_lifecycle("DAY_COMPLETE", now, "15:00 square-off complete.")
                 trading_date = local.date()
                 while True:
                     now = self.clock()
@@ -116,6 +128,7 @@ class Mission06Worker:
                 continue
             bucket = local.replace(minute=(local.minute // 15) * 15, second=0, microsecond=0)
             if not scanned:
+                self.engine.store.set_lifecycle("SCANNING", now, "Running 09:30 setup scan.")
                 self.scan(kite, now)
                 try:
                     self.engine.restore(local.date())
@@ -129,6 +142,14 @@ class Mission06Worker:
                     self.engine.store.release(self.lease_name, self.owner_id, self.clock())
                     return
                 self.start_ticker(kite, kite.api_key, kite.access_token)
+                open_positions = [
+                    p for p in self.engine.positions.values() if p.closed_at is None
+                ]
+                self.engine.store.set_lifecycle(
+                    "POSITION_OPEN" if open_positions else "MONITORING",
+                    now,
+                    "Open position monitoring." if open_positions else "Monitoring live breakouts.",
+                )
                 scanned = True
                 refreshed_bucket = bucket
             elif bucket != refreshed_bucket and local.second < 2:

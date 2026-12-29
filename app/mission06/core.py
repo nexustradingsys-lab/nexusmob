@@ -182,6 +182,12 @@ class Mission06Store:
                     occurred_at TEXT NOT NULL,
                     resolved_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS mission06_worker_state (
+                    state_key TEXT PRIMARY KEY,
+                    lifecycle_state TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    reason TEXT
+                );
                 """
             )
 
@@ -311,6 +317,31 @@ class Mission06Store:
                 (lease_name,),
             ).fetchone()
         return bool(row and row["released_at"] is None and datetime.fromisoformat(row["expires_at"]) > now)
+
+    def lease_info(self, lease_name: str) -> dict | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT owner_id,heartbeat_at,expires_at,released_at "
+                "FROM mission06_worker_leases WHERE lease_name=?",
+                (lease_name,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def set_lifecycle(self, state: str, at: datetime, reason: str | None = None) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO mission06_worker_state "
+                "(state_key,lifecycle_state,updated_at,reason) VALUES('worker',?,?,?)",
+                (state, at.isoformat(), reason),
+            )
+
+    def lifecycle(self) -> dict | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT lifecycle_state,updated_at,reason FROM mission06_worker_state "
+                "WHERE state_key='worker'"
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def acquire_lease(self, lease_name: str, owner_id: str, now: datetime, duration_seconds: int = 300) -> bool:
         expires = now.timestamp() + duration_seconds
