@@ -103,8 +103,17 @@ class Mission06Worker:
                 continue
             if local.time() >= time(15):
                 self.square_off(kite, now)
-                self.engine.store.release(self.lease_name, self.owner_id, self.clock())
-                return
+                trading_date = local.date()
+                while True:
+                    now = self.clock()
+                    local = now.astimezone(IST)
+                    self.engine.store.heartbeat(self.lease_name, self.owner_id, now)
+                    if local.date() > trading_date:
+                        scanned = False
+                        refreshed_bucket = None
+                        break
+                    stop.wait(1)
+                continue
             bucket = local.replace(minute=(local.minute // 15) * 15, second=0, microsecond=0)
             if not scanned:
                 self.scan(kite, now)

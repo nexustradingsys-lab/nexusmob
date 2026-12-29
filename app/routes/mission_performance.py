@@ -133,7 +133,7 @@ def historical_performance(mission: Literal["04", "05", "06"], request: Request)
     if mission == "06":
         path = Path(os.getenv(
             "MISSION06_DATABASE_PATH",
-            "data/mission06/mission06.sqlite3",
+            "/var/lib/nexus-mobile/analysis/runs/mission06/mission06.sqlite3",
         ))
         try:
             return _mission06_historical_performance(Mission06Store(path), datetime.now(timezone.utc))
