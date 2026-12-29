@@ -64,13 +64,13 @@ class Mission04Reminder:
             return False
         if result.provisional:
             message = (
-                f"Mission 04 power-up reminder: {trading_date.isoformat()} is classified "
+                f"NEXUS power-up reminder: {trading_date.isoformat()} is classified "
                 f"{result.status.value.lower()} by a provisional calendar; trading "
                 "eligibility is unconfirmed."
             )
         elif result.status is CalendarStatus.OPEN and result.verification_classification:
             message = (
-                f"Mission 04 power-up reminder: {trading_date.isoformat()} is open by "
+                f"NEXUS power-up reminder: {trading_date.isoformat()} is open by "
                 f"operator confirmation ({result.verification_classification}): "
                 f"{result.verification_reason}"
             )
@@ -79,16 +79,16 @@ class Mission04Reminder:
             and result.source_classification == "OPERATOR_CONFIRMED_NOT_NSE_VERIFIED"
         ):
             message = (
-                f"Mission 04 power-up reminder: {trading_date.isoformat()} is open "
+                f"NEXUS power-up reminder: {trading_date.isoformat()} is open "
                 "according to the operator-confirmed calendar; it is not independently NSE-verified."
             )
         elif result.status is CalendarStatus.OPEN:
-            message = f"Mission 04 power-up reminder: market session is open for {trading_date.isoformat()}."
+            message = f"NEXUS power-up reminder: market session is open for {trading_date.isoformat()}."
         elif result.status is CalendarStatus.CLOSED:
-            message = f"Mission 04 power-up reminder: market is closed for {trading_date.isoformat()}."
+            message = f"NEXUS power-up reminder: market is closed for {trading_date.isoformat()}."
         else:
             message = (
-                f"Mission 04 power-up reminder: calendar validation required for "
+                f"NEXUS power-up reminder: calendar validation required for "
                 f"{trading_date.isoformat()}."
             )
         if authenticated is True:

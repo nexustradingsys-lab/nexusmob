@@ -36,8 +36,11 @@ def test_mobile_page_has_authenticated_home_and_preserves_existing_workflows():
         'NIFTY 50 Intrabar Futures Rover emblem',
         'id="mission04-rover-screen"',
         'id="daily-screen"',
-        'id="telemetry-nifty"',
-        'id="telemetry-banknifty"',
+        "MISSION PERFORMANCE · HISTORICAL",
+        'id="telemetry-mission04"',
+        'id="telemetry-mission05"',
+        "through yesterday IST",
+        "Mission 05 includes legacy futures trades",
         "DATA UNAVAILABLE",
         'id="stage-screen"',
         'id="scanner-screen"',
@@ -59,11 +62,12 @@ def test_mobile_page_has_authenticated_home_and_preserves_existing_workflows():
     assert "kite_api_secret" not in html
     assert "access_token" not in html
     assert "request_token" not in html
+    assert "MARKET INTELLIGENCE · SERVER-CACHED" not in html
     assert "ZERODHA LINK // LIVE" in html
     assert "state.authenticated===true && state.session_valid===true" in html
 
 
-def test_home_auth_navigation_and_cached_telemetry_state_machine():
+def test_home_auth_navigation_and_historical_performance_state_machine():
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise the embedded home-screen state machine.")
@@ -75,13 +79,14 @@ const windowListeners = {};
 const documentListeners = {};
 const requests = [];
 let authState = {authenticated:false,session_valid:false};
+let failMission05 = false;
 class Element {
   constructor(id) {
     this.id=id; this.listeners={}; this.hidden=false; this.textContent=id.startsWith('telemetry-')?'DATA UNAVAILABLE':''; this.disabled=false;
     this.dataset={}; this.attributes={}; this.classes=new Set();
     this.classList={
       add:name=>this.classes.add(name),
-      remove:name=>this.classes.delete(name),
+      remove:(...names)=>names.forEach(name=>this.classes.delete(name)),
       toggle:(name,force)=>{if(force===undefined) force=!this.classes.has(name); if(force)this.classes.add(name);else this.classes.delete(name); return force;},
       contains:name=>this.classes.has(name)
     };
@@ -113,19 +118,24 @@ global.fetch=async (url,options={})=>{
   if(url==='/auth/zerodha/status') return {ok:true,json:async()=>authState};
   if(url==='/auth/zerodha/login') return {ok:true,json:async()=>({login_url:'https://kite.example/login'})};
   if(url==='/auth/zerodha/logout') {authState={authenticated:false,session_valid:false};return {ok:true,json:async()=>({status:'logout'})};}
-  if(url==='/api/intraday-scanner/status') return {ok:true,json:async()=>({current_run:{started_at:'2026-11-26T06:00:00Z',market_status:{open:true}}})};
+  if(url==='/api/mission-performance/04') return {ok:true,json:async()=>({gross_pnl:'12345.50'})};
+  if(url==='/api/mission-performance/05') return failMission05 ? {ok:false} : {ok:true,json:async()=>({gross_pnl:'-750.25'})};
   throw new Error('unexpected request: '+url);
 };
 __HOME_SCRIPT__
 (async()=>{
   await new Promise(resolve=>setTimeout(resolve,0));
-  const disconnected={label:document.getElementById('kite-status').textContent,missionsHidden:document.getElementById('mission-nav').hidden,scannerCalls:requests.filter(item=>item.url.includes('/api/intraday-scanner')).length};
+  const disconnected={label:document.getElementById('kite-status').textContent,missionsHidden:document.getElementById('mission-nav').hidden,performanceCalls:requests.filter(item=>item.url.includes('/api/mission-performance')).length};
   await document.getElementById('kite-login').click();
   const loginRedirect=window.location.assigned;
   authState={authenticated:true,session_valid:true};
   documentListeners.visibilitychange();
   await new Promise(resolve=>setTimeout(resolve,0));
-  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,nifty:document.getElementById('telemetry-nifty').textContent,market:document.getElementById('telemetry-market-status').textContent,updated:document.getElementById('telemetry-updated').textContent};
+  const connected={label:document.getElementById('kite-status').textContent,reactor:document.getElementById('reactor-label').textContent,missionsHidden:document.getElementById('mission-nav').hidden,mission04:document.getElementById('telemetry-mission04').textContent,mission05:document.getElementById('telemetry-mission05').textContent,profit:document.getElementById('telemetry-mission04').classList.contains('profit'),loss:document.getElementById('telemetry-mission05').classList.contains('loss')};
+  failMission05=true;
+  documentListeners.visibilitychange();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const partialFailure={mission04:document.getElementById('telemetry-mission04').textContent,mission05:document.getElementById('telemetry-mission05').textContent,unavailable:document.getElementById('telemetry-mission05').classList.contains('unavailable')};
   cards.find(card=>card.dataset.openScreen==='stage-operations').click();
   const stageNavigation={view:document.body.dataset.activeView,hidden:document.getElementById('stage-screen').hidden,hash:new URL(window.location.href).hash};
   window.location.href='http://nexus.test/mobile';
@@ -135,24 +145,30 @@ __HOME_SCRIPT__
   documentListeners.visibilitychange();
   await new Promise(resolve=>setTimeout(resolve,0));
   const expired={label:document.getElementById('kite-status').textContent,missionsHidden:document.getElementById('mission-nav').hidden,view:document.body.dataset.activeView};
-  console.log(JSON.stringify({disconnected,loginRedirect,connected,stageNavigation,returnedHome,expired,telemetryCalls:requests.filter(item=>item.url==='/api/intraday-scanner/status').length}));
+  console.log(JSON.stringify({disconnected,loginRedirect,connected,partialFailure,stageNavigation,returnedHome,expired,scannerCalls:requests.filter(item=>item.url==='/api/intraday-scanner/status').length}));
 })().catch(error=>{console.error(error);process.exit(1);});
 """.replace("__HOME_SCRIPT__", JARVIS_HOME_SCRIPT)
-    result = subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+    result = subprocess.run(
+        [node, "-e", program], check=True, capture_output=True, text=True, encoding="utf-8"
+    )
     result_data = json.loads(result.stdout)
 
     assert result_data["disconnected"] == {
         "label": "ZERODHA LINK // DISCONNECTED",
         "missionsHidden": True,
-        "scannerCalls": 0,
+        "performanceCalls": 0,
     }
     assert result_data["loginRedirect"] == "https://kite.example/login"
     assert result_data["connected"]["label"] == "ZERODHA LINK // LIVE"
     assert result_data["connected"]["reactor"] == "SYSTEM LIVE"
     assert result_data["connected"]["missionsHidden"] is False
-    assert result_data["connected"]["nifty"] == "DATA UNAVAILABLE"
-    assert result_data["connected"]["market"].endswith("OPEN")
-    assert result_data["connected"]["updated"] == "Last scanner status: 26 Nov 2026, 11:30:00 am IST"
+    assert result_data["connected"]["mission04"] == "+₹12,345.50"
+    assert result_data["connected"]["mission05"] == "-₹750.25"
+    assert result_data["connected"]["profit"] is True
+    assert result_data["connected"]["loss"] is True
+    assert result_data["partialFailure"] == {
+        "mission04": "+₹12,345.50", "mission05": "DATA UNAVAILABLE", "unavailable": True,
+    }
     assert result_data["stageNavigation"]["view"] == "stage-operations"
     assert result_data["stageNavigation"]["hidden"] is False
     assert result_data["stageNavigation"]["hash"] == "#stage-operations"
@@ -162,4 +178,4 @@ __HOME_SCRIPT__
         "missionsHidden": True,
         "view": "home",
     }
-    assert result_data["telemetryCalls"] == 1
+    assert result_data["scannerCalls"] == 0

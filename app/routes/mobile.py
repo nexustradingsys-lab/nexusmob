@@ -27,9 +27,11 @@ from app.routes.mission04_ui import (
     MISSION04_UI_SCRIPT,
 )
 from app.routes.mission05_ui import MISSION05_STYLES, MISSION05_UI_HTML, MISSION05_UI_SCRIPT
+from app.routes.mission_performance import router as mission_performance_router
 from app.security import safe_error
 
 router = APIRouter()
+router.include_router(mission_performance_router)
 
 
 class Stage2Request(BaseModel):

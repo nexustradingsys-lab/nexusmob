@@ -32,7 +32,7 @@ class KiteSpotOnlyMarketData(KiteReadOnlyMarketDataAdapter):
                     "exchange": "NSE", "segment": "INDICES", "instrument_type": "EQ",
                     "tradingsymbol": "NIFTY 50", "instrument_token": 256265,
                 }),),
-                fetched_at=self._now(),
+                fetched_at=reference_at,
             )
         return status
 

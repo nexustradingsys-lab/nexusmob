@@ -212,5 +212,10 @@ loaded in pages. Closed-trade P&L is the gross futures-price difference times
 quantity, before costs. The displayed target identifies its stored spot or
 futures basis, and any unverified monitoring gap remains flagged.
 
+The home screen shows each mission's realized gross paper P&L across its
+entire ledger, before costs. Only exits and trading dates before today's IST
+date are included; open lots and today's results are excluded. Mission 05
+includes its legacy futures trades as well as option lots.
+
 See [the runtime configuration matrix](mission04-runtime-configuration-matrix.md)
 for exact setting validation and approval status.

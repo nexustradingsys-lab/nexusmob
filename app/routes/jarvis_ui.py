@@ -4,12 +4,12 @@ JARVIS_STYLES = """
 button,input{font:inherit}button{color:inherit}.nexus-header{position:relative;z-index:1;height:76px;max-width:1440px;margin:0 auto;padding:0 34px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(115,210,239,.1)}.nexus-brand{display:flex;align-items:center;gap:12px;color:var(--white);text-decoration:none;letter-spacing:.2em;font-size:.92rem;font-weight:700}.nexus-mark{width:28px;height:28px;display:inline-grid;place-items:center;border:1px solid var(--cyan);border-radius:50%;box-shadow:0 0 18px #42c8ee40;color:var(--cyan);font-size:.75rem}.header-status{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:.75rem;letter-spacing:.12em;text-transform:uppercase}.status-dot{width:8px;height:8px;border-radius:50%;background:#687b88;box-shadow:0 0 10px currentColor}.status-dot.live{background:var(--green);color:var(--green);box-shadow:0 0 13px var(--green)}
 .nexus-home{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:44px 30px 60px}.home-hero{text-align:center}.eyebrow{color:var(--cyan);font-size:.72rem;letter-spacing:.34em;text-transform:uppercase}.hero-title{margin:17px 0 0;font-size:clamp(1.1rem,2.3vw,1.65rem);font-weight:500;letter-spacing:.38em}.hero-nexus{margin:5px 0 3px;font-size:clamp(2rem,4vw,3rem);font-weight:300;letter-spacing:.45em;padding-left:.45em}.hero-tagline{margin:0;color:var(--muted);letter-spacing:.07em;font-size:.92rem}
 .reactor-wrap{width:min(310px,76vw);aspect-ratio:1;margin:24px auto 15px;position:relative;display:grid;place-items:center}.reactor-button{position:relative;z-index:2;width:48%;aspect-ratio:1;border:1px solid #65eaffcc;border-radius:50%;cursor:pointer;color:var(--white);background:radial-gradient(circle at 50% 44%,#a4f6ff 0,#5bdcf7 12%,#1778ae 29%,#092337 56%,#06121e 71%);box-shadow:0 0 20px #51dbff90,0 0 54px #139edb72,inset 0 0 25px #9df3ff80;transition:transform .25s ease,filter .25s ease,box-shadow .25s ease}.reactor-button:hover{transform:scale(1.045);filter:brightness(1.12)}.reactor-button:focus-visible,.mission-card:focus-visible,.nexus-button:focus-visible,.sort-button:focus-visible{outline:2px solid #fff;outline-offset:5px}.reactor-button:active{transform:scale(.97)}.reactor-label{display:block;font-size:.76rem;letter-spacing:.2em;text-shadow:0 1px 10px #00131d;font-weight:750}.reactor-ring{position:absolute;inset:6%;border:1px solid #56dfff55;border-radius:50%;box-shadow:0 0 24px #18bdea24,inset 0 0 24px #18bdea1c;animation:ring-turn 32s linear infinite}.reactor-ring:before,.reactor-ring:after{content:"";position:absolute;border:1px solid #53d8ff40;border-radius:50%}.reactor-ring:before{inset:8%;transform:rotateX(66deg) rotate(25deg)}.reactor-ring:after{inset:15%;transform:rotateY(67deg) rotate(-35deg)}.reactor-ring.ring-two{inset:0;border-style:dashed;border-color:#76efff32;animation:ring-turn 50s linear infinite reverse}.reactor-ring.ring-three{inset:13%;border-color:#47c5ff5c;animation:ring-turn 24s linear infinite}.reactor-orbit{position:absolute;inset:2% 14%;border:1px solid #75e7ff28;border-radius:50%;transform:rotate(58deg);animation:orbit-pulse 4.8s ease-in-out infinite}.reactor-caption{position:absolute;bottom:2%;left:0;right:0;color:var(--muted);font-size:.66rem;letter-spacing:.22em;text-transform:uppercase}.home-link-state{min-height:22px;margin-top:8px;color:var(--muted);font-size:.79rem;letter-spacing:.12em;text-transform:uppercase}.home-link-state.live{color:var(--green)}.home-link-state.error{color:var(--amber)}
-.mission-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:28px auto 0;max-width:1080px}.mission-card{position:relative;min-height:158px;overflow:hidden;display:grid;grid-template-columns:94px 1fr;align-items:center;gap:18px;text-align:left;padding:22px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(130deg,rgba(16,43,61,.86),rgba(7,18,30,.88));box-shadow:var(--shadow);cursor:pointer;transition:transform .25s,border-color .25s,background .25s}.mission-card:hover{transform:translateY(-3px);border-color:var(--line-bright);background:linear-gradient(130deg,rgba(17,57,76,.96),rgba(7,18,30,.95))}.mission-art{width:88px;height:88px;color:var(--cyan);filter:drop-shadow(0 0 12px #22c7ff60)}.mission-index{color:var(--cyan);font-size:.65rem;letter-spacing:.22em}.mission-title{margin:8px 0 6px;font-size:.96rem;letter-spacing:.12em}.mission-copy{margin:0;color:var(--muted);font-size:.82rem;line-height:1.55}.home-telemetry{max-width:1080px;margin:34px auto 0}.section-kicker{display:flex;align-items:center;gap:14px;color:var(--muted);font-size:.69rem;letter-spacing:.22em;text-transform:uppercase}.section-kicker:after{content:"";height:1px;flex:1;background:linear-gradient(90deg,var(--line-bright),transparent)}.telemetry-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:14px}.telemetry-tile{min-height:94px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(145deg,#102033bc,#08131fce)}.telemetry-label{color:var(--muted);font-size:.67rem;letter-spacing:.16em}.telemetry-value{display:block;margin-top:9px;font-size:1.08rem;font-variant-numeric:tabular-nums;letter-spacing:.04em}.telemetry-value.unavailable{color:#7d929e;font-size:.8rem;letter-spacing:.12em}.telemetry-meta{margin-top:12px;display:flex;justify-content:space-between;gap:12px;color:var(--muted);font-size:.72rem;line-height:1.5}.telemetry-freshness{color:var(--amber)}
+.mission-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:28px auto 0;max-width:1080px}.mission-card{position:relative;min-height:158px;overflow:hidden;display:grid;grid-template-columns:94px 1fr;align-items:center;gap:18px;text-align:left;padding:22px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(130deg,rgba(16,43,61,.86),rgba(7,18,30,.88));box-shadow:var(--shadow);cursor:pointer;transition:transform .25s,border-color .25s,background .25s}.mission-card:hover{transform:translateY(-3px);border-color:var(--line-bright);background:linear-gradient(130deg,rgba(17,57,76,.96),rgba(7,18,30,.95))}.mission-art{width:88px;height:88px;color:var(--cyan);filter:drop-shadow(0 0 12px #22c7ff60)}.mission-index{color:var(--cyan);font-size:.65rem;letter-spacing:.22em}.mission-title{margin:8px 0 6px;font-size:.96rem;letter-spacing:.12em}.mission-copy{margin:0;color:var(--muted);font-size:.82rem;line-height:1.55}.home-telemetry{max-width:1080px;margin:34px auto 0}.section-kicker{display:flex;align-items:center;gap:14px;color:var(--muted);font-size:.69rem;letter-spacing:.22em;text-transform:uppercase}.section-kicker:after{content:"";height:1px;flex:1;background:linear-gradient(90deg,var(--line-bright),transparent)}.telemetry-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.telemetry-tile{min-height:94px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(145deg,#102033bc,#08131fce)}.telemetry-label{color:var(--muted);font-size:.67rem;letter-spacing:.16em}.telemetry-value{display:block;margin-top:9px;font-size:1.08rem;font-variant-numeric:tabular-nums;letter-spacing:.04em}.telemetry-value.unavailable{color:#7d929e;font-size:.8rem;letter-spacing:.12em}.telemetry-value.profit{color:var(--green)}.telemetry-value.loss{color:var(--red)}.telemetry-meta{margin-top:12px;color:var(--muted);font-size:.72rem;line-height:1.5}
 .workspace{position:relative;z-index:1;max-width:1440px;margin:0 auto;padding:30px clamp(14px,3vw,40px) 55px}.workspace-top{display:flex;align-items:center;gap:16px;margin-bottom:20px}.nexus-button{min-height:44px;padding:10px 15px;border:1px solid var(--line-bright);border-radius:9px;background:linear-gradient(120deg,#0d3043,#0a1a29);cursor:pointer}.workspace-title{margin:0;font-size:1.05rem;letter-spacing:.16em}.workspace-description{margin:5px 0 0;color:var(--muted);font-size:.82rem}.workspace-content{min-width:0}.panel{padding:clamp(16px,2.5vw,25px);margin:14px 0;border:1px solid var(--line);border-radius:14px;background:var(--surface);box-shadow:0 18px 56px #0003;backdrop-filter:blur(16px)}.row{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}.panel button,.panel input,.scanner-panel button,.scanner-panel input{font:inherit}.panel button,.scanner-panel button{min-height:44px;padding:10px 15px;border:1px solid var(--line-bright);border-radius:8px;background:linear-gradient(120deg,#0e4b66,#103450);color:var(--white);cursor:pointer}.panel button:hover,.scanner-panel button:hover{filter:brightness(1.2)}.panel input{min-height:44px;padding:10px;border:1px solid var(--line);border-radius:8px;background:#06111b;color:var(--white)}.panel input:focus-visible,.panel button:focus-visible,.scanner-panel button:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}.status{min-height:24px;margin-top:9px;color:var(--muted)}.status[role=status]{font-size:.86rem}.panel pre{max-width:100%;overflow:auto}.scanner-panel{padding:clamp(16px,2.5vw,25px);border:1px solid var(--line);border-radius:14px;background:var(--surface);box-shadow:0 18px 56px #0003}.scanner-panel h2,.scanner-panel h3{color:var(--white);letter-spacing:.07em}.scanner-panel h3{font-size:.93rem}.scanner-panel .scanner-meta span,.scanner-panel .scanner-metric,.scanner-panel .scanner-card,.scanner-panel .scanner-candle{border:1px solid var(--line);border-radius:9px;padding:12px;background:rgba(7,21,33,.88)}.scanner-panel .scanner-muted{color:var(--muted)}.scanner-panel .scanner-table-wrap{max-width:100%;overflow-x:auto;border:1px solid var(--line);border-radius:9px}.scanner-panel .scanner-table th,.scanner-panel .scanner-table td{border-bottom:1px solid #b2eafa18}.scanner-panel .scanner-table th button{white-space:nowrap;min-height:40px;padding:7px 10px;border-color:transparent;background:#0d283a;color:var(--white)}.scanner-panel .scanner-error{color:#ffd4d8;background:#421d2a;border-color:#9c4a59}.scanner-panel .scanner-breakout{background:#0d283a}.scanner-panel .scanner-history-row button{background:#0d2030;color:var(--white)}.scanner-panel .scanner-verification{padding:14px;border:1px solid var(--line);border-radius:12px;background:#091724}
 [hidden]{display:none!important}.nexus-footer{max-width:1280px;margin:0 auto;padding:0 30px;color:#607887;text-align:center;font-size:.65rem;letter-spacing:.2em;text-transform:uppercase}
 @keyframes ring-turn{to{transform:rotate(360deg)}}@keyframes orbit-pulse{0%,100%{opacity:.42;transform:rotate(58deg) scale(.98)}50%{opacity:.85;transform:rotate(68deg) scale(1.02)}}@keyframes star-drift{to{background-position:0 680px}}body.page-hidden:before,body.page-hidden .reactor-ring,body.page-hidden .reactor-orbit{animation-play-state:paused}
-@media(max-width:720px){.nexus-header{height:64px;padding:0 17px}.nexus-home{padding:30px 17px 38px}.mission-grid{grid-template-columns:1fr;gap:12px;margin-top:20px}.mission-card{min-height:136px;padding:17px;grid-template-columns:76px 1fr}.mission-art{width:70px;height:70px}.telemetry-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.telemetry-tile{padding:13px;min-height:86px}.telemetry-tile:last-child{grid-column:1/-1}.telemetry-meta{flex-direction:column;gap:5px}.workspace{padding:18px 12px 35px}.workspace-top{align-items:flex-start}.workspace .panel{padding:15px}.header-status{font-size:.65rem;letter-spacing:.08em}.reactor-wrap{width:min(278px,72vw);margin-top:22px}.hero-title{letter-spacing:.25em}.hero-nexus{letter-spacing:.35em;padding-left:.35em}.nexus-footer{padding:0 17px}}
-@media(max-width:380px){.nexus-header{padding:0 12px}.nexus-brand{font-size:.78rem;gap:8px}.header-status{font-size:.59rem}.nexus-home{padding-inline:13px}.mission-card{grid-template-columns:60px 1fr;gap:12px;padding:14px}.mission-art{width:58px;height:58px}.telemetry-value{font-size:.94rem}.workspace-title{font-size:.91rem}}
+@media(max-width:720px){.nexus-header{height:64px;padding:0 17px}.nexus-home{padding:30px 17px 38px}.mission-grid{grid-template-columns:1fr;gap:12px;margin-top:20px}.mission-card{min-height:136px;padding:17px;grid-template-columns:76px 1fr}.mission-art{width:70px;height:70px}.telemetry-grid{gap:9px}.telemetry-tile{padding:13px;min-height:86px}.workspace{padding:18px 12px 35px}.workspace-top{align-items:flex-start}.workspace .panel{padding:15px}.header-status{font-size:.65rem;letter-spacing:.08em}.reactor-wrap{width:min(278px,72vw);margin-top:22px}.hero-title{letter-spacing:.25em}.hero-nexus{letter-spacing:.35em;padding-left:.35em}.nexus-footer{padding:0 17px}}
+@media(max-width:380px){.nexus-header{padding:0 12px}.nexus-brand{font-size:.78rem;gap:8px}.header-status{font-size:.59rem}.nexus-home{padding-inline:13px}.mission-card{grid-template-columns:60px 1fr;gap:12px;padding:14px}.mission-art{width:58px;height:58px}.telemetry-grid{grid-template-columns:1fr}.telemetry-value{font-size:.94rem;overflow-wrap:anywhere}.workspace-title{font-size:.91rem}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 """
 
@@ -88,13 +88,12 @@ JARVIS_HOME_HTML = """
     </button>
   </section>
   <section id="market-telemetry" class="home-telemetry" aria-labelledby="telemetry-title" hidden>
-    <div class="section-kicker" id="telemetry-title">MARKET INTELLIGENCE · SERVER-CACHED</div>
+    <div class="section-kicker" id="telemetry-title">MISSION PERFORMANCE · HISTORICAL</div>
     <div class="telemetry-grid">
-      <article class="telemetry-tile"><span class="telemetry-label">NIFTY 50</span><strong id="telemetry-nifty" class="telemetry-value unavailable">DATA UNAVAILABLE</strong></article>
-      <article class="telemetry-tile"><span class="telemetry-label">BANK NIFTY</span><strong id="telemetry-banknifty" class="telemetry-value unavailable">DATA UNAVAILABLE</strong></article>
-      <article class="telemetry-tile"><span class="telemetry-label">MARKET STATUS · LAST SCAN</span><strong id="telemetry-market-status" class="telemetry-value">UNKNOWN</strong></article>
+      <article class="telemetry-tile"><span class="telemetry-label">MISSION 04 · FUTURES ROVER</span><strong id="telemetry-mission04" class="telemetry-value unavailable">LOADING</strong></article>
+      <article class="telemetry-tile"><span class="telemetry-label">MISSION 05 · OPTIONS PANTHER</span><strong id="telemetry-mission05" class="telemetry-value unavailable">LOADING</strong></article>
     </div>
-    <div class="telemetry-meta"><span id="telemetry-source">Index values are not available from the existing cached APIs.</span><span id="telemetry-updated">Last scanner status: unavailable</span><span id="telemetry-freshness" class="telemetry-freshness">DATA FRESHNESS · UNKNOWN</span></div>
+    <div class="telemetry-meta">Realized gross paper P&amp;L before costs, through yesterday IST. Mission 05 includes legacy futures trades.</div>
   </section>
 </main>
 """
@@ -205,37 +204,26 @@ JARVIS_HOME_SCRIPT = """
   async function refreshMarketTelemetry() {
     if(telemetryRefreshing) return;
     telemetryRefreshing=true;
-    const statusNode=byId('telemetry-market-status');
-    const updatedNode=byId('telemetry-updated');
-    const freshnessNode=byId('telemetry-freshness');
     try {
-      const response=await fetch('/api/intraday-scanner/status',{cache:'no-store'});
-      if(!response.ok) throw new Error('Scanner status is unavailable.');
-      const payload=await response.json();
-      const run=payload.current_run;
-      const market=run && run.market_status;
-      if(!market || typeof market.open!=='boolean') {
-        statusNode.textContent='UNKNOWN';
-        updatedNode.textContent='Last scanner status: unavailable';
-        freshnessNode.textContent='DATA FRESHNESS · UNKNOWN';
-        return;
-      }
-      statusNode.textContent=market.open?'CACHED · OPEN':'CACHED · CLOSED';
-      const observedAt=run.finished_at || run.started_at;
-      const timestamp=observedAt ? new Date(observedAt) : null;
-      if(!timestamp || Number.isNaN(timestamp.getTime())) {
-        updatedNode.textContent='Last scanner status: timestamp unavailable';
-        freshnessNode.textContent='DATA FRESHNESS · UNKNOWN';
-        return;
-      }
-      const age=Math.max(0,Date.now()-timestamp.getTime());
-      const minutes=Math.floor(age/60000);
-      updatedNode.textContent='Last scanner status: '+new Intl.DateTimeFormat('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'}).format(timestamp)+' IST';
-      freshnessNode.textContent=age>1800000?'CACHED · STALE ('+minutes+' min)':'CACHED · '+minutes+' min old';
-    } catch(_) {
-      statusNode.textContent='UNKNOWN';
-      updatedNode.textContent='Last scanner status: unavailable';
-      freshnessNode.textContent='DATA FRESHNESS · UNKNOWN';
+      await Promise.all(['04','05'].map(async mission=>{
+        const node=byId('telemetry-mission'+mission);
+        try {
+          const response=await fetch('/api/mission-performance/'+mission,{cache:'no-store'});
+          if(!response.ok) throw new Error('Historical P&L is unavailable.');
+          const payload=await response.json();
+          if(typeof payload.gross_pnl!=='string' || payload.gross_pnl.trim()==='') throw new Error('Invalid historical P&L.');
+          const amount=Number(payload.gross_pnl);
+          if(!Number.isFinite(amount)) throw new Error('Invalid historical P&L.');
+          node.textContent=(amount<0?'-':amount>0?'+':'')+'₹'+new Intl.NumberFormat('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}).format(Math.abs(amount));
+          node.classList.remove('unavailable','profit','loss');
+          if(amount>0) node.classList.add('profit');
+          if(amount<0) node.classList.add('loss');
+        } catch(_) {
+          node.textContent='DATA UNAVAILABLE';
+          node.classList.remove('profit','loss');
+          node.classList.add('unavailable');
+        }
+      }));
     } finally {
       telemetryRefreshing=false;
     }

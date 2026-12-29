@@ -283,6 +283,36 @@ def test_valid_session_reports_when_worker_readiness_is_unconfirmed(repo):
     assert "not confirmed armed" in emitted[0]
 
 
+def test_current_open_day_reminder_uses_nexus_prefix(repo):
+    now = datetime(2026, 12, 29, 9, 10, tzinfo=IST)
+    repo._clock = lambda: now.astimezone(UTC)
+    lease = repo.acquire_worker_lease(
+        "nexus-reminder-owner",
+        lease_duration=timedelta(minutes=5),
+    )
+    emitted = []
+
+    class RecordingDelivery:
+        def emit(self, reminder):
+            emitted.append(reminder.message)
+
+    calendar = TradingCalendar.from_file(
+        Path("data/mission04/nse_equity_derivatives_calendar_2026.json"),
+    )
+    reminder = Mission04Reminder(repo, calendar, RecordingDelivery())
+
+    assert reminder.emit_once(
+        date(2026, 12, 29),
+        checked_at=now,
+        lease=lease,
+        authenticated=True,
+    ) is True
+    assert emitted == [
+        "NEXUS power-up reminder: market session is open for 2026-12-29.\n"
+        "Kite is authenticated, but both workers are not confirmed armed."
+    ]
+
+
 def test_invalid_session_on_2027_trading_day_sends_due_reminder(repo):
     now = datetime(2027, 1, 25, 9, 10, tzinfo=IST)
     repo._clock = lambda: now.astimezone(UTC)
